@@ -5,7 +5,7 @@
 vwcf is a port of Vaultwarden, the Bitwarden-compatible password manager server written in
 Rust, to [Cloudflare Workers](https://developers.cloudflare.com/workers/). You use the official
 Bitwarden apps, browser extensions and CLI, with a server that runs on Cloudflare: nothing to
-host or maintain, and the Workers Free plan is enough for personal use.
+host or maintain, and it's built to fit the Workers Free plan.
 
 vwcf follows Vaultwarden closely. Its code is ported file by file, it uses Vaultwarden's
 database schema and setting names, and it serves the same web vault. It currently tracks
@@ -54,16 +54,26 @@ and create your account. Then turn off sign-ups by setting the `SIGNUPS_ALLOWED`
 
 ## Cloudflare plans
 
-The Workers Free plan is enough for personal and family use. It allows 100,000 requests a
-day, and your vault uses only a few requests per sync.
+vwcf is built to fit the Workers Free plan, which allows 100,000 requests a day and 10 ms of
+CPU time per request. Cloudflare lets a Worker go over that limit occasionally, but stops
+requests that go over it consistently.
 
-The Free plan also limits each request to 10 ms of CPU time. Logging in takes more, because
-the server hashes your password again. Cloudflare tolerates this occasionally. If logins fail
-with error 1102, switch to the Workers Paid plan.
+Measured CPU time per request:
 
-To keep logins within the Free plan, vwcf hashes passwords with 100,000 iterations, the most
-the Workers runtime hashes natively. Vaultwarden uses 600,000 by default. Your vault stays
-encrypted on your devices in either case. A higher `PASSWORD_ITERATIONS` needs the Paid plan.
+| Request | CPU time |
+| --- | --- |
+| Checking for changes, which clients do most often | 3–6 ms |
+| Syncing a vault | about 8 ms, plus 0.07 ms per item (20 ms for 200 items) |
+| Saving an item | 10–20 ms |
+| Logging in | about 30 ms |
+
+A personal vault mostly stays within the Free plan. With a large vault or many changes, some
+requests may fail with error 1102. The Workers Paid plan removes this limit.
+
+To keep logins short, vwcf hashes passwords on the server with 100,000 iterations, the most
+the Workers runtime does natively. Vaultwarden uses 600,000 by default. In both cases your
+vault is encrypted on your devices with your own key derivation settings. A higher
+`PASSWORD_ITERATIONS` needs the Paid plan.
 
 ## Relationship to Vaultwarden and Bitwarden
 
