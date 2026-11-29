@@ -1,0 +1,17 @@
+# Rust
+/target
+
+# Node
+/node_modules
+
+# Build output
+/build
+/web-vault
+
+# Wrangler
+/.wrangler
+.dev.vars*
+!.dev.vars.example
+
+# Upstream checkout and downloads used by the scripts
+/.cache
