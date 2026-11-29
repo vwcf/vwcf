@@ -1,0 +1,387 @@
+//! Port of upstream's `config.rs`.
+//!
+//! Settings are read from the Worker's variables and secrets, which use the same names as
+//! Vaultwarden's environment variables (`SIGNUPS_ALLOWED`, `DOMAIN`, ...). They are loaded
+//! once per isolate. Settings for features vwcf does not support yet are fixed to "off".
+
+use std::sync::OnceLock;
+
+use axum::http::Uri;
+use url::Url;
+
+use crate::error::Error;
+
+pub static CONFIG: Config = Config {
+    items: OnceLock::new(),
+};
+
+pub struct Config {
+    items: OnceLock<ConfigItems>,
+}
+
+/// Loads the configuration on the first request. Without `DOMAIN`, the origin of that
+/// request is used, which is the URL the Worker is reached at.
+pub fn init(uri: &Uri) -> Result<(), Error> {
+    if CONFIG.items.get().is_none() {
+        let mut items = ConfigItems::load(crate::env())?;
+        if items.domain.is_empty() {
+            items.domain =
+                format!("{}://{}", uri.scheme_str().unwrap_or("https"), uri.authority().map_or("", |a| a.as_str()));
+        } else {
+            items.domain_set = true;
+        }
+        items.domain.truncate(items.domain.trim_end_matches('/').len());
+        items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
+        validate_config(&items)?;
+        // Another request of this isolate may have finished loading first, with the same values
+        CONFIG.items.set(items).ok();
+    }
+    Ok(())
+}
+
+trait ConfigValue: Sized {
+    fn parse(value: &str) -> Option<Self>;
+}
+
+impl ConfigValue for String {
+    fn parse(value: &str) -> Option<Self> {
+        Some(value.to_owned())
+    }
+}
+
+impl ConfigValue for bool {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! number_config_value {
+    ($($ty:ty),+) => {$(
+        impl ConfigValue for $ty {
+            fn parse(value: &str) -> Option<Self> {
+                value.trim().parse().ok()
+            }
+        }
+    )+};
+}
+number_config_value!(i32, u16, u32);
+
+macro_rules! make_config {
+    ( $( $(#[doc = $doc:literal])+ $name:ident : $ty:ty = $default:expr; )+ ) => {
+        struct ConfigItems {
+            domain_set: bool,
+            $( $name: $ty, )+
+        }
+
+        impl ConfigItems {
+            fn load(env: &worker::Env) -> Result<Self, Error> {
+                Ok(Self {
+                    domain_set: false,
+                    $( $name: get_env(env, stringify!($name))?.unwrap_or_else(|| $default), )+
+                })
+            }
+        }
+
+        impl Config {
+            fn items(&self) -> &ConfigItems {
+                self.items.get().expect("The configuration is loaded before handling a request")
+            }
+
+            $(
+                $(#[doc = $doc])+
+                pub fn $name(&self) -> $ty {
+                    self.items().$name.clone()
+                }
+            )+
+        }
+    };
+}
+
+/// Reads a variable or secret by its upper case name.
+fn get_env<T: ConfigValue>(env: &worker::Env, name: &str) -> Result<Option<T>, Error> {
+    let key = name.to_uppercase();
+    let Some(value) = env.var(&key).or_else(|_| env.secret(&key)).ok().map(|v| v.to_string()) else {
+        return Ok(None);
+    };
+    let Some(value) = T::parse(&value) else {
+        err!(format!("`{key}` has an invalid value"))
+    };
+    Ok(Some(value))
+}
+
+make_config! {
+    /// Domain URL |> The URL used to access the server, including 'https://'. Defaults to the URL of the Worker.
+    domain:                 String = String::new();
+    /// Allow new signups |> Controls whether new users can register
+    signups_allowed:        bool = true;
+    /// Email domain whitelist |> Allow signups only from this list of comma-separated domains, even when signups are otherwise disabled
+    signups_domains_whitelist: String = String::new();
+    /// Allow invitations |> Controls whether users can be invited by organization admins, even when signups are otherwise disabled
+    invitations_allowed:    bool = true;
+    /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
+    /// The default for new users. If changed, it will be updated during login for existing users.
+    /// Upstream defaults to 600000; vwcf defaults to 100000, the most the Workers runtime hashes natively.
+    password_iterations:    i32 = 100_000;
+    /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
+    password_hints_allowed: bool = true;
+    /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
+    client_suppress_onboarding: bool = false;
+    /// Fill Assist Rules URL |> HTTPS URL for the server-wide Fill Assist rules feed base directory.
+    fill_assist_rules_url:  String = "https://fillassist.bitwarden.com".to_owned();
+    /// Icon service |> The predefined icon services are: bitwarden, duckduckgo, google.
+    /// To specify a custom icon service, set a URL template with exactly one instance of `{}`,
+    /// which is replaced with the domain. For example: `https://icon.example.com/domain/{}`.
+    icon_service:           String = "bitwarden".to_owned();
+    /// Icon redirect code |> The HTTP status code to use for redirects to an external icon service.
+    /// The supported codes are 301 (legacy permanent), 302 (legacy temporary), 307 (temporary), and 308 (permanent).
+    icon_redirect_code:     u16 = 302;
+    /// Customize the enabled feature flags on the clients |> This is a comma separated list of feature flags to enable.
+    experimental_client_feature_flags: String = String::new();
+    /// Increase note size limit (Know the risks!) |> Sets the secure note size limit to 100_000 instead of the default 10_000.
+    increase_note_size_limit: bool = false;
+}
+
+impl Config {
+    /// Domain Set |> Indicates if the domain is set by the admin. Otherwise the URL of the Worker is used.
+    pub fn domain_set(&self) -> bool {
+        self.items().domain_set
+    }
+
+    /// Domain origin |> Domain URL origin (in https://example.com:8443/path, https://example.com:8443 is the origin)
+    pub fn domain_origin(&self) -> String {
+        extract_url_origin(&self.items().domain)
+    }
+
+    /// Domain path |> Domain URL path (in https://example.com:8443/path, /path is the path)
+    pub fn domain_path(&self) -> String {
+        extract_url_path(&self.items().domain)
+    }
+
+    pub fn _icon_service_url(&self) -> String {
+        generate_icon_service_url(&self.items().icon_service)
+    }
+
+    pub fn _icon_service_csp(&self) -> String {
+        generate_icon_service_csp(&self.items().icon_service, &self._icon_service_url())
+    }
+
+    pub fn _max_note_size(&self) -> usize {
+        if self.items().increase_note_size_limit {
+            100_000
+        } else {
+            10_000
+        }
+    }
+}
+
+/// Features that are not ported yet
+#[expect(clippy::unused_self, reason = "Same accessors as upstream")]
+impl Config {
+    pub fn mail_enabled(&self) -> bool {
+        false
+    }
+
+    pub fn signups_verify(&self) -> bool {
+        false
+    }
+
+    pub fn sso_enabled(&self) -> bool {
+        false
+    }
+
+    pub fn sso_only(&self) -> bool {
+        false
+    }
+
+    pub fn emergency_access_allowed(&self) -> bool {
+        false
+    }
+
+    pub fn org_events_enabled(&self) -> bool {
+        false
+    }
+
+    pub fn _enable_email_2fa(&self) -> bool {
+        false
+    }
+}
+
+impl Config {
+    /// Tests whether an email's domain is allowed. A domain is allowed if it
+    /// is in signups_domains_whitelist, or if no whitelist is set (so there
+    /// are no domain restrictions in effect).
+    pub fn is_email_domain_allowed(&self, email: &str) -> bool {
+        let e: Vec<&str> = email.rsplitn(2, '@').collect();
+        if e.len() != 2 || e[0].is_empty() || e[1].is_empty() {
+            warn!("Failed to parse email address '{}'", email.escape_debug());
+            return false;
+        }
+        let email_domain = e[0].to_lowercase();
+        let whitelist = self.signups_domains_whitelist();
+
+        whitelist.is_empty() || whitelist.split(',').any(|d| d.trim() == email_domain)
+    }
+
+    /// Tests whether signup is allowed for an email address, taking into
+    /// account the signups_allowed and signups_domains_whitelist settings.
+    pub fn is_signup_allowed(&self, email: &str) -> bool {
+        if self.signups_domains_whitelist().is_empty() {
+            self.signups_allowed()
+        } else {
+            // The whitelist setting overrides the signups_allowed setting.
+            self.is_email_domain_allowed(email)
+        }
+    }
+
+    // The registration link should be hidden if
+    //  - Signup is not allowed and email whitelist is empty unless mail is disabled and invitations are allowed
+    //  - The SSO is activated and password login is disabled.
+    pub fn is_signup_disabled(&self) -> bool {
+        (!self.signups_allowed()
+            && self.signups_domains_whitelist().is_empty()
+            && (self.mail_enabled() || !self.invitations_allowed()))
+            || (self.sso_enabled() && self.sso_only())
+    }
+}
+
+fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
+    if !cfg.domain_set || !cfg.domain.starts_with("http") {
+        if cfg.domain_set {
+            err!(
+                "DOMAIN variable needs to contain the protocol (http, https). Use 'http[s]://bw.example.com' instead of 'bw.example.com'"
+            );
+        }
+    } else if !extract_url_path(&cfg.domain).is_empty() {
+        err!("DOMAIN can't contain a path, vwcf is served from the root of its domain");
+    }
+
+    if cfg.password_iterations < 100_000 {
+        err!("PASSWORD_ITERATIONS should be at least 100000 or higher. The default is 100000!");
+    }
+
+    let valid_fill_assist_rules_url = Url::parse(&cfg.fill_assist_rules_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && cfg.fill_assist_rules_url.trim() == cfg.fill_assist_rules_url
+    });
+    if !valid_fill_assist_rules_url {
+        err!(
+            "`FILL_ASSIST_RULES_URL` must be a valid HTTPS URL without credentials, query parameters, fragments, or surrounding whitespace."
+        );
+    }
+
+    let whitelist = &cfg.signups_domains_whitelist;
+    if !whitelist.is_empty() && whitelist.split(',').any(|d| d.trim().is_empty()) {
+        err!("`SIGNUPS_DOMAINS_WHITELIST` contains empty tokens");
+    }
+
+    let icon_service = cfg.icon_service.as_str();
+    match icon_service {
+        "bitwarden" | "duckduckgo" | "google" => (),
+        "internal" => err!("The internal icon service is not available on vwcf yet, use another `ICON_SERVICE`"),
+        _ => {
+            if !icon_service.starts_with("http") {
+                err!(format!("Icon service URL `{icon_service}` must start with \"http\""))
+            }
+            match icon_service.matches("{}").count() {
+                1 => (), // nominal
+                0 => err!(format!("Icon service URL `{icon_service}` has no placeholder \"{{}}\"")),
+                _ => err!(format!("Icon service URL `{icon_service}` has more than one placeholder \"{{}}\"")),
+            }
+        }
+    }
+
+    // Check if the icon redirect code is valid
+    match cfg.icon_redirect_code {
+        301 | 302 | 307 | 308 => (),
+        _ => err!("Only HTTP 301/302 and 307/308 redirects are supported"),
+    }
+
+    Ok(())
+}
+
+/// Extracts an RFC 6454 web origin from a URL.
+fn extract_url_origin(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(u) => u.origin().ascii_serialization(),
+        Err(e) => {
+            error!("Error validating domain: {e}");
+            String::new()
+        }
+    }
+}
+
+/// Extracts the path from a URL.
+/// All trailing '/' chars are trimmed, even if the path is a lone '/'.
+fn extract_url_path(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(u) => u.path().trim_end_matches('/').to_owned(),
+        Err(_) => {
+            // We already print it in the method above, no need to do it again
+            String::new()
+        }
+    }
+}
+
+/// Generate the correct URL for the icon service.
+/// This will be used within icons.rs to call the external icon service.
+fn generate_icon_service_url(icon_service: &str) -> String {
+    match icon_service {
+        "internal" => String::new(),
+        "bitwarden" => "https://icons.bitwarden.net/{}/icon.png".to_owned(),
+        "duckduckgo" => "https://icons.duckduckgo.com/ip3/{}.ico".to_owned(),
+        "google" => "https://www.google.com/s2/favicons?domain={}&sz=32".to_owned(),
+        _ => icon_service.to_owned(),
+    }
+}
+
+/// Generate the CSP string needed to allow redirected icon fetching
+fn generate_icon_service_csp(icon_service: &str, icon_service_url: &str) -> String {
+    // We split on the first '{', since that is the variable delimiter for an icon service URL.
+    // Everything up until the first '{' should be fixed and can be used as an CSP string.
+    let csp_string = match icon_service_url.split_once('{') {
+        Some((c, _)) => c.to_owned(),
+        None => String::new(),
+    };
+
+    // Because Google does a second redirect to there gstatic.com domain, we need to add an extra csp string.
+    match icon_service {
+        "google" => csp_string + " https://*.gstatic.com/favicon",
+        _ => csp_string,
+    }
+}
+
+// Official available feature flags can be found here:
+// Server (v2026.2.1): https://github.com/bitwarden/server/blob/0e42725d0837bd1c0dabd864ff621a579959744b/src/Core/Constants.cs#L135
+// Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
+// Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
+// iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
+    // Auth Team
+    "pm-5594-safari-account-switching",
+    "pm-32413-multi-client-password-management",
+    // Autofill Team
+    "undetermined-cipher-scenario-logic",
+    "enable-basic-auth-response",
+    "fill-assist-targeting-rules",
+    "ssh-agent-v2",
+    "windows-desktop-autotype",
+    "windows-desktop-autotype-ga",
+    // Key Management Team
+    "biometrics-sdk-ipc",
+    "windows-native-credential-sync",
+    // Mobile Team
+    "pm-34171-card-scanner",
+    // Platform Team
+    "pm-30529-webauthn-related-origins",
+    // Vault Team
+    "pm-32009-new-item-types",
+];

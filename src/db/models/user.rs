@@ -1,0 +1,406 @@
+use chrono::{NaiveDateTime, TimeDelta, Utc};
+use derive_more::{AsRef, Deref, Display, From};
+use serde_json::Value;
+
+use crate::{
+    CONFIG,
+    api::EmptyResult,
+    crypto,
+    db::{DbConn, id_to_sql, sqlite},
+    error::MapResult,
+    util::{format_date, get_uuid},
+};
+
+use super::{Device, TwoFactor};
+
+#[derive(Deserialize)]
+pub struct User {
+    pub uuid: UserId,
+    #[serde(deserialize_with = "sqlite::bool")]
+    pub enabled: bool,
+    #[serde(deserialize_with = "sqlite::datetime")]
+    pub created_at: NaiveDateTime,
+    #[serde(deserialize_with = "sqlite::datetime")]
+    pub updated_at: NaiveDateTime,
+    #[serde(deserialize_with = "sqlite::opt_datetime")]
+    pub verified_at: Option<NaiveDateTime>,
+    #[serde(deserialize_with = "sqlite::opt_datetime")]
+    pub last_verifying_at: Option<NaiveDateTime>,
+    pub login_verify_count: i32,
+
+    pub email: String,
+    pub email_new: Option<String>,
+    pub email_new_token: Option<String>,
+    pub name: String,
+
+    pub password_hash: Vec<u8>,
+    pub salt: Vec<u8>,
+    pub password_iterations: i32,
+    pub password_hint: Option<String>,
+
+    pub akey: String,
+    pub private_key: Option<String>,
+    pub public_key: Option<String>,
+
+    #[serde(rename = "totp_secret")]
+    _totp_secret: Option<String>,
+    pub totp_recover: Option<String>,
+
+    pub security_stamp: String,
+    pub stamp_exception: Option<String>,
+
+    pub equivalent_domains: String,
+    pub excluded_globals: String,
+
+    pub client_kdf_type: i32,
+    pub client_kdf_iter: i32,
+    pub client_kdf_memory: Option<i32>,
+    pub client_kdf_parallelism: Option<i32>,
+
+    pub api_key: Option<String>,
+
+    pub avatar_color: Option<String>,
+
+    pub external_id: Option<String>, // Todo: Needs to be removed in the future, this is not used anymore.
+
+    pub key_id: Option<KeyId>,
+}
+
+#[derive(Deserialize)]
+pub struct Invitation {
+    pub email: String,
+}
+
+pub enum UserKdfType {
+    Pbkdf2 = 0,
+    Argon2id = 1,
+}
+
+enum UserStatus {
+    Enabled = 0,
+    Invited = 1,
+    _Disabled = 2,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UserStampException {
+    pub routes: Vec<String>,
+    pub security_stamp: String,
+    pub expire: i64,
+}
+
+/// Local methods
+impl User {
+    pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Pbkdf2 as i32;
+    pub const CLIENT_KDF_ITER_DEFAULT: i32 = 600_000;
+
+    pub fn new(email: &str, name: Option<String>) -> Self {
+        let now = Utc::now().naive_utc();
+        let email = email.to_lowercase();
+
+        Self {
+            uuid: UserId(get_uuid()),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+            verified_at: None,
+            last_verifying_at: None,
+            login_verify_count: 0,
+            name: name.unwrap_or(email.clone()),
+            email,
+            akey: String::new(),
+            email_new: None,
+            email_new_token: None,
+
+            password_hash: Vec::new(),
+            salt: crypto::get_random_bytes::<64>().to_vec(),
+            password_iterations: CONFIG.password_iterations(),
+
+            security_stamp: get_uuid(),
+            stamp_exception: None,
+
+            password_hint: None,
+            private_key: None,
+            public_key: None,
+
+            _totp_secret: None,
+            totp_recover: None,
+
+            equivalent_domains: "[]".to_owned(),
+            excluded_globals: "[]".to_owned(),
+
+            client_kdf_type: Self::CLIENT_KDF_TYPE_DEFAULT,
+            client_kdf_iter: Self::CLIENT_KDF_ITER_DEFAULT,
+            client_kdf_memory: None,
+            client_kdf_parallelism: None,
+
+            api_key: None,
+
+            avatar_color: None,
+
+            external_id: None, // Todo: Needs to be removed in the future, this is not used anymore.
+
+            key_id: None,
+        }
+    }
+
+    pub async fn check_valid_password(&self, password: &str) -> bool {
+        crypto::verify_password_hash(
+            password.as_bytes(),
+            &self.salt,
+            &self.password_hash,
+            self.password_iterations.cast_unsigned(),
+        )
+        .await
+    }
+
+    /// Set the password hash generated
+    /// And resets the security_stamp. Based upon the allow_next_route the security_stamp will be different.
+    ///
+    /// # Arguments
+    ///
+    /// * `password` - A str which contains a hashed version of the users master password.
+    /// * `new_key` - A String  which contains the new aKey value of the users master password.
+    /// * `allow_next_route` - A Option<Vec<String>> with the function names of the next allowed (rocket) routes.
+    ///   These routes are able to use the previous stamp id for the next 2 minutes.
+    ///   After these 2 minutes this stamp will expire.
+    ///
+    pub async fn set_password(
+        &mut self,
+        password: &str,
+        new_key: Option<String>,
+        reset_security_stamp: bool,
+        allow_next_route: Option<Vec<String>>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        self.password_hash =
+            crypto::hash_password(password.as_bytes(), &self.salt, self.password_iterations.cast_unsigned()).await?;
+
+        if let Some(route) = allow_next_route {
+            self.set_stamp_exception(route);
+        }
+
+        if let Some(new_key) = new_key {
+            self.akey = new_key;
+        }
+
+        if reset_security_stamp {
+            self.reset_security_stamp(conn).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn reset_security_stamp(&mut self, conn: &DbConn) -> EmptyResult {
+        self.security_stamp = get_uuid();
+        Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
+        Ok(())
+    }
+
+    /// Set the stamp_exception to only allow a subsequent request matching a specific route using the current security-stamp.
+    ///
+    /// # Arguments
+    /// * `route_exception` - A Vec<String> with the function names of the next allowed (rocket) routes.
+    ///   These routes are able to use the previous stamp id for the next 2 minutes.
+    ///   After these 2 minutes this stamp will expire.
+    ///
+    pub fn set_stamp_exception(&mut self, route_exception: Vec<String>) {
+        let stamp_exception = UserStampException {
+            routes: route_exception,
+            security_stamp: self.security_stamp.clone(),
+            expire: (Utc::now() + TimeDelta::try_minutes(2).unwrap()).timestamp(),
+        };
+        self.stamp_exception = Some(serde_json::to_string(&stamp_exception).unwrap_or_default());
+    }
+
+    /// Resets the stamp_exception to prevent re-use of the previous security-stamp
+    pub fn reset_stamp_exception(&mut self) {
+        self.stamp_exception = None;
+    }
+}
+
+/// Database methods
+impl User {
+    pub fn verified(&self) -> bool {
+        !CONFIG.mail_enabled() || self.verified_at.is_some()
+    }
+
+    /// The `accountKeys` object (upstream's `PrivateKeysResponseModel`), null without a key pair
+    pub fn account_keys_json(&self) -> Value {
+        if self.private_key.is_some() {
+            json!({
+                "publicKeyEncryptionKeyPair": {
+                    "wrappedPrivateKey": self.private_key,
+                    "publicKey": self.public_key,
+                    "signedPublicKey": null,
+                    "object": "publicKeyEncryptionKeyPair",
+                },
+                "securityState": null,
+                "signatureKeyPair": null,
+                "object": "privateKeys"
+            })
+        } else {
+            Value::Null
+        }
+    }
+
+    pub async fn to_json(&self, conn: &DbConn) -> Value {
+        // Organizations are not ported yet
+        let orgs_json: Vec<Value> = Vec::new();
+        let orgs_new_json: Vec<Value> = Vec::new();
+
+        let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await.is_empty();
+
+        // TODO: Might want to save the status field in the DB
+        let status = if self.password_hash.is_empty() {
+            UserStatus::Invited
+        } else {
+            UserStatus::Enabled
+        };
+
+        let account_keys = self.account_keys_json();
+
+        json!({
+            "_status": status as i32,
+            "accountKeys": account_keys,
+            "id": self.uuid,
+            "name": self.name,
+            "email": self.email,
+            "emailVerified": self.verified(),
+            "premium": true,
+            "premiumFromOrganization": false,
+            "culture": "en-US",
+            "twoFactorEnabled": twofactor_enabled,
+            "key": self.akey,
+            "privateKey": self.private_key,
+            "securityStamp": self.security_stamp,
+            "organizations": orgs_json,
+            "organizationsNew": orgs_new_json,
+            "providers": [],
+            "providerOrganizations": [],
+            "forcePasswordReset": false,
+            "avatarColor": self.avatar_color,
+            "usesKeyConnector": false,
+            "creationDate": format_date(&self.created_at),
+            "object": "profile",
+        })
+    }
+
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+
+        conn.query(
+            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                key_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
+                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
+                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
+                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
+                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
+                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
+                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
+        )
+        .bind(&self.uuid)
+        .bind(self.enabled)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .bind(self.verified_at)
+        .bind(self.last_verifying_at)
+        .bind(self.login_verify_count)
+        .bind(&self.email)
+        .bind(&self.email_new)
+        .bind(&self.email_new_token)
+        .bind(&self.name)
+        .bind(&self.password_hash)
+        .bind(&self.salt)
+        .bind(self.password_iterations)
+        .bind(&self.password_hint)
+        .bind(&self.akey)
+        .bind(&self.private_key)
+        .bind(&self.public_key)
+        .bind(&self._totp_secret)
+        .bind(&self.totp_recover)
+        .bind(&self.security_stamp)
+        .bind(&self.stamp_exception)
+        .bind(&self.equivalent_domains)
+        .bind(&self.excluded_globals)
+        .bind(self.client_kdf_type)
+        .bind(self.client_kdf_iter)
+        .bind(self.client_kdf_memory)
+        .bind(self.client_kdf_parallelism)
+        .bind(&self.api_key)
+        .bind(&self.avatar_color)
+        .bind(&self.external_id)
+        .bind(&self.key_id)
+        .execute()
+        .await
+        .map_res("Error saving user")
+    }
+
+    pub async fn update_uuid_revision(uuid: &UserId, conn: &DbConn) {
+        if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
+            warn!("Failed to update revision for {uuid}: {e:#?}");
+        }
+    }
+
+    async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?")
+            .bind(date)
+            .bind(uuid)
+            .execute()
+            .await
+            .map_res("Error updating user revision")
+    }
+
+    pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
+        let lower_mail = mail.to_lowercase();
+        conn.query("SELECT * FROM users WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
+    }
+
+    pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        conn.query("SELECT * FROM users WHERE uuid = ?").bind(uuid).first().await.ok().flatten()
+    }
+}
+
+impl Invitation {
+    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
+        conn.query("DELETE FROM invitations WHERE email = ?")
+            .bind(self.email)
+            .execute()
+            .await
+            .map_res("Error deleting invitation")
+    }
+
+    pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
+        let lower_mail = mail.to_lowercase();
+        conn.query("SELECT * FROM invitations WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
+    }
+
+    pub async fn take(mail: &str, conn: &DbConn) -> bool {
+        match Self::find_by_mail(mail, conn).await {
+            Some(invitation) => invitation.delete(conn).await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, AsRef, Deref, Display, From)]
+#[deref(forward)]
+#[from(forward)]
+pub struct UserId(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, AsRef, Deref, Display, From)]
+#[deref(forward)]
+#[from(forward)]
+pub struct KeyId(String);
+
+id_to_sql!(UserId, KeyId);

@@ -1,0 +1,600 @@
+// JWT handling
+//
+// Tokens are RS256 like upstream. The key is the `RSA_KEY` secret, the contents of a
+// Vaultwarden `rsa_key.pem`. Tokens are signed with WebCrypto, which runs natively, and
+// verified with jsonwebtoken, like upstream.
+use std::{
+    future::Future,
+    net::IpAddr,
+    sync::{LazyLock, OnceLock},
+};
+
+use axum::{extract::FromRequestParts, http::request::Parts};
+use chrono::{DateTime, TimeDelta, Utc};
+use data_encoding::BASE64URL_NOPAD;
+use hmac::{KeyInit, Mac};
+use jsonwebtoken::{Algorithm, DecodingKey, errors::ErrorKind};
+use serde::{de::DeserializeOwned, ser::Serialize};
+use worker::send::SendFuture;
+
+use crate::{
+    CONFIG,
+    api::ApiResult,
+    db::{
+        DbConn,
+        models::{Device, DeviceId, DeviceType, User, UserId, UserStampException},
+    },
+    error::Error,
+    util::header_str,
+};
+
+type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+const JWT_ALGORITHM: Algorithm = Algorithm::RS256;
+
+// Limit when BitWarden consider the token as expired
+pub static BW_EXPIRATION: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_minutes(5).unwrap());
+
+pub static DEFAULT_REFRESH_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(30).unwrap());
+pub static MOBILE_REFRESH_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_days(90).unwrap());
+pub static DEFAULT_ACCESS_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeDelta::try_hours(2).unwrap());
+/// The JOSE header jsonwebtoken writes for `Header::new(Algorithm::RS256)`
+const JWT_HEADER: &str = r#"{"typ":"JWT","alg":"RS256"}"#;
+
+pub static JWT_LOGIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|login", CONFIG.domain_origin()));
+static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
+    LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
+
+struct Keys {
+    /// PKCS#8 DER of the private key, imported into WebCrypto to sign
+    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code, reason = "Only used in the Workers runtime"))]
+    private_pkcs8: Vec<u8>,
+    public: DecodingKey,
+    prelogin_kdf: Vec<u8>,
+}
+
+static KEYS: OnceLock<Keys> = OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SIGNING_KEY: std::cell::RefCell<Option<web_sys::CryptoKey>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn initialize_keys() -> Result<(), Error> {
+    use rsa::{
+        RsaPrivateKey,
+        pkcs1::DecodeRsaPrivateKey,
+        pkcs8::{DecodePrivateKey, EncodePrivateKey},
+        traits::PublicKeyParts,
+    };
+
+    if KEYS.get().is_some() {
+        return Ok(());
+    }
+
+    let Ok(pem) = crate::env().secret("RSA_KEY").map(|s| s.to_string()) else {
+        err!("The RSA_KEY secret is not set. Run `pnpm run setup` to create it.")
+    };
+    // Same bytes as upstream's rsa_key.pem file, which OpenSSL writes with a trailing newline
+    let priv_key_buffer = format!("{}\n", pem.trim());
+
+    let Ok(priv_key) =
+        RsaPrivateKey::from_pkcs1_pem(&priv_key_buffer).or_else(|_| RsaPrivateKey::from_pkcs8_pem(&priv_key_buffer))
+    else {
+        err!("The RSA_KEY secret is not a PEM encoded RSA private key")
+    };
+    let Ok(private_pkcs8) = priv_key.to_pkcs8_der() else {
+        err!("Unable to encode the RSA private key")
+    };
+    let public = DecodingKey::from_rsa_raw_components(&priv_key.n().to_bytes_be(), &priv_key.e().to_bytes_be());
+
+    // Derived from the RSA key, so it stays the same across restarts without storing another secret
+    let mut mac = HmacSha256::new_from_slice(priv_key_buffer.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(b"prelogin-kdf");
+    let prelogin_kdf = mac.finalize().into_bytes().to_vec();
+
+    KEYS.set(Keys {
+        private_pkcs8: private_pkcs8.as_bytes().to_vec(),
+        public,
+        prelogin_kdf,
+    })
+    .ok();
+    Ok(())
+}
+
+fn keys() -> &'static Keys {
+    KEYS.get().expect("Keys are initialized before handling a request")
+}
+
+/// Returns an index in `0..len` derived from the email, the same for every request
+pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
+    let mut mac = HmacSha256::new_from_slice(&keys().prelogin_kdf).expect("HMAC accepts any key size");
+    mac.update(email.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
+}
+
+pub async fn encode_jwt<T: Serialize>(claims: &T) -> String {
+    let payload = serde_json::to_vec(claims).expect("Claims serialize to JSON");
+    let message = format!("{}.{}", BASE64URL_NOPAD.encode(JWT_HEADER.as_bytes()), BASE64URL_NOPAD.encode(&payload));
+    let signature = sign(message.as_bytes()).await.unwrap_or_else(|e| panic!("Error encoding jwt {e:?}"));
+    format!("{message}.{}", BASE64URL_NOPAD.encode(&signature))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sign(message: &[u8]) -> Result<Vec<u8>, Error> {
+    use crate::crypto::webcrypto;
+
+    if let Some(key) = SIGNING_KEY.with_borrow(Clone::clone) {
+        return webcrypto::sign_rs256(&key, message).await;
+    }
+    let key = webcrypto::import_rs256_key(&keys().private_pkcs8).await?;
+    SIGNING_KEY.set(Some(key.clone()));
+    webcrypto::sign_rs256(&key, message).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sign(_message: &[u8]) -> Result<Vec<u8>, Error> {
+    unimplemented!("Tokens are only signed in the Workers runtime")
+}
+
+pub fn decode_jwt<T: DeserializeOwned>(token: &str, issuer: String) -> Result<T, Error> {
+    let mut validation = jsonwebtoken::Validation::new(JWT_ALGORITHM);
+    validation.leeway = 30; // 30 seconds
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.set_issuer(&[issuer]);
+
+    let token = token.replace(char::is_whitespace, "");
+    match jsonwebtoken::decode(&token, &keys().public, &validation) {
+        Ok(d) => Ok(d.claims),
+        Err(err) => match *err.kind() {
+            ErrorKind::InvalidToken => err!("Token is invalid"),
+            ErrorKind::InvalidIssuer => err!("Issuer is invalid"),
+            ErrorKind::ExpiredSignature => err!("Token has expired"),
+            _ => err!(format!("Error decoding JWT: {:?}", err)),
+        },
+    }
+}
+
+pub fn decode_refresh(token: &str) -> Result<RefreshJwtClaims, Error> {
+    decode_jwt(token, JWT_LOGIN_ISSUER.to_string())
+}
+
+pub fn decode_login(token: &str) -> Result<LoginJwtClaims, Error> {
+    decode_jwt(token, JWT_LOGIN_ISSUER.to_string())
+}
+
+pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyClaims, Error> {
+    decode_jwt(token, JWT_REGISTER_VERIFY_ISSUER.to_string())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LoginJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: UserId,
+
+    pub premium: bool,
+    pub name: String,
+    pub email: String,
+    pub email_verified: bool,
+
+    // ---
+    // Disabled these keys to be added to the JWT since they could cause the JWT to get too large
+    // Also These key/value pairs are not used anywhere by either Vaultwarden or Bitwarden Clients
+    // Because these might get used in the future, and they are added by the Bitwarden Server, lets keep it, but then commented out
+    // See: https://github.com/dani-garcia/vaultwarden/issues/4156
+    // ---
+    // pub orgowner: Vec<String>,
+    // pub orgadmin: Vec<String>,
+    // pub orguser: Vec<String>,
+    // pub orgmanager: Vec<String>,
+
+    // user security_stamp
+    pub sstamp: String,
+    // device uuid
+    pub device: DeviceId,
+    // what kind of device, like FirefoxBrowser or Android derived from DeviceType
+    pub devicetype: String,
+    // the type of client_id, like web, cli, desktop, browser or mobile
+    pub client_id: String,
+
+    // [ "api", "offline_access" ]
+    pub scope: Vec<String>,
+    // [ "Application" ]
+    pub amr: Vec<String>,
+}
+
+impl LoginJwtClaims {
+    pub fn new(
+        device: &Device,
+        user: &User,
+        nbf: i64,
+        exp: i64,
+        scope: Vec<String>,
+        client_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        if exp <= (now + *BW_EXPIRATION).timestamp() {
+            warn!("Raise access_token lifetime to more than 5min.");
+        }
+
+        // Create the JWT claims struct, to send to the client
+        Self {
+            nbf,
+            exp,
+            iss: JWT_LOGIN_ISSUER.to_string(),
+            sub: user.uuid.clone(),
+            premium: true,
+            name: user.name.clone(),
+            email: user.email.clone(),
+            email_verified: user.verified(),
+            sstamp: user.security_stamp.clone(),
+            device: device.uuid.clone(),
+            devicetype: DeviceType::from_i32(device.atype).to_string(),
+            client_id: client_id.unwrap_or("undefined".to_owned()),
+            scope,
+            amr: vec!["Application".into()],
+        }
+    }
+
+    pub fn default(device: &Device, user: &User, auth_method: &AuthMethod, client_id: Option<String>) -> Self {
+        let time_now = Utc::now();
+        Self::new(
+            device,
+            user,
+            time_now.timestamp(),
+            (time_now + *DEFAULT_ACCESS_VALIDITY).timestamp(),
+            auth_method.scope_vec(),
+            client_id,
+            time_now,
+        )
+    }
+
+    pub async fn token(&self) -> String {
+        encode_jwt(&self).await
+    }
+
+    pub fn expires_in(&self) -> i64 {
+        self.exp - Utc::now().timestamp()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RegisterVerifyClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+
+    pub name: Option<String>,
+    pub verified: bool,
+}
+
+pub fn generate_register_verify_claims(email: String, name: Option<String>, verified: bool) -> RegisterVerifyClaims {
+    let time_now = Utc::now();
+    RegisterVerifyClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + TimeDelta::try_minutes(30).unwrap()).timestamp(),
+        iss: JWT_REGISTER_VERIFY_ISSUER.to_string(),
+        sub: email,
+        name,
+        verified,
+    }
+}
+
+//
+// Request guards, as axum extractors
+//
+// Extractors run on the single-threaded Workers event loop, so their futures are
+// wrapped in `SendFuture` to satisfy axum's `Send` bound.
+
+#[derive(Serialize, Deserialize)]
+pub struct Host {
+    pub host: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Host {
+    type Rejection = Error;
+
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        // DOMAIN, or the URL of the Worker when it is not set
+        Ok(Host {
+            host: CONFIG.domain(),
+        })
+    }
+}
+
+pub struct ClientHeaders {
+    pub device_type: i32,
+    pub ip: ClientIp,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientHeaders {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ip = ClientIp::from_request_parts(parts, state).await?;
+        // When unknown or unable to parse, return 'UnknownBrowser'
+        let device_type: i32 = header_str(&parts.headers, "device-type")
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(DeviceType::UnknownBrowser as i32);
+
+        Ok(ClientHeaders {
+            device_type,
+            ip,
+        })
+    }
+}
+
+pub struct Headers {
+    pub host: String,
+    pub device: Device,
+    pub user: User,
+    pub ip: ClientIp,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Headers {
+    type Rejection = Error;
+
+    fn from_request_parts(parts: &mut Parts, state: &S) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        SendFuture::new(async move {
+            let host = Host::from_request_parts(parts, state).await?.host;
+            let ip = ClientIp::from_request_parts(parts, state).await?;
+
+            // Get access_token
+            let access_token: &str = if let Some(a) = header_str(&parts.headers, "Authorization") {
+                if let Some(split) = a.rsplit("Bearer ").next() {
+                    split
+                } else {
+                    err_handler!("No access token provided")
+                }
+            } else {
+                err_handler!("No access token provided")
+            };
+
+            // Check JWT token is valid and get device and user from it
+            let Ok(claims) = decode_login(access_token) else {
+                err_handler!("Invalid claim")
+            };
+
+            let device_id = claims.device;
+            let user_id = claims.sub;
+
+            let Ok(conn) = DbConn::get() else {
+                err_handler!("Error getting DB")
+            };
+
+            let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
+                err_handler!("Invalid device id")
+            };
+
+            let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
+                err_handler!("Device has no user associated")
+            };
+
+            if user.security_stamp != claims.sstamp {
+                if let Some(stamp_exception) =
+                    user.stamp_exception.as_deref().and_then(|s| serde_json::from_str::<UserStampException>(s).ok())
+                {
+                    // Check if the stamp exception has expired first.
+                    // Stamp exceptions name the next allowed (Rocket) routes. None of those routes are
+                    // ported yet, so a valid exception can't match.
+                    if Utc::now().timestamp() > stamp_exception.expire {
+                        // If the stamp exception has been expired remove it from the database.
+                        // This prevents checking this stamp exception for new requests.
+                        let mut user = user;
+                        user.reset_stamp_exception();
+                        if let Err(e) = user.save(&conn).await {
+                            error!("Error updating user: {e:#?}");
+                        }
+                        err_handler!("Stamp exception is expired")
+                    }
+                    err_handler!("Invalid security stamp: Current route and exception route do not match")
+                }
+                err_handler!("Invalid security stamp")
+            }
+
+            Ok(Headers {
+                host,
+                device,
+                user,
+                ip,
+            })
+        })
+    }
+}
+
+//
+// Client IP address detection
+//
+pub struct ClientIp {
+    pub ip: IpAddr,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        // Cloudflare sets this header to the address of the client, it can't be spoofed
+        let ip = header_str(&parts.headers, "CF-Connecting-IP")
+            .and_then(|ip| ip.parse().ok())
+            .unwrap_or_else(|| "0.0.0.0".parse().unwrap());
+
+        Ok(ClientIp {
+            ip,
+        })
+    }
+}
+
+pub struct ClientVersion(pub semver::Version);
+
+// Like a Rocket `Option<ClientVersion>` guard, a missing or invalid version is `None`
+impl<S: Send + Sync> axum::extract::OptionalFromRequestParts<S> for ClientVersion {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Option<Self>, Self::Rejection> {
+        let version = header_str(&parts.headers, "Bitwarden-Client-Version");
+        Ok(version.and_then(|v| semver::Version::parse(v).ok()).map(ClientVersion))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum AuthMethod {
+    OrgApiKey,
+    Password,
+    Sso,
+    UserApiKey,
+}
+
+impl AuthMethod {
+    pub fn scope(&self) -> String {
+        match self {
+            AuthMethod::OrgApiKey => "api.organization".to_owned(),
+            AuthMethod::UserApiKey => "api".to_owned(),
+            AuthMethod::Password | AuthMethod::Sso => "api offline_access".to_owned(),
+        }
+    }
+
+    pub fn scope_vec(&self) -> Vec<String> {
+        self.scope().split_whitespace().map(str::to_owned).collect()
+    }
+
+    pub fn check_scope(&self, scope: Option<&String>) -> ApiResult<String> {
+        let method_scope = self.scope();
+        match scope {
+            None => err!("Missing scope"),
+            Some(scope) if scope == &method_scope => Ok(method_scope),
+            Some(scope) => err!(format!("Scope ({}) not supported", scope.escape_debug())),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum TokenWrapper {
+    Access(String),
+    Refresh(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefreshJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: AuthMethod,
+
+    pub device_token: String,
+
+    pub token: Option<TokenWrapper>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuthTokens {
+    pub refresh_claims: RefreshJwtClaims,
+    pub access_claims: LoginJwtClaims,
+}
+
+impl AuthTokens {
+    pub async fn refresh_token(&self) -> String {
+        encode_jwt(&self.refresh_claims).await
+    }
+
+    pub async fn access_token(&self) -> String {
+        self.access_claims.token().await
+    }
+
+    pub fn expires_in(&self) -> i64 {
+        self.access_claims.expires_in()
+    }
+
+    pub fn scope(&self) -> String {
+        self.refresh_claims.sub.scope()
+    }
+
+    // Create refresh_token and access_token with default validity
+    pub fn new(device: &Device, user: &User, sub: AuthMethod, client_id: Option<String>) -> Self {
+        let time_now = Utc::now();
+
+        let access_claims = LoginJwtClaims::default(device, user, &sub, client_id);
+
+        let validity = if device.is_mobile() {
+            *MOBILE_REFRESH_VALIDITY
+        } else {
+            *DEFAULT_REFRESH_VALIDITY
+        };
+
+        let refresh_claims = RefreshJwtClaims {
+            nbf: time_now.timestamp(),
+            exp: (time_now + validity).timestamp(),
+            iss: JWT_LOGIN_ISSUER.to_string(),
+            sub,
+            device_token: device.refresh_token.clone(),
+            token: None,
+        };
+
+        Self {
+            refresh_claims,
+            access_claims,
+        }
+    }
+}
+
+pub async fn refresh_tokens(
+    ip: &ClientIp,
+    refresh_token: &str,
+    client_id: Option<String>,
+    conn: &DbConn,
+) -> ApiResult<(Device, AuthTokens)> {
+    let refresh_claims = match decode_refresh(refresh_token) {
+        Err(err) => {
+            error!("Failed to decode refresh_token from {}: {err:?}", ip.ip);
+            err_silent!("Invalid refresh token")
+        }
+        Ok(claims) => claims,
+    };
+
+    // Get device by refresh token
+    let Some(mut device) = Device::find_by_refresh_token(&refresh_claims.device_token, conn).await else {
+        err!("Invalid refresh token")
+    };
+
+    // Save to update `updated_at`.
+    device.save(true, conn).await?;
+
+    let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
+        err!("Impossible to find user")
+    };
+
+    let auth_tokens = match refresh_claims.sub {
+        AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),
+        AuthMethod::Password => AuthTokens::new(&device, &user, refresh_claims.sub, client_id),
+        _ => err!("Invalid auth method, cannot refresh token"),
+    };
+
+    Ok((device, auth_tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_header_matches_jsonwebtoken() {
+        let header = serde_json::to_string(&jsonwebtoken::Header::new(JWT_ALGORITHM)).unwrap();
+        assert_eq!(header, JWT_HEADER);
+    }
+}

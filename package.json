@@ -1,0 +1,25 @@
+{
+  "name": "vwcf",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "packageManager": "pnpm@12.15.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "web-vault": "node scripts/web-vault.mjs",
+    "dev": "node scripts/web-vault.mjs && wrangler d1 migrations apply DB --local && wrangler dev",
+    "deploy": "node scripts/deploy.mjs",
+    "db:check": "node scripts/db-check.mjs",
+    "test:e2e": "node tests/e2e.mjs",
+    "upstream:sync": "node scripts/upstream.mjs"
+  },
+  "devDependencies": {
+    "handlebars": "^4.7.10",
+    "sass": "^1.108.2",
+    "semver": "^7.7.3",
+    "wrangler": "^4.169.1"
+  }
+}

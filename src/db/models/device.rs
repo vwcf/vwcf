@@ -1,0 +1,229 @@
+use chrono::{NaiveDateTime, Utc};
+use data_encoding::BASE64URL;
+use derive_more::{AsRef, Display, From};
+
+use crate::{
+    api::EmptyResult,
+    crypto,
+    db::{DbConn, id_to_sql, sqlite},
+    error::MapResult,
+    util::get_uuid,
+};
+
+use super::UserId;
+
+#[derive(Deserialize)]
+pub struct Device {
+    pub uuid: DeviceId,
+    #[serde(deserialize_with = "sqlite::datetime")]
+    pub created_at: NaiveDateTime,
+    #[serde(deserialize_with = "sqlite::datetime")]
+    pub updated_at: NaiveDateTime,
+
+    pub user_uuid: UserId,
+
+    pub name: String,
+    pub atype: i32, // https://github.com/bitwarden/server/blob/8d547dcc280babab70dd4a3c94ced6a34b12dfbf/src/Core/Enums/DeviceType.cs
+    pub push_uuid: Option<PushId>,
+    pub push_token: Option<String>,
+
+    pub refresh_token: String,
+    pub twofactor_remember: Option<String>,
+}
+
+/// Local methods
+impl Device {
+    pub fn new(uuid: DeviceId, user_uuid: UserId, name: String, atype: i32) -> Self {
+        let now = Utc::now().naive_utc();
+
+        Self {
+            uuid,
+            created_at: now,
+            updated_at: now,
+
+            user_uuid,
+            name,
+            atype,
+
+            push_uuid: Some(PushId(get_uuid())),
+            push_token: None,
+            refresh_token: Device::generate_refresh_token(),
+            twofactor_remember: None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn generate_refresh_token() -> String {
+        crypto::encode_random_bytes::<64>(&BASE64URL)
+    }
+
+    pub fn is_mobile(&self) -> bool {
+        matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
+    }
+}
+
+/// Database methods
+impl Device {
+    pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
+        if update_time {
+            self.updated_at = Utc::now().naive_utc();
+        }
+
+        conn.query(
+            "INSERT INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid, push_token,
+                refresh_token, twofactor_remember)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT (uuid, user_uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, name = ?5, atype = ?6,
+                push_uuid = ?7, push_token = ?8, refresh_token = ?9, twofactor_remember = ?10",
+        )
+        .bind(&self.uuid)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .bind(&self.user_uuid)
+        .bind(&self.name)
+        .bind(self.atype)
+        .bind(&self.push_uuid)
+        .bind(&self.push_token)
+        .bind(&self.refresh_token)
+        .bind(&self.twofactor_remember)
+        .execute()
+        .await
+        .map_res("Error saving device")
+    }
+
+    pub async fn find_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        conn.query("SELECT * FROM devices WHERE uuid = ? AND user_uuid = ?")
+            .bind(uuid)
+            .bind(user_uuid)
+            .first()
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        conn.query("SELECT * FROM devices WHERE user_uuid = ?")
+            .bind(user_uuid)
+            .all()
+            .await
+            .expect("Error loading devices")
+    }
+
+    pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
+        conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
+    }
+
+    pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        // Generate a new token per device.
+        // We cannot do a single UPDATE with one value because each device needs a unique token.
+        let devices = Self::find_by_user(user_uuid, conn).await;
+        for mut device in devices {
+            device.refresh_token = Device::generate_refresh_token();
+            device.twofactor_remember = None;
+            device.save(false, conn).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Display)]
+pub enum DeviceType {
+    #[display("Android")]
+    Android = 0,
+    #[display("iOS")]
+    Ios = 1,
+    #[display("Chrome Extension")]
+    ChromeExtension = 2,
+    #[display("Firefox Extension")]
+    FirefoxExtension = 3,
+    #[display("Opera Extension")]
+    OperaExtension = 4,
+    #[display("Edge Extension")]
+    EdgeExtension = 5,
+    #[display("Windows")]
+    WindowsDesktop = 6,
+    #[display("macOS")]
+    MacOsDesktop = 7,
+    #[display("Linux")]
+    LinuxDesktop = 8,
+    #[display("Chrome")]
+    ChromeBrowser = 9,
+    #[display("Firefox")]
+    FirefoxBrowser = 10,
+    #[display("Opera")]
+    OperaBrowser = 11,
+    #[display("Edge")]
+    EdgeBrowser = 12,
+    #[display("Internet Explorer")]
+    IEBrowser = 13,
+    #[display("Unknown Browser")]
+    UnknownBrowser = 14,
+    #[display("Android")]
+    AndroidAmazon = 15,
+    #[display("UWP")]
+    Uwp = 16,
+    #[display("Safari")]
+    SafariBrowser = 17,
+    #[display("Vivaldi")]
+    VivaldiBrowser = 18,
+    #[display("Vivaldi Extension")]
+    VivaldiExtension = 19,
+    #[display("Safari Extension")]
+    SafariExtension = 20,
+    #[display("SDK")]
+    Sdk = 21,
+    #[display("Server")]
+    Server = 22,
+    #[display("Windows CLI")]
+    WindowsCLI = 23,
+    #[display("macOS CLI")]
+    MacOsCLI = 24,
+    #[display("Linux CLI")]
+    LinuxCLI = 25,
+    #[display("DuckDuckGo")]
+    DuckDuckGoBrowser = 26,
+}
+
+impl DeviceType {
+    #[expect(clippy::match_same_arms, reason = "Specifically define 14 and have a fallback for new types")]
+    pub fn from_i32(value: i32) -> DeviceType {
+        match value {
+            0 => DeviceType::Android,
+            1 => DeviceType::Ios,
+            2 => DeviceType::ChromeExtension,
+            3 => DeviceType::FirefoxExtension,
+            4 => DeviceType::OperaExtension,
+            5 => DeviceType::EdgeExtension,
+            6 => DeviceType::WindowsDesktop,
+            7 => DeviceType::MacOsDesktop,
+            8 => DeviceType::LinuxDesktop,
+            9 => DeviceType::ChromeBrowser,
+            10 => DeviceType::FirefoxBrowser,
+            11 => DeviceType::OperaBrowser,
+            12 => DeviceType::EdgeBrowser,
+            13 => DeviceType::IEBrowser,
+            14 => DeviceType::UnknownBrowser,
+            15 => DeviceType::AndroidAmazon,
+            16 => DeviceType::Uwp,
+            17 => DeviceType::SafariBrowser,
+            18 => DeviceType::VivaldiBrowser,
+            19 => DeviceType::VivaldiExtension,
+            20 => DeviceType::SafariExtension,
+            21 => DeviceType::Sdk,
+            22 => DeviceType::Server,
+            23 => DeviceType::WindowsCLI,
+            24 => DeviceType::MacOsCLI,
+            25 => DeviceType::LinuxCLI,
+            26 => DeviceType::DuckDuckGoBrowser,
+            _ => DeviceType::UnknownBrowser,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Display, From, Hash, PartialEq, Eq, Serialize, Deserialize, AsRef)]
+pub struct DeviceId(String);
+
+#[derive(Clone, Debug, Display, From, Serialize, Deserialize)]
+pub struct PushId(pub String);
+
+id_to_sql!(DeviceId, PushId);
