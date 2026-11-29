@@ -1,0 +1,404 @@
+//
+// Web Headers and caching
+//
+use std::{collections::HashMap, fmt, str::FromStr};
+
+use axum::{
+    body::Body,
+    http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header},
+};
+use chrono::{DateTime, NaiveDateTime};
+use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
+
+use crate::{CONFIG, config::SUPPORTED_FEATURE_FLAGS};
+
+/// What upstream's `AppHeaders` and `Cors` fairings need from a request, taken before the
+/// request is routed.
+pub struct RequestInfo {
+    path: String,
+    method: Method,
+    origin: Option<String>,
+    request_headers: Option<HeaderValue>,
+    request_method: Option<HeaderValue>,
+}
+
+impl RequestInfo {
+    pub fn new<B>(req: &axum::http::Request<B>) -> Self {
+        let headers = req.headers();
+        Self {
+            path: req.uri().path().to_owned(),
+            method: req.method().clone(),
+            origin: header_str(headers, "Origin").map(str::to_owned),
+            request_headers: headers.get("Access-Control-Request-Headers").cloned(),
+            request_method: headers.get("Access-Control-Request-Method").cloned(),
+        }
+    }
+
+    // Check a request's `Origin` header against the list of allowed origins.
+    // If a match exists, return it. Otherwise, return None.
+    fn allowed_origin(&self) -> Option<&str> {
+        let origin = self.origin.as_deref()?;
+        let safari_extension_origin = "file://";
+        let desktop_custom_file_origin = "bw-desktop-file://bundle";
+
+        (origin == CONFIG.domain_origin() || origin == safari_extension_origin || origin == desktop_custom_file_origin)
+            .then_some(origin)
+    }
+
+    /// The response to a CORS preflight request.
+    pub fn preflight_response(&self) -> Option<Response<Body>> {
+        if self.method != Method::OPTIONS {
+            return None;
+        }
+        let mut res = Response::new(Body::empty());
+        let headers = res.headers_mut();
+        let empty = HeaderValue::from_static("");
+        headers.insert("Access-Control-Allow-Methods", self.request_method.clone().unwrap_or_else(|| empty.clone()));
+        headers.insert("Access-Control-Allow-Headers", self.request_headers.clone().unwrap_or(empty));
+        headers.insert("Access-Control-Allow-Credentials", HeaderValue::from_static("true"));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        Some(res)
+    }
+
+    /// Port of upstream's `Cors` and `AppHeaders` fairings.
+    pub fn finalize(&self, res: &mut Response<Body>) {
+        if let Some(origin) = self.allowed_origin().and_then(|o| HeaderValue::from_str(o).ok()) {
+            res.headers_mut().insert("Access-Control-Allow-Origin", origin);
+        }
+        if res.status() == StatusCode::SWITCHING_PROTOCOLS {
+            return;
+        }
+
+        let is_image = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("image/"));
+        let headers = res.headers_mut();
+
+        // NOTE: When modifying or adding security headers be sure to also update the diagnostic checks in `src/static/scripts/admin_diagnostics.js` in `checkSecurityHeaders`
+        set(
+            headers,
+            "Permissions-Policy",
+            "accelerometer=(), ambient-light-sensor=(), autoplay=(), battery=(), camera=(), display-capture=(), document-domain=(), encrypted-media=(), execution-while-not-rendered=(), execution-while-out-of-viewport=(), fullscreen=(), geolocation=(), gyroscope=(), keyboard-map=(), magnetometer=(), microphone=(), midi=(), payment=(), picture-in-picture=(), screen-wake-lock=(), sync-xhr=(), usb=(), web-share=(), xr-spatial-tracking=()",
+        );
+        set(headers, "Referrer-Policy", "same-origin");
+        set(headers, "X-Content-Type-Options", "nosniff");
+        set(headers, "X-Robots-Tag", "noindex, nofollow");
+
+        // Obsolete in modern browsers, unsafe (XS-Leak), and largely replaced by CSP
+        set(headers, "X-XSS-Protection", "0");
+
+        // The `Cross-Origin-Resource-Policy` header should not be set on images or on the `icon_external` route.
+        // Otherwise some clients, like the Bitwarden Desktop, will fail to download the icons
+        if !(is_image || self.path.starts_with("/icons/")) {
+            set(headers, "Cross-Origin-Resource-Policy", "same-origin");
+        }
+
+        let csp = if is_image {
+            // Prevent scripts, frames, objects, etc., from loading with images, mainly for SVG images, since these could contain JavaScript and other unsafe items.
+            // Even though we sanitize SVG images before storing and viewing them, it's better to prevent allowing these elements.
+            String::from(
+                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-src 'none'; object-src 'none",
+            )
+        } else {
+            format!(
+                "default-src 'none'; \
+                font-src 'self'; \
+                manifest-src 'self'; \
+                base-uri 'self'; \
+                form-action 'self'; \
+                media-src 'self'; \
+                object-src 'self' blob:; \
+                script-src 'self' 'wasm-unsafe-eval'; \
+                style-src 'self' 'unsafe-inline'; \
+                child-src 'self' https://*.duosecurity.com https://*.duofederal.com; \
+                frame-src 'self' https://*.duosecurity.com https://*.duofederal.com; \
+                frame-ancestors 'self' \
+                chrome-extension://nngceckbapebfimnlniiiahkandclblb \
+                chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh \
+                moz-extension://*; \
+                img-src 'self' data: \
+                https://haveibeenpwned.com \
+                {icon_service_csp}; \
+                connect-src 'self' \
+                https://api.pwnedpasswords.com \
+                https://api.2fa.directory \
+                https://app.simplelogin.io/api/ \
+                https://app.addy.io/api/ \
+                https://api.fastmail.com/ \
+                https://api.forwardemail.net;\
+                ",
+                icon_service_csp = CONFIG._icon_service_csp(),
+            )
+        };
+        if let Ok(csp) = HeaderValue::from_str(&csp) {
+            headers.insert("Content-Security-Policy", csp);
+        }
+        set(headers, "X-Frame-Options", "SAMEORIGIN");
+
+        // Disable cache unless otherwise specified
+        if !headers.contains_key(header::CACHE_CONTROL) {
+            set(headers, "Cache-Control", "no-cache, no-store, max-age=0");
+        }
+    }
+}
+
+fn set(headers: &mut HeaderMap, name: &'static str, value: &'static str) {
+    headers.insert(name, HeaderValue::from_static(value));
+}
+
+pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+//
+// Logging, to the Workers console
+//
+struct ConsoleLogger;
+
+impl log::Log for ConsoleLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let message = format!("[{}][{}] {}", record.target(), record.level(), record.args());
+        #[cfg(target_arch = "wasm32")]
+        match record.level() {
+            log::Level::Error => worker::console_error!("{message}"),
+            log::Level::Warn => worker::console_warn!("{message}"),
+            log::Level::Info => worker::console_log!("{message}"),
+            log::Level::Debug | log::Level::Trace => worker::console_debug!("{message}"),
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("{message}");
+    }
+
+    fn flush(&self) {}
+}
+
+pub fn init_logging() {
+    static LOGGER: ConsoleLogger = ConsoleLogger;
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
+pub fn get_uuid() -> String {
+    uuid::Builder::from_random_bytes(crate::crypto::get_random_bytes::<16>()).into_uuid().to_string()
+}
+
+//
+// String util methods
+//
+#[inline]
+pub fn lcase_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        None => String::new(),
+        Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+    }
+}
+
+pub fn try_parse_string<S, T>(string: Option<S>) -> Option<T>
+where
+    S: AsRef<str>,
+    T: FromStr,
+{
+    if let Some(Ok(value)) = string.map(|s| s.as_ref().parse::<T>()) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+//
+// Date util methods
+//
+
+/// Formats a UTC-offset `NaiveDateTime` in the format used by Bitwarden API
+/// responses with "date" fields (`CreationDate`, `RevisionDate`, etc.).
+pub fn format_date(dt: &NaiveDateTime) -> String {
+    dt.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// Validates and formats a RFC3339 timestamp
+/// If parsing fails it will return the start of the unix datetime
+pub fn validate_and_format_date(dt: &str) -> String {
+    match DateTime::parse_from_rfc3339(dt) {
+        Ok(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        _ => String::from("1970-01-01T00:00:00.000000Z"),
+    }
+}
+
+/// Returns true or false if an email address is valid or not
+///
+/// Some extra checks instead of only using email_address
+/// This prevents from weird email formats still excepted but in the end invalid
+pub fn is_valid_email(email: &str) -> bool {
+    let Ok(email) = email_address::EmailAddress::from_str(email) else {
+        return false;
+    };
+    let Ok(email_url) = url::Url::parse(&format!("https://{}", email.domain())) else {
+        return false;
+    };
+    email_url.domain().is_some() && email_url.path() == "/" && email_url.query().is_none()
+}
+
+//
+// Deserialization methods
+//
+pub type JsonMap = serde_json::Map<String, Value>;
+
+#[derive(Serialize, Deserialize)]
+pub struct LowerCase<T: DeserializeOwned> {
+    #[serde(deserialize_with = "lowercase_deserialize")]
+    #[serde(flatten)]
+    pub data: T,
+}
+
+impl Default for LowerCase<Value> {
+    fn default() -> Self {
+        Self {
+            data: Value::Null,
+        }
+    }
+}
+
+// https://github.com/serde-rs/serde/issues/586
+pub fn lowercase_deserialize<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+where
+    T: DeserializeOwned,
+    D: Deserializer<'de>,
+{
+    let d = deserializer.deserialize_any(LowerCaseVisitor)?;
+    T::deserialize(d).map_err(de::Error::custom)
+}
+
+struct LowerCaseVisitor;
+
+impl<'de> Visitor<'de> for LowerCaseVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an object or an array")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut result_map = JsonMap::new();
+
+        while let Some((key, value)) = map.next_entry()? {
+            result_map.insert(process_json_key(key), convert_json_key_lcase_first(value));
+        }
+
+        Ok(Value::Object(result_map))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut result_seq = Vec::<Value>::new();
+
+        while let Some(value) = seq.next_element()? {
+            result_seq.push(convert_json_key_lcase_first(value));
+        }
+
+        Ok(Value::Array(result_seq))
+    }
+}
+
+// Inner function to handle a special case for the 'ssn' key.
+// This key is part of the Identity Cipher (Social Security Number)
+fn process_json_key(key: &str) -> String {
+    match key.to_lowercase().as_ref() {
+        "ssn" => "ssn".into(),
+        _ => lcase_first(key),
+    }
+}
+
+pub fn deser_opt_nonempty_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: From<String>,
+{
+    use serde::Deserialize;
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(|s| {
+        if s.is_empty() {
+            None
+        } else {
+            Some(T::from(s))
+        }
+    }))
+}
+
+pub fn convert_json_key_lcase_first(src_json: Value) -> Value {
+    match src_json {
+        Value::Array(elm) => {
+            let mut new_array: Vec<Value> = Vec::with_capacity(elm.len());
+
+            for obj in elm {
+                new_array.push(convert_json_key_lcase_first(obj));
+            }
+            Value::Array(new_array)
+        }
+
+        Value::Object(obj) => {
+            let mut json_map = JsonMap::new();
+            for (key, value) in obj {
+                match (key, value) {
+                    (key, Value::Object(elm)) => {
+                        let inner_value = convert_json_key_lcase_first(Value::Object(elm));
+                        json_map.insert(process_json_key(&key), inner_value);
+                    }
+
+                    (key, Value::Array(elm)) => {
+                        let mut inner_array: Vec<Value> = Vec::with_capacity(elm.len());
+
+                        for inner_obj in elm {
+                            inner_array.push(convert_json_key_lcase_first(inner_obj));
+                        }
+
+                        json_map.insert(process_json_key(&key), Value::Array(inner_array));
+                    }
+
+                    (key, value) => {
+                        json_map.insert(process_json_key(&key), value);
+                    }
+                }
+            }
+
+            Value::Object(json_map)
+        }
+
+        value => value,
+    }
+}
+
+pub enum FeatureFlagFilter {
+    ValidOnly,
+}
+
+/// Parses the experimental client feature flags string into a HashMap.
+pub fn parse_experimental_client_feature_flags(
+    experimental_client_feature_flags: &str,
+    filter_mode: &FeatureFlagFilter,
+) -> HashMap<String, bool> {
+    experimental_client_feature_flags
+        .split(',')
+        .map(str::trim)
+        .filter(|flag| !flag.is_empty())
+        .filter(|flag| match filter_mode {
+            FeatureFlagFilter::ValidOnly => SUPPORTED_FEATURE_FLAGS.contains(flag),
+        })
+        .map(|flag| (flag.to_owned(), true))
+        .collect()
+}

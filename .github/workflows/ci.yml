@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --target wasm32-unknown-unknown
+      - run: cargo test
+
+  worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm install --frozen-lockfile
+
+      - name: Check that generated files match upstream.json
+        run: |
+          pnpm upstream:sync "$(jq -r .vaultwarden.tag upstream.json)"
+          git diff --exit-code
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: pnpm db:check
+
+      - run: pnpm web-vault
+      - run: pnpm test:e2e

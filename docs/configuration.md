@@ -1,0 +1,38 @@
+# Configuration
+
+vwcf uses Vaultwarden's settings, with the same names. Set them as variables of the Worker:
+in the Cloudflare dashboard, open **Workers & Pages** → **vwcf** → **Settings** →
+**Variables and Secrets**. Deploys keep them. Changes apply within a few seconds.
+
+You can also set them under `vars` in `wrangler.jsonc`. Those values replace the ones from the
+dashboard on every deploy.
+
+## Settings
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DOMAIN` | The URL of the Worker | The URL of your vault, for example `https://vault.example.com`. Set it when you use a custom domain. |
+| `SIGNUPS_ALLOWED` | `true` | Whether anyone can create an account. Set it to `false` once you have created yours. |
+| `SIGNUPS_DOMAINS_WHITELIST` | | Comma-separated email domains, like `example.com,example.org`. When set, only addresses from these domains can create an account, even when `SIGNUPS_ALLOWED` is `false`. |
+| `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
+| `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
+| `ICON_SERVICE` | `bitwarden` | Where website icons come from: `bitwarden`, `duckduckgo`, `google`, or a URL with `{}` in place of the domain, like `https://icons.example.com/{}.png`. |
+| `ICON_REDIRECT_CODE` | `302` | The HTTP redirect to the icon service: `301`, `302`, `307` or `308`. |
+| `CLIENT_SUPPRESS_ONBOARDING` | `false` | Hide the welcome dialogs, extension prompts and premium offers in the clients. |
+| `FILL_ASSIST_RULES_URL` | `https://fillassist.bitwarden.com` | The source of autofill rules for websites. |
+| `EXPERIMENTAL_CLIENT_FEATURE_FLAGS` | | Comma-separated feature flags to enable in the clients. Only the [flags Vaultwarden supports](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/config.rs#L1497) apply. |
+| `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
+
+`ICON_SERVICE` and `PASSWORD_HINTS_ALLOWED` also change the web vault itself. For that part,
+set them in `wrangler.jsonc` and deploy.
+
+## Secrets
+
+| Secret | Description |
+| --- | --- |
+| `RSA_KEY` | The key that signs login sessions, created by `pnpm run deploy`. Changing it logs out every device. |
+
+## Rate limits
+
+Like Vaultwarden, vwcf limits logins to 10 a minute, and other requests that don't need an
+account to 50 a minute, per IP address. To change these, edit `ratelimits` in `wrangler.jsonc`.

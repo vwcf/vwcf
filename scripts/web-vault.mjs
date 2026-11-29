@@ -1,0 +1,187 @@
+// Prepares ./web-vault, the static assets served with the Worker: the web vault
+// release pinned in upstream.json, Vaultwarden's CSS adjustments for it, the
+// images under /vw_static and the security headers Vaultwarden sends.
+
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import Handlebars from 'handlebars';
+import * as sass from 'sass';
+import semver from 'semver';
+import { CACHE, ROOT, download, envBool, readPin, readWranglerVars, run } from './lib.mjs';
+
+const MAX_ASSET_SIZE = 25 * 1024 * 1024; // Workers static assets limit per file
+const TARGET = join(ROOT, 'web-vault');
+
+const { webVault } = readPin();
+const version = webVault.version.replace(/^v/, '');
+const vars = readWranglerVars();
+
+if (installedVersion() !== version) await install();
+mkdirSync(join(TARGET, 'css'), { recursive: true });
+writeFileSync(join(TARGET, 'css', 'vaultwarden.css'), renderCss());
+cpSync(join(ROOT, 'src', 'static', 'images'), join(TARGET, 'vw_static'), { recursive: true });
+writeFileSync(join(TARGET, '_headers'), securityHeaders());
+console.log(`Web vault ${version} ready in ${relative(ROOT, TARGET)}/`);
+
+function installedVersion() {
+  try {
+    return JSON.parse(readFileSync(join(TARGET, 'vw-version.json'), 'utf8')).version;
+  } catch {
+    return null;
+  }
+}
+
+async function install() {
+  const name = `bw_web_${webVault.version}.tar.gz`;
+  const archive = join(CACHE, name);
+  mkdirSync(CACHE, { recursive: true });
+  if (!existsSync(archive) || sha256(readFileSync(archive)) !== webVault.sha256) {
+    console.log(`Downloading web vault ${version}`);
+    const url = `https://github.com/dani-garcia/bw_web_builds/releases/download/${webVault.version}/${name}`;
+    const data = await download(url);
+    if (sha256(data) !== webVault.sha256) throw new Error(`${name} does not match the sha256 in upstream.json`);
+    writeFileSync(archive, data);
+  }
+
+  // The archive contains a single `web-vault` folder. Extract with relative paths,
+  // which both GNU tar and bsdtar (Windows) handle.
+  const extract = join(CACHE, 'web-vault-extract');
+  rmSync(extract, { recursive: true, force: true });
+  mkdirSync(extract);
+  run('tar', ['-xzf', join('..', name)], { cwd: extract });
+
+  rmSync(TARGET, { recursive: true, force: true });
+  cpSync(join(extract, 'web-vault'), TARGET, { recursive: true });
+  rmSync(extract, { recursive: true, force: true });
+
+  for (const file of walk(TARGET)) {
+    // Source maps are not needed, and some are larger than an asset may be
+    if (file.endsWith('.map')) rmSync(file);
+    else if (statSync(file).size > MAX_ASSET_SIZE) throw new Error(`${file} is larger than 25 MiB`);
+  }
+}
+
+function* walk(dir) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) yield* walk(path);
+    else yield path;
+  }
+}
+
+function sha256(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+// Port of upstream's `vaultwarden_css` (src/api/web.rs), rendered at build time.
+// Features vwcf does not support yet are hidden.
+function renderCss() {
+  const dir = join(ROOT, 'src', 'static', 'templates', 'scss');
+  const hbs = Handlebars.create();
+  hbs.registerHelper('not', (value) => !value);
+  hbs.registerHelper('or', (...values) => values.slice(0, -1).some(Boolean));
+  hbs.registerHelper('webver', (range) => semver.satisfies(version, range));
+  hbs.registerPartial('scss/user.vaultwarden.scss', readFileSync(join(dir, 'user.vaultwarden.scss.hbs'), 'utf8'));
+
+  const signupsAllowed = envBool(vars, 'SIGNUPS_ALLOWED', true);
+  const whitelist = String(process.env.SIGNUPS_DOMAINS_WHITELIST ?? vars.SIGNUPS_DOMAINS_WHITELIST ?? '').trim();
+  const invitationsAllowed = envBool(vars, 'INVITATIONS_ALLOWED', true);
+
+  const template = hbs.compile(readFileSync(join(dir, 'vaultwarden.scss.hbs'), 'utf8'), { noEscape: true });
+  const scss = template({
+    email_change_allowed: false,
+    emergency_access_allowed: false,
+    load_user_scss: true,
+    mail_2fa_enabled: false,
+    mail_enabled: false,
+    sends_allowed: false,
+    remember_2fa_disabled: false,
+    password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
+    // Same as upstream's `is_signup_disabled` without mail
+    signup_disabled: !signupsAllowed && !whitelist && !invitationsAllowed,
+    sso_enabled: false,
+    sso_only: false,
+    webauthn_2fa_supported: false,
+    yubico_enabled: false,
+  });
+  return sass.compileString(scss, { style: 'compressed' }).css;
+}
+
+// Port of upstream's `AppHeaders` fairing (src/util.rs) for the static files.
+function securityHeaders() {
+  const iconService = String(process.env.ICON_SERVICE ?? vars.ICON_SERVICE ?? 'bitwarden');
+  const iconServiceUrl =
+    {
+      bitwarden: 'https://icons.bitwarden.net/{}/icon.png',
+      duckduckgo: 'https://icons.duckduckgo.com/ip3/{}.ico',
+      google: 'https://www.google.com/s2/favicons?domain={}&sz=32',
+    }[iconService] ?? iconService;
+  let iconServiceCsp = iconServiceUrl.split('{')[0];
+  if (iconService === 'google') iconServiceCsp += ' https://*.gstatic.com/favicon';
+  const allowedIframeAncestors = vars.ALLOWED_IFRAME_ANCESTORS ?? '';
+  const allowedConnectSrc = vars.ALLOWED_CONNECT_SRC ?? '';
+
+  const csp = [
+    "default-src 'none'",
+    "font-src 'self'",
+    "manifest-src 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "media-src 'self'",
+    "object-src 'self' blob:",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+    "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+    `frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* ${allowedIframeAncestors}`,
+    `img-src 'self' data: https://haveibeenpwned.com ${iconServiceCsp}`,
+    `connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net ${allowedConnectSrc}`,
+  ]
+    .map((directive) => directive.trim())
+    .join('; ');
+
+  const permissions = [
+    'accelerometer',
+    'ambient-light-sensor',
+    'autoplay',
+    'battery',
+    'camera',
+    'display-capture',
+    'document-domain',
+    'encrypted-media',
+    'execution-while-not-rendered',
+    'execution-while-out-of-viewport',
+    'fullscreen',
+    'geolocation',
+    'gyroscope',
+    'keyboard-map',
+    'magnetometer',
+    'microphone',
+    'midi',
+    'payment',
+    'picture-in-picture',
+    'screen-wake-lock',
+    'sync-xhr',
+    'usb',
+    'web-share',
+    'xr-spatial-tracking',
+  ]
+    .map((feature) => `${feature}=()`)
+    .join(', ');
+
+  return `/*
+  Permissions-Policy: ${permissions}
+  Referrer-Policy: same-origin
+  X-Content-Type-Options: nosniff
+  X-Robots-Tag: noindex, nofollow
+  X-XSS-Protection: 0
+  Cross-Origin-Resource-Policy: same-origin
+  Content-Security-Policy: ${csp}
+  X-Frame-Options: SAMEORIGIN
+
+/*connector.html
+  ! Content-Security-Policy
+  ! X-Frame-Options
+`;
+}

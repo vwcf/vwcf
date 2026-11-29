@@ -1,0 +1,412 @@
+use axum::{
+    Router,
+    http::{HeaderMap, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use serde_json::Value;
+
+use crate::{
+    CONFIG,
+    api::{
+        ApiResult, EmptyResult, Form, Json, JsonResult,
+        core::{
+            accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
+            log_user_event,
+        },
+        identity_master_password_policy,
+    },
+    auth,
+    auth::{AuthMethod, ClientHeaders, ClientIp},
+    db::{
+        DbConn,
+        models::{Device, DeviceId, EventType, Invitation, TwoFactor, User, UserId},
+    },
+    util,
+};
+
+// SSO, API keys, login with device, two-step login and Send access are not ported yet.
+pub fn routes() -> Router {
+    Router::new()
+        .route("/connect/token", post(login))
+        .route("/accounts/prelogin", post(post_prelogin))
+        .route("/accounts/prelogin/password", post(prelogin_password))
+        .route("/accounts/register/send-verification-email", post(register_verification_email))
+        .route("/accounts/register/finish", post(register_finish))
+}
+
+#[worker::send]
+async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbConn) -> JsonResult {
+    let data: ConnectData = data.into_inner();
+
+    let mut user_id: Option<UserId> = None;
+
+    let login_result = match data.grant_type.as_ref() {
+        "refresh_token" => {
+            check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
+            refresh_login(data, &conn, &client_header.ip).await
+        }
+        "password" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
+        "password" => {
+            check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
+            check_is_some(data.password.as_ref(), "password cannot be blank")?;
+            check_is_some(data.scope.as_ref(), "scope cannot be blank")?;
+            check_is_some(data.username.as_ref(), "username cannot be blank")?;
+
+            check_is_some(data.device_identifier.as_ref(), "device_identifier cannot be blank")?;
+            check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
+            check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
+
+            password_login(data, &mut user_id, &conn, &client_header.ip).await
+        }
+        "authorization_code" => err!("SSO sign-in is not available"),
+        t => err!("Invalid type", t.escape_debug().to_string()),
+    };
+
+    if let Some(user_id) = user_id {
+        match &login_result {
+            Ok(_) => {
+                log_user_event(
+                    EventType::UserLoggedIn,
+                    &user_id,
+                    client_header.device_type,
+                    &client_header.ip.ip,
+                    &conn,
+                )
+                .await;
+            }
+            Err(e) => {
+                if let Some(ev) = e.get_event() {
+                    log_user_event(ev.event, &user_id, client_header.device_type, &client_header.ip.ip, &conn).await;
+                }
+            }
+        }
+    }
+
+    login_result
+}
+
+async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+    // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
+    // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
+    // See the link below for details
+    // https://github.com/bitwarden/clients/blob/2ee158e720a5e7dbe3641caf80b569e97a1dd91b/libs/common/src/services/api.service.ts#L1786-L1797
+
+    let Some(refresh_token) = data.refresh_token else {
+        err_json!(json!({"error": "invalid_grant"}), "Missing refresh_token")
+    };
+
+    match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
+        Err(err) => {
+            err_json!(
+                json!({"error": "invalid_grant"}),
+                format!("Unable to refresh login credentials: {}", err.message())
+            )
+        }
+        Ok((mut device, auth_tokens)) => {
+            // Save to update `device.updated_at` to track usage and toggle new status
+            device.save(true, conn).await?;
+
+            let result = json!({
+                "refresh_token": auth_tokens.refresh_token().await,
+                "access_token": auth_tokens.access_token().await,
+                "expires_in": auth_tokens.expires_in(),
+                "token_type": "Bearer",
+                "scope": auth_tokens.scope(),
+            });
+
+            Ok(Json(result))
+        }
+    }
+}
+
+async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+    // Validate scope
+    AuthMethod::Password.check_scope(data.scope.as_ref())?;
+
+    // Ratelimit the login
+    crate::ratelimit::check_limit_login(&ip.ip).await?;
+
+    // Get the user
+    let username = data.username.as_ref().unwrap().trim();
+    let log_username = username.escape_debug();
+    let Some(mut user) = User::find_by_mail(username, conn).await else {
+        err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
+    };
+
+    // Set the user_id here to be passed back used for event logging.
+    *user_id = Some(user.uuid.clone());
+
+    let password = data.password.as_ref().unwrap();
+
+    // Login with a device (auth requests) is not ported yet
+    if data.auth_request.is_some() {
+        err!(
+            "Username or access code is incorrect. Try again",
+            format!("IP: {}. Username: {log_username}.", ip.ip),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn,
+            }
+        )
+    } else if !user.check_valid_password(password).await {
+        err!(
+            "Username or password is incorrect. Try again",
+            format!("IP: {}. Username: {log_username}.", ip.ip),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn,
+            }
+        )
+    }
+
+    // Check if the user is disabled
+    if !user.enabled {
+        err!(
+            "This user has been disabled",
+            format!("IP: {}. Username: {log_username}.", ip.ip),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    // Change the KDF Iterations (only when not logging in with an auth request)
+    if data.auth_request.is_none() {
+        kdf_upgrade(&mut user, password, conn).await?;
+    }
+
+    let mut device = get_device(&data, conn, &user).await?;
+
+    let twofactor_token = twofactor_auth(&user, conn).await?;
+
+    let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
+
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+}
+
+async fn authenticated_response(
+    user: &User,
+    device: &mut Device,
+    auth_tokens: auth::AuthTokens,
+    twofactor_token: Option<String>,
+    conn: &DbConn,
+    ip: &ClientIp,
+) -> JsonResult {
+    // Save to update `device.updated_at` to track usage and toggle new status
+    device.save(true, conn).await?;
+
+    let master_password_policy = identity_master_password_policy(user, conn);
+
+    let has_master_password = !user.password_hash.is_empty();
+    let master_password_unlock = if has_master_password {
+        json!({
+            "Kdf": {
+                "KdfType": user.client_kdf_type,
+                "Iterations": user.client_kdf_iter,
+                "Memory": user.client_kdf_memory,
+                "Parallelism": user.client_kdf_parallelism
+            },
+            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
+            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
+            "MasterKeyEncryptedUserKey": user.akey,
+            "MasterKeyWrappedUserKey": user.akey,
+            "Salt": user.email
+        })
+    } else {
+        Value::Null
+    };
+
+    let account_keys = if user.private_key.is_some() {
+        json!({
+            "publicKeyEncryptionKeyPair": {
+                "wrappedPrivateKey": user.private_key,
+                "publicKey": user.public_key,
+                "Object": "publicKeyEncryptionKeyPair"
+            },
+            "Object": "privateKeys"
+        })
+    } else {
+        Value::Null
+    };
+
+    let mut result = json!({
+        "access_token": auth_tokens.access_token().await,
+        "expires_in": auth_tokens.expires_in(),
+        "token_type": "Bearer",
+        "refresh_token": auth_tokens.refresh_token().await,
+        "PrivateKey": user.private_key,
+        "Kdf": user.client_kdf_type,
+        "KdfIterations": user.client_kdf_iter,
+        "KdfMemory": user.client_kdf_memory,
+        "KdfParallelism": user.client_kdf_parallelism,
+        "ForcePasswordReset": false,
+        "MasterPasswordPolicy": master_password_policy,
+        "scope": auth_tokens.scope(),
+        "AccountKeys": account_keys,
+        "UserDecryptionOptions": {
+            "HasMasterPassword": has_master_password,
+            "MasterPasswordUnlock": master_password_unlock,
+            "Object": "userDecryptionOptions"
+        },
+    });
+
+    if !user.akey.is_empty() {
+        result["Key"] = Value::String(user.akey.clone());
+    }
+
+    if let Some(token) = twofactor_token {
+        result["TwoFactorToken"] = Value::String(token);
+    }
+
+    info!("User {} logged in successfully. IP: {}", user.email, ip.ip);
+    Ok(Json(result))
+}
+
+async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
+    // On iOS, device_type sends "iOS", on others it sends a number
+    // When unknown or unable to parse, return 14, which is 'Unknown Browser'
+    let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
+    let device_id = data.device_identifier.clone().expect("No device id provided");
+    let device_name = data.device_name.clone().expect("No device name provided");
+
+    // Find device or create new
+    if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
+        Ok(device)
+    } else {
+        let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
+        // save device without updating `device.updated_at`
+        device.save(false, conn).await?;
+        Ok(device)
+    }
+}
+
+// Two-step login is not ported yet. Users who enabled it can't log in, rather than skipping it.
+async fn twofactor_auth(user: &User, conn: &DbConn) -> ApiResult<Option<String>> {
+    let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await;
+
+    // No twofactor token if twofactor is disabled
+    if twofactors.is_empty() {
+        return Ok(None);
+    }
+
+    err!(
+        "Two-step login is not available on this server yet",
+        format!(
+            "User {} has two-step login enabled, of types {:?}",
+            user.email,
+            twofactors.iter().map(|tf| tf.atype).collect::<Vec<_>>()
+        )
+    )
+}
+
+#[worker::send]
+async fn post_prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+    prelogin(data, ip, conn).await
+}
+
+#[worker::send]
+async fn prelogin_password(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+    prelogin(data, ip, conn).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterVerificationData {
+    email: String,
+    name: Option<String>,
+    // receiveMarketingEmails: bool,
+}
+
+enum RegisterVerificationResponse {
+    Token(Json<String>),
+    PlainToken(String),
+}
+
+impl IntoResponse for RegisterVerificationResponse {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Token(token) => token.into_response(),
+            Self::PlainToken(token) => token.into_response(),
+        }
+    }
+}
+
+// Return JSON only when the client explicitly requests it, otherwise return plain text.
+fn accepts_json(headers: &HeaderMap) -> bool {
+    util::header_str(headers, header::ACCEPT.as_str())
+        .and_then(|accept| accept.split(',').next())
+        .is_some_and(|preferred| preferred.split(';').next().is_some_and(|m| m.trim() == "application/json"))
+}
+
+#[worker::send]
+async fn register_verification_email(
+    data: Json<RegisterVerificationData>,
+    accept: HeaderMap,
+    ip: ClientIp,
+    conn: DbConn,
+) -> ApiResult<RegisterVerificationResponse> {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+
+    let data = data.into_inner();
+
+    // the registration can only continue if signup is allowed or there exists an invitation
+    if !(CONFIG.is_signup_allowed(&data.email)
+        || (!CONFIG.mail_enabled() && Invitation::find_by_mail(&data.email, &conn).await.is_some()))
+    {
+        err!("Registration not allowed or user already exists")
+    }
+
+    // Email is not ported yet, so the token is returned directly
+    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), false);
+    let token = auth::encode_jwt(&token_claims).await;
+
+    // If email verification is not required, return the token directly
+    // the clients will use this token to finish the registration
+    Ok(if accepts_json(&accept) {
+        RegisterVerificationResponse::Token(Json(token))
+    } else {
+        RegisterVerificationResponse::PlainToken(token)
+    })
+}
+
+#[worker::send]
+async fn register_finish(data: Json<RegisterData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+    register(data, conn).await
+}
+
+// https://github.com/bitwarden/jslib/blob/master/common/src/models/request/tokenRequest.ts
+// https://github.com/bitwarden/mobile/blob/master/src/Core/Models/Request/TokenRequest.cs
+// Field names are matched case-insensitively, the aliases are the names without underscores.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ConnectData {
+    #[serde(alias = "granttype")]
+    grant_type: String, // refresh_token, password, client_credentials (API key)
+
+    // Needed for grant_type="refresh_token"
+    #[serde(alias = "refreshtoken")]
+    refresh_token: Option<String>,
+
+    // Needed for grant_type = "password" | "client_credentials"
+    #[serde(alias = "clientid")]
+    client_id: Option<String>, // web, cli, desktop, browser, mobile
+    password: Option<String>,
+    scope: Option<String>,
+    username: Option<String>,
+
+    #[serde(alias = "deviceidentifier")]
+    device_identifier: Option<DeviceId>,
+    #[serde(alias = "devicename")]
+    device_name: Option<String>,
+    #[serde(alias = "devicetype")]
+    device_type: Option<String>,
+
+    #[serde(alias = "authrequest")]
+    auth_request: Option<String>,
+}
+
+fn check_is_some<T>(value: Option<&T>, msg: &str) -> EmptyResult {
+    if value.is_none() {
+        err!(msg)
+    }
+    Ok(())
+}

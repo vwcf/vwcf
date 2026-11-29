@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "vwcf",
+  "main": "build/index.js",
+  "compatibility_date": "2026-11-29",
+  "build": {
+    "command": "cargo install -q \"worker-build@^0.9\" && worker-build --release",
+    "watch_dir": "src"
+  },
+  // The web vault, prepared by `pnpm web-vault`, is served as static assets. These paths go to the Worker.
+  "assets": {
+    "directory": "web-vault",
+    "binding": "ASSETS",
+    "run_worker_first": ["/", "/api/*", "/identity/*", "/icons/*", "/alive", "/app-id.json", "/.well-known/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vwcf",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "ratelimits": [
+    // Same limits as Vaultwarden's defaults, per client IP
+    { "name": "LOGIN_RATELIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
+    { "name": "UNAUTHENTICATED_RATELIMIT", "namespace_id": "1002", "simple": { "limit": 50, "period": 60 } }
+  ],
+  // Settings are variables of the Worker, set in the Cloudflare dashboard. Deploys keep them.
+  // See docs/configuration.md.
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  }
+}
