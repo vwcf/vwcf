@@ -120,3 +120,29 @@ impl FolderCipher {
 pub struct FolderId(String);
 
 id_to_sql!(FolderId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_to_json_shape() {
+        let dt = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        let folder = Folder {
+            uuid: FolderId("folder-1".to_owned()),
+            created_at: dt,
+            updated_at: dt,
+            user_uuid: UserId::from("user-1"),
+            name: "2.encrypted-name".to_owned(),
+        };
+        assert_eq!(
+            folder.to_json(),
+            json!({
+                "id": "folder-1",
+                "revisionDate": "2023-11-14T22:13:20.000000Z",
+                "name": "2.encrypted-name",
+                "object": "folder",
+            })
+        );
+    }
+}

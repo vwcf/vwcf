@@ -98,6 +98,40 @@ impl Cipher {
         sync_type: CipherSyncType,
         conn: &DbConn,
     ) -> Result<Value, crate::Error> {
+        let collection_ids = if let Some(cipher_sync_data) = cipher_sync_data {
+            if let Some(cipher_collections) = cipher_sync_data.cipher_collections.get(&self.uuid) {
+                Cow::from(cipher_collections)
+            } else {
+                Cow::from(Vec::new())
+            }
+        } else {
+            Cow::from(self.get_admin_collections())
+        };
+
+        let user_state = if sync_type == CipherSyncType::User {
+            Some(if let Some(cipher_sync_data) = cipher_sync_data {
+                (
+                    cipher_sync_data.cipher_folders.get(&self.uuid).cloned(),
+                    cipher_sync_data.cipher_favorites.contains(&self.uuid),
+                    cipher_sync_data.cipher_archives.get(&self.uuid).copied(),
+                )
+            } else {
+                self.load_user_state(user_uuid, conn).await?
+            })
+        } else {
+            None
+        };
+
+        self.to_json_with_state(user_uuid, &sync_type, user_state, &collection_ids)
+    }
+
+    fn to_json_with_state(
+        &self,
+        user_uuid: &UserId,
+        sync_type: &CipherSyncType,
+        user_state: Option<(Option<FolderId>, bool, Option<NaiveDateTime>)>,
+        collection_ids: &[CollectionId],
+    ) -> Result<Value, crate::Error> {
         use crate::util::{format_date, validate_and_format_date};
 
         // Attachments are not ported yet
@@ -105,7 +139,7 @@ impl Cipher {
 
         // We don't need these values at all for Organizational syncs
         // Skip any other database calls if this is the case and just return false.
-        let (read_only, hide_passwords, _) = if sync_type == CipherSyncType::User {
+        let (read_only, hide_passwords, _) = if *sync_type == CipherSyncType::User {
             if let Some((ro, hp, mn)) = self.get_access_restrictions(user_uuid) {
                 (ro, hp, mn)
             } else {
@@ -235,16 +269,6 @@ impl Cipher {
             type_data_json = Value::Null;
         }
 
-        let collection_ids = if let Some(cipher_sync_data) = cipher_sync_data {
-            if let Some(cipher_collections) = cipher_sync_data.cipher_collections.get(&self.uuid) {
-                Cow::from(cipher_collections)
-            } else {
-                Cow::from(Vec::new())
-            }
-        } else {
-            Cow::from(self.get_admin_collections())
-        };
-
         // There are three types of cipher response models in upstream
         // Bitwarden: "cipherMini", "cipher", and "cipherDetails" (in order
         // of increasing level of detail). vaultwarden currently only
@@ -290,17 +314,7 @@ impl Cipher {
         // These values are only needed for user/default syncs
         // Not during an organizational sync like `get_org_details`
         // Skip adding these fields in that case
-        if sync_type == CipherSyncType::User {
-            let (folder_id, favorite, archived_at) = if let Some(cipher_sync_data) = cipher_sync_data {
-                (
-                    cipher_sync_data.cipher_folders.get(&self.uuid).cloned(),
-                    cipher_sync_data.cipher_favorites.contains(&self.uuid),
-                    cipher_sync_data.cipher_archives.get(&self.uuid).copied(),
-                )
-            } else {
-                self.load_user_state(user_uuid, conn).await?
-            };
-
+        if let Some((folder_id, favorite, archived_at)) = user_state {
             json_object["folderId"] = json!(folder_id);
             json_object["favorite"] = json!(favorite);
             json_object["archivedDate"] = json!(archived_at.map_or(Value::Null, |d| Value::String(format_date(&d))));
@@ -769,3 +783,52 @@ impl Cipher {
 pub struct CipherId(String);
 
 id_to_sql!(CipherId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cipher_to_json_login_shape() {
+        let dt = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        let user_id = UserId::from("user-1");
+        let cipher = Cipher {
+            uuid: CipherId("cipher-1".to_owned()),
+            created_at: dt,
+            updated_at: dt,
+            user_uuid: Some(user_id.clone()),
+            organization_uuid: None,
+            key: None,
+            atype: 1,
+            name: "2.name".to_owned(),
+            notes: Some("2.notes".to_owned()),
+            fields: Some(r#"[{"Name":"2.f","Value":"2.v","Type":"0"}]"#.to_owned()),
+            data: r#"{"Username":"2.u","Password":"2.p","Uris":[{"Uri":"2.url","Match":"1"}]}"#.to_owned(),
+            password_history: Some(r#"[{"Password":"2.old","LastUsedDate":"2023-11-14T22:13:20Z"}]"#.to_owned()),
+            deleted_at: None,
+            reprompt: Some(0),
+        };
+
+        let json = cipher
+            .to_json_with_state(
+                &user_id,
+                &CipherSyncType::User,
+                Some((Some(FolderId::from("folder-1".to_owned())), true, Some(dt))),
+                &[],
+            )
+            .unwrap();
+
+        assert_eq!(json["object"], "cipherDetails");
+        assert_eq!(json["id"], "cipher-1");
+        assert_eq!(json["folderId"], "folder-1");
+        assert_eq!(json["favorite"], true);
+        assert_eq!(json["archivedDate"], "2023-11-14T22:13:20.000000Z");
+        assert_eq!(json["edit"], true);
+        assert_eq!(json["permissions"]["delete"], true);
+        assert_eq!(json["login"]["uri"], "2.url");
+        assert_eq!(json["login"]["uris"][0]["match"], 1);
+        assert_eq!(json["fields"][0]["type"], 0);
+        assert_eq!(json["passwordHistory"][0]["lastUsedDate"], "2023-11-14T22:13:20.000000Z");
+        assert!(json["secureNote"].is_null());
+    }
+}

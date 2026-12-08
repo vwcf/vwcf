@@ -132,10 +132,12 @@ mod tests {
     // RFC 7914, section 11
     #[test]
     fn pbkdf2_matches_known_vector() {
-        let hash = pollster::block_on(hash_password(b"passwd", b"salt", 1));
+        let hash = pollster::block_on(hash_password(b"passwd", b"salt", 1)).unwrap();
         assert_eq!(
-            data_encoding::HEXLOWER.encode(&hash.unwrap()),
+            data_encoding::HEXLOWER.encode(&hash),
             "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
         );
+        assert!(pollster::block_on(verify_password_hash(b"passwd", b"salt", &hash, 1)));
+        assert!(!pollster::block_on(verify_password_hash(b"wrong", b"salt", &hash, 1)));
     }
 }

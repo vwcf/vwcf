@@ -411,3 +411,18 @@ pub fn unauthorized(msg: &str) -> Error {
     });
     Error::from((msg, body)).with_code(401).silent()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_error_debug_and_display() {
+        let err = Error::new_msg("Something went wrong").with_kind(ErrorKind::Compact(Compact {}));
+        assert_eq!(format!("{err:?}"), "Something went wrong");
+        let body: Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(body["message"], "Something went wrong");
+        assert_eq!(body["object"], "error");
+        assert!(body["validationErrors"].is_null());
+    }
+}

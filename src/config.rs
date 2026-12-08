@@ -391,3 +391,62 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     // Vault Team
     "pm-32009-new-item-types",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_items() -> ConfigItems {
+        ConfigItems {
+            domain_set: false,
+            domain: "https://vault.example.com".to_owned(),
+            signups_allowed: true,
+            signups_domains_whitelist: String::new(),
+            password_iterations: 100_000,
+            password_hints_allowed: true,
+            client_suppress_onboarding: false,
+            fill_assist_rules_url: "https://fillassist.bitwarden.com".to_owned(),
+            icon_service: "bitwarden".to_owned(),
+            icon_redirect_code: 302,
+            experimental_client_feature_flags: String::new(),
+            increase_note_size_limit: false,
+            allowed_iframe_ancestors: String::new(),
+            allowed_connect_src: String::new(),
+        }
+    }
+
+    #[test]
+    fn validate_config_accepts_defaults_and_rejects_invalid() {
+        assert!(validate_config(&default_items()).is_ok());
+
+        let mut bad = default_items();
+        bad.password_iterations = 99_999;
+        assert!(validate_config(&bad).is_err());
+
+        let mut bad = default_items();
+        bad.domain_set = true;
+        bad.domain = "https://vault.example.com/subpath".to_owned();
+        assert!(validate_config(&bad).is_err());
+
+        let mut bad = default_items();
+        bad.icon_service = "internal".to_owned();
+        assert!(validate_config(&bad).is_err());
+
+        let mut bad = default_items();
+        bad.icon_redirect_code = 200;
+        assert!(validate_config(&bad).is_err());
+    }
+
+    #[test]
+    fn signup_disabled_follows_signups_allowed_and_whitelist() {
+        let cfg = Config {
+            items: OnceLock::new(),
+        };
+        let mut items = default_items();
+        items.signups_allowed = false;
+        cfg.items.set(items).ok();
+
+        assert!(cfg.is_signup_disabled());
+        assert!(!cfg.is_signup_allowed("alice@example.com"));
+    }
+}

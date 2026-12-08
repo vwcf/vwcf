@@ -88,10 +88,7 @@ pub fn initialize_keys() -> Result<(), Error> {
     };
     let public = DecodingKey::from_rsa_raw_components(&priv_key.n().to_bytes_be(), &priv_key.e().to_bytes_be());
 
-    // Derived from the RSA key, so it stays the same across restarts without storing another secret
-    let mut mac = HmacSha256::new_from_slice(priv_key_buffer.as_bytes()).expect("HMAC accepts any key size");
-    mac.update(b"prelogin-kdf");
-    let prelogin_kdf = mac.finalize().into_bytes().to_vec();
+    let prelogin_kdf = derive_prelogin_kdf_key(priv_key_buffer.as_bytes());
 
     KEYS.set(Keys {
         private_pkcs8: private_pkcs8.as_bytes().to_vec(),
@@ -102,16 +99,27 @@ pub fn initialize_keys() -> Result<(), Error> {
     Ok(())
 }
 
+// Derived from the RSA key, so it stays the same across restarts without storing another secret
+fn derive_prelogin_kdf_key(priv_key_pem: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(priv_key_pem).expect("HMAC accepts any key size");
+    mac.update(b"prelogin-kdf");
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn prelogin_kdf_index_with_key(key: &[u8], email: &str, len: usize) -> usize {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(email.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
+}
+
 fn keys() -> &'static Keys {
     KEYS.get().expect("Keys are initialized before handling a request")
 }
 
 /// Returns an index in `0..len` derived from the email, the same for every request
 pub fn prelogin_kdf_index(email: &str, len: usize) -> usize {
-    let mut mac = HmacSha256::new_from_slice(&keys().prelogin_kdf).expect("HMAC accepts any key size");
-    mac.update(email.as_bytes());
-    let tag = mac.finalize().into_bytes();
-    usize::from(u16::from_be_bytes([tag[0], tag[1]])) % len
+    prelogin_kdf_index_with_key(&keys().prelogin_kdf, email, len)
 }
 
 pub async fn encode_jwt<T: Serialize>(claims: &T) -> String {
@@ -608,5 +616,25 @@ mod tests {
     fn jwt_header_matches_jsonwebtoken() {
         let header = serde_json::to_string(&jsonwebtoken::Header::new(JWT_ALGORITHM)).unwrap();
         assert_eq!(header, JWT_HEADER);
+    }
+
+    #[test]
+    fn prelogin_kdf_key_and_index_are_deterministic() {
+        let key_a = derive_prelogin_kdf_key(b"test-rsa-pem-a\n");
+        let key_b = derive_prelogin_kdf_key(b"test-rsa-pem-b\n");
+        assert_eq!(key_a.len(), 32);
+        assert_ne!(key_a, key_b);
+
+        let idx1 = prelogin_kdf_index_with_key(&key_a, "alice@example.com", 6);
+        let idx2 = prelogin_kdf_index_with_key(&key_a, "alice@example.com", 6);
+        assert_eq!(idx1, idx2);
+        assert!(idx1 < 6);
+    }
+
+    #[test]
+    fn auth_method_check_scope() {
+        assert!(AuthMethod::Password.check_scope(Some(&"api offline_access".to_owned())).is_ok());
+        assert!(AuthMethod::Password.check_scope(Some(&"api".to_owned())).is_err());
+        assert!(AuthMethod::Password.check_scope(None).is_err());
     }
 }

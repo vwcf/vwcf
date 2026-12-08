@@ -396,3 +396,58 @@ pub struct UserId(String);
 pub struct KeyId(String);
 
 id_to_sql!(UserId, KeyId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_to_json_shape() {
+        let dt = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        let user = User {
+            uuid: UserId::from("user-1"),
+            enabled: true,
+            created_at: dt,
+            updated_at: dt,
+            verified_at: None,
+            last_verifying_at: None,
+            login_verify_count: 0,
+            email: "alice@example.com".to_owned(),
+            email_new: None,
+            email_new_token: None,
+            name: "Alice".to_owned(),
+            password_hash: vec![1, 2, 3],
+            salt: vec![4, 5, 6],
+            password_iterations: 100_000,
+            password_hint: None,
+            akey: "2.user-key".to_owned(),
+            private_key: Some("2.priv-key".to_owned()),
+            public_key: Some("pub-key".to_owned()),
+            _totp_secret: None,
+            totp_recover: None,
+            security_stamp: "stamp-1".to_owned(),
+            stamp_exception: None,
+            equivalent_domains: "[]".to_owned(),
+            excluded_globals: "[]".to_owned(),
+            client_kdf_type: User::CLIENT_KDF_TYPE_DEFAULT,
+            client_kdf_iter: User::CLIENT_KDF_ITER_DEFAULT,
+            client_kdf_memory: None,
+            client_kdf_parallelism: None,
+            api_key: None,
+            avatar_color: None,
+            external_id: None,
+            key_id: None,
+        };
+
+        let json = user.to_json_with_twofactor(false);
+        assert_eq!(json["object"], "profile");
+        assert_eq!(json["id"], "user-1");
+        assert_eq!(json["email"], "alice@example.com");
+        assert_eq!(json["emailVerified"], true);
+        assert_eq!(json["twoFactorEnabled"], false);
+        assert_eq!(json["key"], "2.user-key");
+        assert_eq!(json["accountKeys"]["object"], "privateKeys");
+        assert_eq!(json["accountKeys"]["publicKeyEncryptionKeyPair"]["publicKey"], "pub-key");
+        assert_eq!(json["creationDate"], "2023-11-14T22:13:20.000000Z");
+    }
+}
