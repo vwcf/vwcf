@@ -6,15 +6,15 @@ use serde_json::Value;
 
 use crate::{
     api::{
-        EmptyResult,
+        ApiResult, EmptyResult,
         core::{CipherSyncData, CipherSyncType},
     },
-    db::{DbConn, id_to_sql, placeholders, sqlite},
+    db::{DbConn, MAX_IN_PARAMS, Query, first_row, id_to_sql, placeholders, rows, sqlite},
     error::MapResult,
     util::LowerCase,
 };
 
-use super::{Archive, CollectionId, Favorite, FolderCipher, FolderId, User, UserId};
+use super::{Archive, CollectionId, Favorite, FolderId, User, UserId};
 
 // Organizations, collections and attachments are not ported yet. Every cipher here is owned
 // by a user, and the related upstream lookups return nothing.
@@ -291,21 +291,19 @@ impl Cipher {
         // Not during an organizational sync like `get_org_details`
         // Skip adding these fields in that case
         if sync_type == CipherSyncType::User {
-            json_object["folderId"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
-                cipher_sync_data.cipher_folders.get(&self.uuid).cloned()
+            let (folder_id, favorite, archived_at) = if let Some(cipher_sync_data) = cipher_sync_data {
+                (
+                    cipher_sync_data.cipher_folders.get(&self.uuid).cloned(),
+                    cipher_sync_data.cipher_favorites.contains(&self.uuid),
+                    cipher_sync_data.cipher_archives.get(&self.uuid).copied(),
+                )
             } else {
-                self.get_folder_uuid(user_uuid, conn).await
-            });
-            json_object["favorite"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
-                cipher_sync_data.cipher_favorites.contains(&self.uuid)
-            } else {
-                self.is_favorite(user_uuid, conn).await
-            });
-            json_object["archivedDate"] = json!(if let Some(cipher_sync_data) = cipher_sync_data {
-                cipher_sync_data.cipher_archives.get(&self.uuid).map_or(Value::Null, |d| Value::String(format_date(d)))
-            } else {
-                self.get_archived_at(user_uuid, conn).await.map_or(Value::Null, |d| Value::String(format_date(&d)))
-            });
+                self.load_user_state(user_uuid, conn).await?
+            };
+
+            json_object["folderId"] = json!(folder_id);
+            json_object["favorite"] = json!(favorite);
+            json_object["archivedDate"] = json!(archived_at.map_or(Value::Null, |d| Value::String(format_date(&d))));
             // These values are true by default, but can be false if the
             // cipher belongs to a collection or group where the org owner has enabled
             // the "Read Only" or "Hide Passwords" restrictions for the user.
@@ -334,17 +332,11 @@ impl Cipher {
         Ok(json_object)
     }
 
-    pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
-        let mut user_uuids = Vec::new();
-        if let Some(ref user_uuid) = self.user_uuid {
-            User::update_uuid_revision(user_uuid, conn).await;
-            user_uuids.push(user_uuid.clone());
-        }
-        user_uuids
+    pub fn user_uuids(&self) -> Vec<UserId> {
+        self.user_uuid.iter().cloned().collect()
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = Utc::now().naive_utc();
 
         conn.query(
@@ -369,68 +361,253 @@ impl Cipher {
         .bind(&self.password_history)
         .bind(self.deleted_at)
         .bind(self.reprompt)
-        .execute()
-        .await
-        .map_res("Error saving cipher")
+    }
+
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        let mut queries = Vec::with_capacity(2);
+        if let Some(ref user_uuid) = self.user_uuid {
+            queries.push(User::update_revision_query(user_uuid, conn));
+        }
+        queries.push(self.save_query(conn));
+        conn.batch(queries).await.map_res("Error saving cipher")
+    }
+
+    /// Saves the cipher along with its per-user folder, favorite, archive state, and a single
+    /// user revision bump in one atomic D1 batch.
+    pub async fn save_with_user_state(
+        &mut self,
+        user_uuid: &UserId,
+        folder_uuid: Option<&FolderId>,
+        favorite: Option<bool>,
+        archived_at: Option<NaiveDateTime>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        let mut queries = Vec::with_capacity(6);
+        queries.push(User::update_revision_query(user_uuid, conn));
+        queries.push(self.save_query(conn));
+        queries.extend(self.move_to_folder_queries(folder_uuid, user_uuid, conn));
+        if let Some(status) = favorite {
+            queries.push(Favorite::set_favorite_query(status, &self.uuid, user_uuid, conn));
+        }
+        match archived_at {
+            Some(dt) => queries.push(Archive::save_query(user_uuid, &self.uuid, dt, conn)),
+            None => queries.push(Archive::delete_by_cipher_query(user_uuid, &self.uuid, conn)),
+        }
+        conn.batch(queries).await.map_res("Error saving cipher")
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
-
         // Upstream deletes the cipher's folder, collection, attachment and favorite rows first
-        conn.batch(vec![
+        let mut queries = Vec::with_capacity(6);
+        if let Some(ref user_uuid) = self.user_uuid {
+            queries.push(User::update_revision_query(user_uuid, conn));
+        }
+        queries.extend([
             conn.query("DELETE FROM folders_ciphers WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM attachments WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM favorites WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM ciphers WHERE uuid = ?").bind(&self.uuid),
-        ])
-        .await
-        .map_res("Error deleting cipher")
+        ]);
+        conn.batch(queries).await.map_res("Error deleting cipher")
     }
 
-    pub async fn move_to_folder(
+    pub fn move_to_folder_queries<'a>(
         &self,
-        folder_uuid: Option<FolderId>,
+        folder_uuid: Option<&FolderId>,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
+        match folder_uuid {
+            None => vec![
+                conn.query(
+                    "DELETE FROM folders_ciphers WHERE cipher_uuid = ? AND folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+            ],
+            Some(new_folder) => vec![
+                conn.query(
+                    "DELETE FROM folders_ciphers WHERE cipher_uuid = ? AND folder_uuid != ? AND folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?)",
+                )
+                .bind(&self.uuid)
+                .bind(new_folder)
+                .bind(user_uuid),
+                conn.query("INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES (?, ?) ON CONFLICT DO NOTHING")
+                    .bind(&self.uuid)
+                    .bind(new_folder),
+            ],
+        }
+    }
+
+    pub async fn update_folder_and_favorite(
+        &self,
+        folder_uuid: Option<&FolderId>,
+        favorite: bool,
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
-        self.move_to_folder_without_revision_update(folder_uuid, user_uuid, conn).await
+        let mut queries = Vec::with_capacity(4);
+        queries.push(User::update_revision_query(user_uuid, conn));
+        queries.extend(self.move_to_folder_queries(folder_uuid, user_uuid, conn));
+        queries.push(Favorite::set_favorite_query(favorite, &self.uuid, user_uuid, conn));
+        conn.batch(queries).await.map_res("Error updating cipher")
     }
 
-    /// Same as `move_to_folder`, but the caller is responsible for updating the user's revision.
-    pub async fn move_to_folder_without_revision_update(
-        &self,
-        folder_uuid: Option<FolderId>,
+    pub async fn move_many_to_folder(
+        cipher_uuids: &[CipherId],
+        folder_uuid: Option<&FolderId>,
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        match (self.get_folder_uuid(user_uuid, conn).await, folder_uuid) {
-            // No changes
-            (None, None) => Ok(()),
-            (Some(ref old_folder), Some(ref new_folder)) if old_folder == new_folder => Ok(()),
-
-            // Add to folder
-            (None, Some(new_folder)) => FolderCipher::new(new_folder, self.uuid.clone()).save(conn).await,
-
-            // Remove from folder
-            (Some(old_folder), None) => {
-                if let Some(old_folder) = FolderCipher::find_by_folder_and_cipher(&old_folder, &self.uuid, conn).await {
-                    old_folder.delete(conn).await
-                } else {
-                    err!("Couldn't move from previous folder")
-                }
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = Vec::new();
+        queries.push(User::update_revision_query(user_uuid, conn));
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let mut del = conn.query(format!(
+                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) AND cipher_uuid IN ({})",
+                placeholders(chunk.len())
+            ))
+            .bind(user_uuid);
+            for uuid in chunk {
+                del = del.bind(uuid);
             }
+            queries.push(del);
 
-            // Move to another folder
-            (Some(old_folder), Some(new_folder)) => {
-                if let Some(old_folder) = FolderCipher::find_by_folder_and_cipher(&old_folder, &self.uuid, conn).await {
-                    old_folder.delete(conn).await?;
+            if let Some(new_folder) = folder_uuid {
+                let values = vec!["(?, ?)"; chunk.len()].join(", ");
+                let mut ins = conn.query(format!(
+                    "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES {values} ON CONFLICT DO NOTHING"
+                ));
+                for uuid in chunk {
+                    ins = ins.bind(uuid).bind(new_folder);
                 }
-                FolderCipher::new(new_folder, self.uuid.clone()).save(conn).await
+                queries.push(ins);
             }
         }
+        conn.batch(queries).await.map_res("Error moving ciphers")
+    }
+
+    pub async fn soft_delete_many(
+        cipher_uuids: &[CipherId],
+        deleted_at: NaiveDateTime,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "UPDATE ciphers SET deleted_at = ?, updated_at = ? WHERE uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(deleted_at)
+                .bind(deleted_at);
+            for uuid in chunk {
+                q = q.bind(uuid);
+            }
+            queries.push(q);
+        }
+        conn.batch(queries).await.map_res("Error soft-deleting ciphers")
+    }
+
+    pub async fn hard_delete_many(cipher_uuids: &[CipherId], user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let ph = placeholders(chunk.len());
+            for sql in [
+                format!("DELETE FROM folders_ciphers WHERE cipher_uuid IN ({ph})"),
+                format!("DELETE FROM ciphers_collections WHERE cipher_uuid IN ({ph})"),
+                format!("DELETE FROM attachments WHERE cipher_uuid IN ({ph})"),
+                format!("DELETE FROM favorites WHERE cipher_uuid IN ({ph})"),
+                format!("DELETE FROM ciphers WHERE uuid IN ({ph})"),
+            ] {
+                let mut q = conn.query(sql);
+                for uuid in chunk {
+                    q = q.bind(uuid);
+                }
+                queries.push(q);
+            }
+        }
+        conn.batch(queries).await.map_res("Error deleting ciphers")
+    }
+
+    pub async fn restore_many(
+        cipher_uuids: &[CipherId],
+        updated_at: NaiveDateTime,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "UPDATE ciphers SET deleted_at = NULL, updated_at = ? WHERE uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(updated_at);
+            for uuid in chunk {
+                q = q.bind(uuid);
+            }
+            queries.push(q);
+        }
+        conn.batch(queries).await.map_res("Error restoring ciphers")
+    }
+
+    pub async fn archive_many(
+        cipher_uuids: &[CipherId],
+        archived_at: NaiveDateTime,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        // 3 params per row, keep under D1's 100-parameter limit
+        for chunk in cipher_uuids.chunks(30) {
+            let values = vec!["(?, ?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO archives (user_uuid, cipher_uuid, archived_at) VALUES {values}
+                ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = excluded.archived_at"
+            ));
+            for uuid in chunk {
+                q = q.bind(user_uuid).bind(uuid).bind(archived_at);
+            }
+            queries.push(q);
+        }
+        conn.batch(queries).await.map_res("Error archiving ciphers")
+    }
+
+    pub async fn unarchive_many(cipher_uuids: &[CipherId], user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        if cipher_uuids.is_empty() {
+            return Ok(());
+        }
+        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "DELETE FROM archives WHERE user_uuid = ? AND cipher_uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid);
+            for uuid in chunk {
+                q = q.bind(uuid);
+            }
+            queries.push(q);
+        }
+        conn.batch(queries).await.map_res("Error unarchiving ciphers")
     }
 
     /// Returns whether this cipher is directly owned by the user.
@@ -460,23 +637,6 @@ impl Cipher {
         self.get_access_restrictions(user_uuid).is_some()
     }
 
-    // Returns whether this cipher is a favorite of the specified user.
-    pub async fn is_favorite(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        Favorite::is_favorite(&self.uuid, user_uuid, conn).await
-    }
-
-    // Sets whether this cipher is a favorite of the specified user.
-    pub async fn set_favorite(&self, favorite: Option<bool>, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        match favorite {
-            None => Ok(()), // No change requested.
-            Some(status) => Favorite::set_favorite(status, &self.uuid, user_uuid, conn).await,
-        }
-    }
-
-    pub async fn get_archived_at(&self, user_uuid: &UserId, conn: &DbConn) -> Option<NaiveDateTime> {
-        Archive::get_archived_at(&self.uuid, user_uuid, conn).await
-    }
-
     pub async fn set_archived_at(&self, archived_at: NaiveDateTime, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         Archive::save(user_uuid, &self.uuid, archived_at, conn).await
     }
@@ -485,23 +645,77 @@ impl Cipher {
         Archive::delete_by_cipher(user_uuid, &self.uuid, conn).await
     }
 
-    pub async fn get_folder_uuid(&self, user_uuid: &UserId, conn: &DbConn) -> Option<FolderId> {
-        conn.query(
-            "SELECT folders_ciphers.folder_uuid FROM folders_ciphers
-            INNER JOIN folders ON folders.uuid = folders_ciphers.folder_uuid
-            WHERE folders.user_uuid = ? AND folders_ciphers.cipher_uuid = ?",
-        )
-        .bind(user_uuid)
-        .bind(&self.uuid)
-        .tuples::<(FolderId,)>()
-        .await
-        .ok()
-        .and_then(|rows| rows.into_iter().next())
-        .map(|row| row.0)
+    /// Loads per-user folder, favorite, and archive state for a single cipher in one D1 round trip.
+    async fn load_user_state(
+        &self,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<(Option<FolderId>, bool, Option<NaiveDateTime>)> {
+        #[derive(Deserialize)]
+        struct FolderRow {
+            folder_uuid: FolderId,
+        }
+        #[derive(Deserialize)]
+        struct FavRow {}
+        #[derive(Deserialize)]
+        struct ArchRow {
+            #[serde(deserialize_with = "sqlite::datetime")]
+            archived_at: NaiveDateTime,
+        }
+
+        let results = conn
+            .batch_results(vec![
+                conn.query(
+                    "SELECT folders_ciphers.folder_uuid FROM folders_ciphers
+                    INNER JOIN folders ON folders.uuid = folders_ciphers.folder_uuid
+                    WHERE folders.user_uuid = ? AND folders_ciphers.cipher_uuid = ?",
+                )
+                .bind(user_uuid)
+                .bind(&self.uuid),
+                conn.query("SELECT cipher_uuid FROM favorites WHERE cipher_uuid = ? AND user_uuid = ?")
+                    .bind(&self.uuid)
+                    .bind(user_uuid),
+                conn.query("SELECT archived_at FROM archives WHERE cipher_uuid = ? AND user_uuid = ?")
+                    .bind(&self.uuid)
+                    .bind(user_uuid),
+            ])
+            .await
+            .map_res("Error loading cipher state")?;
+
+        let folder_id = first_row::<FolderRow>(&results[0])?.map(|r| r.folder_uuid);
+        let is_favorite = first_row::<FavRow>(&results[1])?.is_some();
+        let archived_at = first_row::<ArchRow>(&results[2])?.map(|r| r.archived_at);
+        Ok((folder_id, is_favorite, archived_at))
     }
 
     pub async fn find_by_uuid(uuid: &CipherId, conn: &DbConn) -> Option<Self> {
         conn.query("SELECT * FROM ciphers WHERE uuid = ?").bind(uuid).first().await.ok().flatten()
+    }
+
+    pub async fn find_by_uuids(uuids: &[CipherId], conn: &DbConn) -> ApiResult<Vec<Self>> {
+        if uuids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let queries = uuids
+            .chunks(MAX_IN_PARAMS)
+            .map(|chunk| {
+                let mut q = conn.query(format!("SELECT * FROM ciphers WHERE uuid IN ({})", placeholders(chunk.len())));
+                for uuid in chunk {
+                    q = q.bind(uuid);
+                }
+                q
+            })
+            .collect();
+        let results = conn.batch_results(queries).await.map_res("Error loading ciphers")?;
+        let mut ciphers = Vec::with_capacity(uuids.len());
+        for res in &results {
+            ciphers.extend(rows::<Self>(res)?);
+        }
+        Ok(ciphers)
+    }
+
+    pub fn find_by_user_visible_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM ciphers WHERE user_uuid = ?").bind(user_uuid)
     }
 
     // Find all ciphers accessible or visible to the specified user.
@@ -509,27 +723,39 @@ impl Cipher {
     // "Accessible" means the user has read access to the cipher, either via
     // direct ownership, collection or via group access. Only direct ownership
     // is ported yet.
-    pub async fn find_by_user(user_uuid: &UserId, cipher_uuids: &[CipherId], conn: &DbConn) -> Vec<Self> {
-        let mut query = String::from("SELECT * FROM ciphers WHERE user_uuid = ?");
-
-        // Only filter for one specific cipher
-        if !cipher_uuids.is_empty() {
-            write!(query, " AND uuid IN ({})", placeholders(cipher_uuids.len())).unwrap();
+    pub async fn find_by_user(user_uuid: &UserId, cipher_uuids: &[CipherId], conn: &DbConn) -> ApiResult<Vec<Self>> {
+        if cipher_uuids.is_empty() {
+            return Self::find_by_user_visible_query(user_uuid, conn).all().await.map_res("Error loading ciphers");
         }
 
-        let mut query = conn.query(query).bind(user_uuid);
-        for uuid in cipher_uuids {
-            query = query.bind(uuid);
+        let queries = cipher_uuids
+            .chunks(MAX_IN_PARAMS)
+            .map(|chunk| {
+                let mut query = String::from("SELECT * FROM ciphers WHERE user_uuid = ?");
+                write!(query, " AND uuid IN ({})", placeholders(chunk.len())).unwrap();
+                let mut q = conn.query(query).bind(user_uuid);
+                for uuid in chunk {
+                    q = q.bind(uuid);
+                }
+                q
+            })
+            .collect();
+        let results = conn.batch_results(queries).await.map_res("Error loading ciphers")?;
+        let mut ciphers = Vec::with_capacity(cipher_uuids.len());
+        for res in &results {
+            ciphers.extend(rows::<Self>(res)?);
         }
-        query.all().await.expect("Error loading ciphers")
+        Ok(ciphers)
     }
 
-    // Find all ciphers visible to the specified user.
-    pub async fn find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        Self::find_by_user(user_uuid, &[], conn).await
-    }
-
-    pub async fn find_by_user_and_ciphers(user_uuid: &UserId, cipher_uuids: &[CipherId], conn: &DbConn) -> Vec<Self> {
+    pub async fn find_by_user_and_ciphers(
+        user_uuid: &UserId,
+        cipher_uuids: &[CipherId],
+        conn: &DbConn,
+    ) -> ApiResult<Vec<Self>> {
+        if cipher_uuids.is_empty() {
+            return Ok(Vec::new());
+        }
         Self::find_by_user(user_uuid, cipher_uuids, conn).await
     }
 

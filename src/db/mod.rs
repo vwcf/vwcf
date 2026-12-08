@@ -33,14 +33,24 @@ impl DbConn {
         }
     }
 
-    /// Runs the queries in order as one transaction.
-    pub async fn batch(&self, queries: Vec<Query<'_>>) -> Result<(), Error> {
+    /// Runs the queries in order as one transaction and returns each statement's result.
+    pub async fn batch_results(&self, queries: Vec<Query<'_>>) -> Result<Vec<worker::D1Result>, Error> {
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
         let statements = queries.iter().map(Query::statement).collect::<Result<Vec<_>, _>>()?;
-        for result in self.db.batch(statements).await? {
+        let results = self.db.batch(statements).await?;
+        for result in &results {
             if let Some(e) = result.error() {
                 return Err(Error::new("Database error", e));
             }
         }
+        Ok(results)
+    }
+
+    /// Runs the queries in order as one transaction.
+    pub async fn batch(&self, queries: Vec<Query<'_>>) -> Result<(), Error> {
+        drop(self.batch_results(queries).await?);
         Ok(())
     }
 }
@@ -78,14 +88,6 @@ impl Query<'_> {
     /// The first row, if any.
     pub async fn first<T: DeserializeOwned>(self) -> Result<Option<T>, Error> {
         Ok(self.statement()?.first(None).await?)
-    }
-
-    /// All rows, as tuples in column order.
-    pub async fn tuples<T: DeserializeOwned>(self) -> Result<Vec<T>, Error> {
-        let rows = self.statement()?.raw_js_value().await?;
-        rows.into_iter()
-            .map(|row| serde_wasm_bindgen::from_value(row).map_err(|e| Error::new("Database error", e.to_string())))
-            .collect()
     }
 
     /// Runs the statement and returns the number of changed rows.
@@ -170,6 +172,19 @@ macro_rules! id_to_sql {
     )+};
 }
 pub(crate) use id_to_sql;
+
+/// Safe chunk size for `IN (...)` lists, staying below D1's 100-parameter limit per statement.
+pub const MAX_IN_PARAMS: usize = 80;
+
+/// Extracts all rows from a batched `D1Result`.
+pub fn rows<T: DeserializeOwned>(result: &worker::D1Result) -> Result<Vec<T>, Error> {
+    Ok(result.results()?)
+}
+
+/// Extracts the first row from a batched `D1Result`, if any.
+pub fn first_row<T: DeserializeOwned>(result: &worker::D1Result) -> Result<Option<T>, Error> {
+    Ok(result.results()?.into_iter().next())
+}
 
 /// Builds `?, ?, ?` for an `IN (...)` list.
 pub fn placeholders(count: usize) -> String {

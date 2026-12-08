@@ -5,7 +5,6 @@ use axum::{
     routing::{get, post},
 };
 use chrono::Utc;
-use serde_json::Value;
 
 use crate::{
     CONFIG,
@@ -272,8 +271,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 }
 
 #[worker::send]
-async fn profile(headers: Headers, conn: DbConn) -> Json<Value> {
-    Json(headers.user.to_json(&conn).await)
+async fn profile(headers: Headers, conn: DbConn) -> JsonResult {
+    Ok(Json(headers.user.to_json(&conn).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -302,7 +301,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     user.name = data.name;
 
     user.save(&conn).await?;
-    Ok(Json(user.to_json(&conn).await))
+    Ok(Json(user.to_json(&conn).await?))
 }
 
 #[worker::send]

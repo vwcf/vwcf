@@ -21,7 +21,7 @@ use crate::{
     CONFIG,
     api::ApiResult,
     db::{
-        DbConn,
+        DbConn, first_row,
         models::{Device, DeviceId, DeviceType, User, UserId, UserStampException},
     },
     error::Error,
@@ -375,11 +375,21 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 err_handler!("Error getting DB")
             };
 
-            let Some(device) = Device::find_by_uuid_and_user(&device_id, &user_id, &conn).await else {
+            let Ok(results) = conn
+                .batch_results(vec![
+                    Device::find_by_uuid_and_user_query(&device_id, &user_id, &conn),
+                    User::find_by_uuid_query(&user_id, &conn),
+                ])
+                .await
+            else {
+                err_handler!("Error querying DB")
+            };
+
+            let Ok(Some(device)) = first_row::<Device>(&results[0]) else {
                 err_handler!("Invalid device id")
             };
 
-            let Some(user) = User::find_by_uuid(&user_id, &conn).await else {
+            let Ok(Some(user)) = first_row::<User>(&results[1]) else {
                 err_handler!("Device has no user associated")
             };
 
@@ -572,10 +582,12 @@ pub async fn refresh_tokens(
         err!("Invalid refresh token")
     };
 
-    // Save to update `updated_at`.
-    device.save(true, conn).await?;
+    // Save to update `updated_at` and load the user in one D1 round trip.
+    let results = conn
+        .batch_results(vec![device.save_query(true, conn), User::find_by_uuid_query(&device.user_uuid, conn)])
+        .await?;
 
-    let Some(user) = User::find_by_uuid(&device.user_uuid, conn).await else {
+    let Some(user) = first_row::<User>(&results[1])? else {
         err!("Impossible to find user")
     };
 

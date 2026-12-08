@@ -3,9 +3,9 @@ use data_encoding::BASE64URL;
 use derive_more::{AsRef, Display, From};
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, id_to_sql, sqlite},
+    db::{DbConn, Query, id_to_sql, sqlite},
     error::MapResult,
     util::get_uuid,
 };
@@ -64,7 +64,7 @@ impl Device {
 
 /// Database methods
 impl Device {
-    pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
+    pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
         if update_time {
             self.updated_at = Utc::now().naive_utc();
         }
@@ -86,27 +86,26 @@ impl Device {
         .bind(&self.push_token)
         .bind(&self.refresh_token)
         .bind(&self.twofactor_remember)
-        .execute()
-        .await
-        .map_res("Error saving device")
+    }
+
+    pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
+        self.save_query(update_time, conn).execute().await.map_res("Error saving device")
+    }
+
+    pub fn find_by_uuid_and_user_query<'a>(uuid: &DeviceId, user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM devices WHERE uuid = ? AND user_uuid = ?").bind(uuid).bind(user_uuid)
     }
 
     pub async fn find_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
-        conn.query("SELECT * FROM devices WHERE uuid = ? AND user_uuid = ?")
-            .bind(uuid)
-            .bind(user_uuid)
-            .first()
-            .await
-            .ok()
-            .flatten()
+        Self::find_by_uuid_and_user_query(uuid, user_uuid, conn).first().await.ok().flatten()
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.query("SELECT * FROM devices WHERE user_uuid = ?")
             .bind(user_uuid)
             .all()
             .await
-            .expect("Error loading devices")
+            .map_res("Error loading devices")
     }
 
     pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
@@ -116,13 +115,16 @@ impl Device {
     pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         // Generate a new token per device.
         // We cannot do a single UPDATE with one value because each device needs a unique token.
-        let devices = Self::find_by_user(user_uuid, conn).await;
-        for mut device in devices {
-            device.refresh_token = Device::generate_refresh_token();
-            device.twofactor_remember = None;
-            device.save(false, conn).await?;
-        }
-        Ok(())
+        let mut devices = Self::find_by_user(user_uuid, conn).await?;
+        let queries = devices
+            .iter_mut()
+            .map(|device| {
+                device.refresh_token = Device::generate_refresh_token();
+                device.twofactor_remember = None;
+                device.save_query(false, conn)
+            })
+            .collect();
+        conn.batch(queries).await.map_res("Error rotating device refresh tokens")
     }
 }
 

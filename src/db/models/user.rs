@@ -4,9 +4,9 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, id_to_sql, sqlite},
+    db::{DbConn, Query, id_to_sql, sqlite},
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -243,12 +243,15 @@ impl User {
         }
     }
 
-    pub async fn to_json(&self, conn: &DbConn) -> Value {
+    pub async fn to_json(&self, conn: &DbConn) -> ApiResult<Value> {
+        let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await?.is_empty();
+        Ok(self.to_json_with_twofactor(twofactor_enabled))
+    }
+
+    pub fn to_json_with_twofactor(&self, twofactor_enabled: bool) -> Value {
         // Organizations are not ported yet
         let orgs_json: Vec<Value> = Vec::new();
         let orgs_new_json: Vec<Value> = Vec::new();
-
-        let twofactor_enabled = !TwoFactor::find_by_user(&self.uuid, conn).await.is_empty();
 
         // TODO: Might want to save the status field in the DB
         let status = if self.password_hash.is_empty() {
@@ -346,19 +349,8 @@ impl User {
         .map_res("Error saving user")
     }
 
-    pub async fn update_uuid_revision(uuid: &UserId, conn: &DbConn) {
-        if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
-            warn!("Failed to update revision for {uuid}: {e:#?}");
-        }
-    }
-
-    async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
-        conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?")
-            .bind(date)
-            .bind(uuid)
-            .execute()
-            .await
-            .map_res("Error updating user revision")
+    pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?").bind(Utc::now().naive_utc()).bind(uuid)
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -366,8 +358,8 @@ impl User {
         conn.query("SELECT * FROM users WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
     }
 
-    pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
-        conn.query("SELECT * FROM users WHERE uuid = ?").bind(uuid).first().await.ok().flatten()
+    pub fn find_by_uuid_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM users WHERE uuid = ?").bind(uuid)
     }
 }
 

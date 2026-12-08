@@ -21,15 +21,15 @@ pub fn routes() -> Router {
 }
 
 #[worker::send]
-async fn get_folders(headers: Headers, conn: DbConn) -> Json<Value> {
-    let folders = Folder::find_by_user(&headers.user.uuid, &conn).await;
+async fn get_folders(headers: Headers, conn: DbConn) -> JsonResult {
+    let folders = Folder::find_by_user(&headers.user.uuid, &conn).await?;
     let folders_json: Vec<Value> = folders.iter().map(Folder::to_json).collect();
 
-    Json(json!({
+    Ok(Json(json!({
       "data": folders_json,
       "object": "list",
       "continuationToken": null,
-    }))
+    })))
 }
 
 #[worker::send]

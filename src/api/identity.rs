@@ -103,10 +103,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
                 format!("Unable to refresh login credentials: {}", err.message())
             )
         }
-        Ok((mut device, auth_tokens)) => {
-            // Save to update `device.updated_at` to track usage and toggle new status
-            device.save(true, conn).await?;
-
+        Ok((_device, auth_tokens)) => {
             let result = json!({
                 "refresh_token": auth_tokens.refresh_token().await,
                 "access_token": auth_tokens.access_token().await,
@@ -281,7 +278,7 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
 
 // Two-step login is not ported yet. Users who enabled it can't log in, rather than skipping it.
 async fn twofactor_auth(user: &User, conn: &DbConn) -> ApiResult<Option<String>> {
-    let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await;
+    let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await?;
 
     // No twofactor token if twofactor is disabled
     if twofactors.is_empty() {

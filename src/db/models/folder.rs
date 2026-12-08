@@ -3,8 +3,8 @@ use derive_more::{AsRef, Deref, Display, From};
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
-    db::{DbConn, id_to_sql, sqlite},
+    api::{ApiResult, EmptyResult},
+    db::{DbConn, Query, id_to_sql, sqlite},
     error::MapResult,
 };
 
@@ -54,40 +54,31 @@ impl Folder {
     }
 }
 
-impl FolderCipher {
-    pub fn new(folder_uuid: FolderId, cipher_uuid: CipherId) -> Self {
-        Self {
-            cipher_uuid,
-            folder_uuid,
-        }
-    }
-}
-
 /// Database methods
 impl Folder {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
-        conn.query(
-            "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4, name = ?5",
-        )
-        .bind(&self.uuid)
-        .bind(self.created_at)
-        .bind(self.updated_at)
-        .bind(&self.user_uuid)
-        .bind(&self.name)
-        .execute()
+        conn.batch(vec![
+            User::update_revision_query(&self.user_uuid, conn),
+            conn.query(
+                "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4, name = ?5",
+            )
+            .bind(&self.uuid)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(&self.user_uuid)
+            .bind(&self.name),
+        ])
         .await
         .map_res("Error saving folder")
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        User::update_uuid_revision(&self.user_uuid, conn).await;
-
         // Upstream deletes the folder's ciphers mapping first, then the folder
         conn.batch(vec![
+            User::update_revision_query(&self.user_uuid, conn),
             conn.query("DELETE FROM folders_ciphers WHERE folder_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM folders WHERE uuid = ?").bind(&self.uuid),
         ])
@@ -105,59 +96,23 @@ impl Folder {
             .flatten()
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.query("SELECT * FROM folders WHERE user_uuid = ?")
-            .bind(user_uuid)
-            .all()
-            .await
-            .expect("Error loading folders")
+    pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM folders WHERE user_uuid = ?").bind(user_uuid)
+    }
+
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        Self::find_by_user_query(user_uuid, conn).all().await.map_res("Error loading folders")
     }
 }
 
 impl FolderCipher {
-    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        conn.query("INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES (?, ?) ON CONFLICT DO NOTHING")
-            .bind(&self.cipher_uuid)
-            .bind(&self.folder_uuid)
-            .execute()
-            .await
-            .map_res("Error adding cipher to folder")
-    }
-
-    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.query("DELETE FROM folders_ciphers WHERE cipher_uuid = ? AND folder_uuid = ?")
-            .bind(&self.cipher_uuid)
-            .bind(&self.folder_uuid)
-            .execute()
-            .await
-            .map_res("Error removing cipher from folder")
-    }
-
-    pub async fn find_by_folder_and_cipher(
-        folder_uuid: &FolderId,
-        cipher_uuid: &CipherId,
-        conn: &DbConn,
-    ) -> Option<Self> {
-        conn.query("SELECT * FROM folders_ciphers WHERE folder_uuid = ? AND cipher_uuid = ?")
-            .bind(folder_uuid)
-            .bind(cipher_uuid)
-            .first()
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// Return a vec with (cipher_uuid, folder_uuid)
-    /// This is used during a full sync so we only need one query for all folder matches.
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(CipherId, FolderId)> {
+    /// Query returning `FolderCipher` rows for a user's folders (used during full sync).
+    pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query(
             "SELECT folders_ciphers.cipher_uuid, folders_ciphers.folder_uuid FROM folders_ciphers
             INNER JOIN folders ON folders.uuid = folders_ciphers.folder_uuid WHERE folders.user_uuid = ?",
         )
         .bind(user_uuid)
-        .tuples()
-        .await
-        .unwrap_or_default()
     }
 }
 
