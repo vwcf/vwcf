@@ -3,7 +3,7 @@
 // images under /vw_static and the security headers Vaultwarden sends.
 
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import Handlebars from 'handlebars';
 import * as sass from 'sass';
@@ -12,33 +12,38 @@ import { CACHE, ROOT, download, envBool, readPin, readWranglerVars, run } from '
 
 const MAX_ASSET_SIZE = 25 * 1024 * 1024; // Workers static assets limit per file
 const TARGET = join(ROOT, 'web-vault');
+const STAMP = join(CACHE, 'web-vault-installed.json');
 
 const { webVault } = readPin();
 const version = webVault.version.replace(/^v/, '');
 const vars = readWranglerVars();
 
-if (installedVersion() !== version) await install();
+if (!isInstalled()) await install();
 mkdirSync(join(TARGET, 'css'), { recursive: true });
 writeFileSync(join(TARGET, 'css', 'vaultwarden.css'), renderCss());
 cpSync(join(ROOT, 'src', 'static', 'images'), join(TARGET, 'vw_static'), { recursive: true });
+copyFileSync(join(TARGET, 'images', 'icon-dark.png'), join(TARGET, 'vw_static', 'vaultwarden-icon.png'));
+copyFileSync(join(TARGET, 'images', 'icons', 'favicon-32x32.png'), join(TARGET, 'vw_static', 'vaultwarden-favicon.png'));
 writeFileSync(join(TARGET, '_headers'), securityHeaders());
 console.log(`Web vault ${version} ready in ${relative(ROOT, TARGET)}/`);
 
-function installedVersion() {
+function isInstalled() {
   try {
-    return JSON.parse(readFileSync(join(TARGET, 'vw-version.json'), 'utf8')).version;
+    if (!existsSync(join(TARGET, 'vw-version.json'))) return false;
+    const installed = JSON.parse(readFileSync(STAMP, 'utf8'));
+    return installed.version === version && installed.sha256 === webVault.sha256;
   } catch {
-    return null;
+    return false;
   }
 }
 
 async function install() {
-  const name = `bw_web_${webVault.version}.tar.gz`;
+  const name = `vwcf_web_${webVault.version}.tar.gz`;
   const archive = join(CACHE, name);
   mkdirSync(CACHE, { recursive: true });
   if (!existsSync(archive) || sha256(readFileSync(archive)) !== webVault.sha256) {
     console.log(`Downloading web vault ${version}`);
-    const url = `https://github.com/dani-garcia/bw_web_builds/releases/download/${webVault.version}/${name}`;
+    const url = `https://github.com/vwcf/vwcf_web_builds/releases/download/${webVault.version}/${name}`;
     const data = await download(url);
     if (sha256(data) !== webVault.sha256) throw new Error(`${name} does not match the sha256 in upstream.json`);
     writeFileSync(archive, data);
@@ -60,6 +65,7 @@ async function install() {
     if (file.endsWith('.map')) rmSync(file);
     else if (statSync(file).size > MAX_ASSET_SIZE) throw new Error(`${file} is larger than 25 MiB`);
   }
+  writeFileSync(STAMP, JSON.stringify({ version, sha256: webVault.sha256 }));
 }
 
 function* walk(dir) {

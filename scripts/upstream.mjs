@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { CACHE, PIN_FILE, ROOT, download, run } from './lib.mjs';
 
 const REPO = 'dani-garcia/vaultwarden';
-const WEB_VAULT_REPO = 'dani-garcia/bw_web_builds';
+const WEB_VAULT_REPO = 'vwcf/vwcf_web_builds';
 const CHECKOUT = join(CACHE, 'vaultwarden');
 
 // Upstream files vwcf uses unchanged, copied to the same path.
@@ -103,14 +103,14 @@ function syncToolchain() {
   return channel;
 }
 
-// Upstream pins its web vault (bw_web_builds) release in docker/DockerSettings.yaml.
+// Upstream pins its web vault version in docker/DockerSettings.yaml; vwcf builds it in vwcf/vwcf_web_builds.
 async function pinWebVault(current) {
   const settings = readFileSync(join(CHECKOUT, 'docker', 'DockerSettings.yaml'), 'utf8');
   const version = settings.match(/^vault_version:\s*"([^"]+)"/m)[1];
   if (current?.version === version) return current;
 
   const base = `https://github.com/${WEB_VAULT_REPO}/releases/download/${version}`;
-  const archive = `bw_web_${version}.tar.gz`;
+  const archive = `vwcf_web_${version}.tar.gz`;
   const sums = (await download(`${base}/sha256sums.txt`)).toString('utf8');
   const listed = sums.match(new RegExp(`^([0-9a-f]{64})\\s+\\*?${archive.replace(/\./g, '\\.')}$`, 'm'))?.[1];
   const sha256 = createHash('sha256')
