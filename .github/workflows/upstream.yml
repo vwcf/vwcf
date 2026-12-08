@@ -41,10 +41,11 @@ jobs:
 
       - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
-          # Pull requests opened with the default token don't run CI. A token in this
-          # secret (a fine-grained PAT or GitHub App token) makes them run it.
+          # Pull requests opened with the default token don't run CI. A GitHub App
+          # token in this secret makes them run it (PATs can't bot-sign commits).
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           branch: chore/upstream-vaultwarden-${{ steps.sync.outputs.tag }}
+          sign-commits: true
           title: "chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}"
           commit-message: "chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}"
           body-path: ${{ runner.temp }}/report.md
