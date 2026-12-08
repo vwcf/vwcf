@@ -33,8 +33,8 @@ const KDF_ITERATIONS = 600_000;
 const email = `e2e-${randomUUID()}@example.com`;
 const password = `Password-${randomUUID()}`;
 
-async function api(path, { form, json, token, headers = {} } = {}) {
-  const init = { method: form || json ? 'POST' : 'GET', headers: { ...headers } };
+async function api(path, { method, form, json, token, headers = {} } = {}) {
+  const init = { method: method ?? (form || json ? 'POST' : 'GET'), headers: { ...headers } };
   if (token) init.headers.authorization = `Bearer ${token}`;
   if (form) {
     init.body = new URLSearchParams(form);
@@ -128,6 +128,65 @@ async function tokens(masterPasswordHash) {
   });
   const profile = await api('/api/accounts/profile', { token: refreshed.access_token });
   assert.equal(profile.email, email);
+
+  const pendingAuth = await api('/api/auth-requests/pending', { token: refreshed.access_token });
+  assert.deepEqual(pendingAuth.data, []);
+  assert.equal(pendingAuth.object, 'list');
+
+  step('bulk move, archive, unarchive, trash, restore and delete');
+  const folder = await api('/api/folders', { token: refreshed.access_token, json: { name: '2.bulk-folder' } });
+  const mkCipher = (name) =>
+    api('/api/ciphers', {
+      token: refreshed.access_token,
+      json: {
+        type: 2,
+        name,
+        notes: '2.notes',
+        encryptedFor: profile.id,
+        secureNote: { type: 0 },
+      },
+    });
+  const [c1, c2] = [await mkCipher('2.bulk-1'), await mkCipher('2.bulk-2')];
+  const ids = [c1.id, c2.id];
+
+  await api('/api/ciphers/move', {
+    method: 'PUT',
+    token: refreshed.access_token,
+    json: { folderId: folder.id, ids },
+  });
+  const archived = await api('/api/ciphers/archive', {
+    method: 'PUT',
+    token: refreshed.access_token,
+    json: { ids },
+  });
+  assert.equal(archived.data.length, 2);
+  assert.ok(archived.data.every((c) => c.folderId === folder.id && c.archivedDate));
+
+  const unarchived = await api('/api/ciphers/unarchive', {
+    method: 'PUT',
+    token: refreshed.access_token,
+    json: { ids },
+  });
+  assert.ok(unarchived.data.every((c) => c.archivedDate === null));
+
+  const partial = await api(`/api/ciphers/${c1.id}/partial`, {
+    method: 'PUT',
+    token: refreshed.access_token,
+    json: { folderId: null, favorite: true },
+  });
+  assert.equal(partial.folderId, null);
+  assert.equal(partial.favorite, true);
+
+  await api('/api/ciphers/delete', { method: 'PUT', token: refreshed.access_token, json: { ids } });
+  const restored = await api('/api/ciphers/restore', { method: 'PUT', token: refreshed.access_token, json: { ids } });
+  assert.equal(restored.data.length, 2);
+  assert.ok(restored.data.every((c) => c.deletedDate === null));
+
+  await api('/api/ciphers', { method: 'DELETE', token: refreshed.access_token, json: { ids } });
+  await api(`/api/folders/${folder.id}`, { method: 'DELETE', token: refreshed.access_token });
+  const afterBulk = await api('/api/sync', { token: refreshed.access_token });
+  assert.equal(afterBulk.ciphers.length, 0);
+  assert.equal(afterBulk.folders.length, 0);
 }
 
 // Installs the Bitwarden CLI once, into .cache/
