@@ -86,7 +86,6 @@ function renderCss() {
 
   const signupsAllowed = envBool(vars, 'SIGNUPS_ALLOWED', true);
   const whitelist = String(process.env.SIGNUPS_DOMAINS_WHITELIST ?? vars.SIGNUPS_DOMAINS_WHITELIST ?? '').trim();
-  const invitationsAllowed = envBool(vars, 'INVITATIONS_ALLOWED', true);
 
   const template = hbs.compile(readFileSync(join(dir, 'vaultwarden.scss.hbs'), 'utf8'), { noEscape: true });
   const scss = template({
@@ -98,8 +97,8 @@ function renderCss() {
     sends_allowed: false,
     remember_2fa_disabled: false,
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
-    // Same as upstream's `is_signup_disabled` without mail
-    signup_disabled: !signupsAllowed && !whitelist && !invitationsAllowed,
+    // Invitations are not ported yet, so signup is disabled when neither signups nor a whitelist is enabled
+    signup_disabled: !signupsAllowed && !whitelist,
     sso_enabled: false,
     sso_only: false,
     webauthn_2fa_supported: false,

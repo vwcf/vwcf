@@ -23,8 +23,9 @@ dashboard on every deploy.
 | `EXPERIMENTAL_CLIENT_FEATURE_FLAGS` | | Comma-separated feature flags to enable in the clients. Only the [flags Vaultwarden supports](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/config.rs#L1497) apply. |
 | `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
 
-`ICON_SERVICE` and `PASSWORD_HINTS_ALLOWED` also change the web vault itself. For that part,
-set them in `wrangler.jsonc` and deploy.
+`SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `ICON_SERVICE`, and `PASSWORD_HINTS_ALLOWED`
+also change the web vault's static CSS or headers. For that part, set them in `wrangler.jsonc`
+and deploy.
 
 ## Secrets
 

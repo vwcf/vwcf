@@ -120,8 +120,6 @@ make_config! {
     signups_allowed:        bool = true;
     /// Email domain whitelist |> Allow signups only from this list of comma-separated domains, even when signups are otherwise disabled
     signups_domains_whitelist: String = String::new();
-    /// Allow invitations |> Controls whether users can be invited by organization admins, even when signups are otherwise disabled
-    invitations_allowed:    bool = true;
     /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
     /// The default for new users. If changed, it will be updated during login for existing users.
     /// Upstream defaults to 600000; vwcf defaults to 100000, the most the Workers runtime hashes natively.
@@ -185,6 +183,10 @@ impl Config {
 /// Features that are not ported yet
 #[expect(clippy::unused_self, reason = "Same accessors as upstream")]
 impl Config {
+    pub fn invitations_allowed(&self) -> bool {
+        false
+    }
+
     pub fn mail_enabled(&self) -> bool {
         false
     }
