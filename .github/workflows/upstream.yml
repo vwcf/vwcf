@@ -45,7 +45,7 @@ jobs:
           # secret (a fine-grained PAT or GitHub App token) makes them run it.
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           branch: upstream/vaultwarden-${{ steps.sync.outputs.tag }}
-          title: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
-          commit-message: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          title: chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          commit-message: chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}
           body-path: ${{ runner.temp }}/report.md
           delete-branch: true
