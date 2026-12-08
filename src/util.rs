@@ -100,38 +100,36 @@ impl RequestInfo {
             // Prevent scripts, frames, objects, etc., from loading with images, mainly for SVG images, since these could contain JavaScript and other unsafe items.
             // Even though we sanitize SVG images before storing and viewing them, it's better to prevent allowing these elements.
             String::from(
-                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-src 'none'; object-src 'none",
+                "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-src 'none'; object-src 'none'",
             )
         } else {
-            format!(
-                "default-src 'none'; \
-                font-src 'self'; \
-                manifest-src 'self'; \
-                base-uri 'self'; \
-                form-action 'self'; \
-                media-src 'self'; \
-                object-src 'self' blob:; \
-                script-src 'self' 'wasm-unsafe-eval'; \
-                style-src 'self' 'unsafe-inline'; \
-                child-src 'self' https://*.duosecurity.com https://*.duofederal.com; \
-                frame-src 'self' https://*.duosecurity.com https://*.duofederal.com; \
-                frame-ancestors 'self' \
-                chrome-extension://nngceckbapebfimnlniiiahkandclblb \
-                chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh \
-                moz-extension://*; \
-                img-src 'self' data: \
-                https://haveibeenpwned.com \
-                {icon_service_csp}; \
-                connect-src 'self' \
-                https://api.pwnedpasswords.com \
-                https://api.2fa.directory \
-                https://app.simplelogin.io/api/ \
-                https://app.addy.io/api/ \
-                https://api.fastmail.com/ \
-                https://api.forwardemail.net;\
-                ",
-                icon_service_csp = CONFIG._icon_service_csp(),
-            )
+            let allowed_iframe_ancestors = CONFIG.allowed_iframe_ancestors();
+            let allowed_connect_src = CONFIG.allowed_connect_src();
+            let icon_service_csp = CONFIG._icon_service_csp();
+            [
+                "default-src 'none'",
+                "font-src 'self'",
+                "manifest-src 'self'",
+                "base-uri 'self'",
+                "form-action 'self'",
+                "media-src 'self'",
+                "object-src 'self' blob:",
+                "script-src 'self' 'wasm-unsafe-eval'",
+                "style-src 'self' 'unsafe-inline'",
+                "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+                "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+                &format!(
+                    "frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* {allowed_iframe_ancestors}"
+                ),
+                &format!("img-src 'self' data: https://haveibeenpwned.com {icon_service_csp}"),
+                &format!(
+                    "connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net {allowed_connect_src}"
+                ),
+            ]
+            .into_iter()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("; ")
         };
         if let Ok(csp) = HeaderValue::from_str(&csp) {
             headers.insert("Content-Security-Policy", csp);

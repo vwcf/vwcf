@@ -119,8 +119,8 @@ function securityHeaders() {
     }[iconService] ?? iconService;
   let iconServiceCsp = iconServiceUrl.split('{')[0];
   if (iconService === 'google') iconServiceCsp += ' https://*.gstatic.com/favicon';
-  const allowedIframeAncestors = vars.ALLOWED_IFRAME_ANCESTORS ?? '';
-  const allowedConnectSrc = vars.ALLOWED_CONNECT_SRC ?? '';
+  const allowedIframeAncestors = process.env.ALLOWED_IFRAME_ANCESTORS ?? vars.ALLOWED_IFRAME_ANCESTORS ?? '';
+  const allowedConnectSrc = process.env.ALLOWED_CONNECT_SRC ?? vars.ALLOWED_CONNECT_SRC ?? '';
 
   const csp = [
     "default-src 'none'",

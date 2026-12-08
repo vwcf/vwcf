@@ -143,6 +143,10 @@ make_config! {
     experimental_client_feature_flags: String = String::new();
     /// Increase note size limit (Know the risks!) |> Sets the secure note size limit to 100_000 instead of the default 10_000.
     increase_note_size_limit: bool = false;
+    /// Allowed iframe ancestors |> Additional CSP `frame-ancestors` values, space-separated.
+    allowed_iframe_ancestors: String = String::new();
+    /// Allowed connect-src |> Additional CSP `connect-src` values, space-separated.
+    allowed_connect_src:    String = String::new();
 }
 
 impl Config {
