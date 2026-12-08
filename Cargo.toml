@@ -1,0 +1,131 @@
+[package]
+name = "vwcf"
+version = "0.1.0"
+description = "Vaultwarden on Cloudflare Workers"
+edition = "2024"
+rust-version = "1.97.1"
+license = "AGPL-3.0-only"
+repository = "https://github.com/vwcf/vwcf"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Workers runtime
+worker = { version = "0.9.0", features = ["d1", "http", "axum"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
+tower-service = "0.3.3"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = [
+    "Crypto",
+    "CryptoKey",
+    "Pbkdf2Params",
+    "SubtleCrypto",
+    "WorkerGlobalScope",
+] }
+
+# Logging
+log = "0.4.35"
+
+# Serialization
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_urlencoded = "0.7.1"
+serde-wasm-bindgen = "0.6.5"
+derive_more = { version = "2.1.1", features = ["as_ref", "deref", "display", "from", "into"] }
+
+# Crypto, pure Rust like upstream's jsonwebtoken backend
+data-encoding = "2.11.1"
+getrandom = { version = "0.4.3", features = ["wasm_js"] }
+hmac = "0.13.0"
+jsonwebtoken = { version = "11.1.0", default-features = false, features = ["rust_crypto", "use_pem"] }
+pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+rsa = { version = "0.9.10", default-features = false, features = ["std", "pem", "u64_digit"] }
+sha2 = "0.11.2"
+subtle = "2.6.1"
+
+# Data types
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "wasmbind"] }
+uuid = "1.29.3"
+semver = "1.0.28"
+url = "2.5.9"
+email_address = "0.2.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# jsonwebtoken still uses getrandom 0.2, which needs this feature on wasm32
+getrandom_02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
+
+[dev-dependencies]
+pollster = "0.4.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+debug = false
+
+# Same lints as upstream
+[lints.rust]
+unsafe_code = "deny"
+non_ascii_idents = "forbid"
+warnings = "deny"
+deprecated_safe = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+keyword_idents = { level = "deny", priority = -1 }
+let_underscore = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+refining_impl_trait = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+rust_2021_compatibility = { level = "deny", priority = -1 }
+rust_2024_compatibility = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+closure_returning_async_block = "deny"
+deprecated_in_future = "deny"
+single_use_lifetimes = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unused_import_braces = "deny"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+variant_size_differences = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+result_large_err = "allow"
+complexity = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+branches_sharing_code = "deny"
+clone_on_ref_ptr = "deny"
+equatable_if_let = "deny"
+float_cmp_const = "deny"
+iter_on_empty_collections = "deny"
+iter_on_single_items = "deny"
+mem_forget = "deny"
+needless_collect = "deny"
+redundant_clone = "deny"
+unnecessary_self_imports = "deny"
+useless_let_if_seq = "deny"
+verbose_file_reads = "deny"
+str_to_string = "deny"
+inline_always = "allow"
+struct_field_names = "allow"
+large_futures = "allow"
+too_many_lines = "allow"
+unnecessary_wraps = "allow"
+doc_link_with_quotes = "allow"
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# axum handlers and extractors are async, also when they don't await anything
+unused_async = "allow"
+unused_async_trait_impl = "allow"
+# Upstream's names for internal settings and fields start with an underscore
+used_underscore_items = "allow"
+used_underscore_binding = "allow"

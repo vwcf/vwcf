@@ -1,0 +1,51 @@
+name: Upstream sync
+
+# Opens a pull request when Vaultwarden has a new release. Its description lists the
+# ported files that changed upstream, to review and port. See CONTRIBUTING.md.
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Vaultwarden release tag (defaults to the latest release)
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - id: sync
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            pnpm upstream:sync "$INPUT_TAG" --report "$RUNNER_TEMP/report.md"
+          else
+            pnpm upstream:sync --report "$RUNNER_TEMP/report.md"
+          fi
+          echo "tag=$(jq -r .vaultwarden.tag upstream.json)" >> "$GITHUB_OUTPUT"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+
+      - uses: peter-evans/create-pull-request@v8
+        with:
+          # Pull requests opened with the default token don't run CI. A token in this
+          # secret (a fine-grained PAT or GitHub App token) makes them run it.
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          branch: upstream/vaultwarden-${{ steps.sync.outputs.tag }}
+          title: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          commit-message: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          body-path: ${{ runner.temp }}/report.md
+          delete-branch: true

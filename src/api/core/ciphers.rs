@@ -1,0 +1,1147 @@
+use std::collections::{HashMap, HashSet};
+
+use axum::{
+    Router,
+    extract::Query,
+    http::StatusCode,
+    routing::{get, post, put},
+};
+use chrono::{NaiveDateTime, Utc};
+use serde_json::Value;
+
+use crate::{
+    CONFIG,
+    api::{self, ApiResult, EmptyResult, Json, JsonResult, Notify, UpdateType, core::log_event},
+    auth::{ClientVersion, Headers},
+    db::{
+        DbConn,
+        models::{
+            Archive, ArchiveRow, Cipher, CipherId, CollectionId, EventType, Favorite, FavoriteCipherRow, Folder,
+            FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, UserId,
+        },
+        rows,
+    },
+    error::MapResult,
+    util::deser_opt_nonempty_str,
+};
+
+// Organizations, collections, attachments, imports and sends are not ported yet.
+pub fn routes() -> Router {
+    Router::new()
+        .route("/sync", get(sync))
+        .route("/ciphers", get(get_ciphers).post(post_ciphers).delete(delete_cipher_selected))
+        .route("/ciphers/create", post(post_ciphers_create))
+        .route("/ciphers/delete", post(delete_cipher_selected_post).put(delete_cipher_selected_put))
+        .route("/ciphers/restore", put(restore_cipher_selected))
+        .route("/ciphers/move", post(move_cipher_selected).put(move_cipher_selected_put))
+        .route("/ciphers/archive", put(archive_cipher_selected))
+        .route("/ciphers/unarchive", put(unarchive_cipher_selected))
+        .route("/ciphers/{cipher_id}", get(get_cipher).post(post_cipher).put(put_cipher).delete(delete_cipher))
+        .route("/ciphers/{cipher_id}/details", get(get_cipher_details))
+        .route("/ciphers/{cipher_id}/partial", post(post_cipher_partial).put(put_cipher_partial))
+        .route("/ciphers/{cipher_id}/delete", post(delete_cipher_post).put(delete_cipher_put))
+        .route("/ciphers/{cipher_id}/restore", put(restore_cipher_put))
+        .route("/ciphers/{cipher_id}/archive", put(archive_cipher_put))
+        .route("/ciphers/{cipher_id}/unarchive", put(unarchive_cipher_put))
+}
+
+#[derive(Deserialize, Default)]
+struct SyncData {
+    #[serde(rename = "excludeDomains", default)]
+    exclude_domains: bool, // Default: 'false'
+}
+
+#[worker::send]
+async fn sync(
+    Query(data): Query<SyncData>,
+    headers: Headers,
+    client_version: Option<ClientVersion>,
+    conn: DbConn,
+) -> JsonResult {
+    // Load everything sync needs in one D1 round trip
+    let results = conn
+        .batch_results(vec![
+            TwoFactor::find_by_user_query(&headers.user.uuid, &conn),
+            Cipher::find_by_user_visible_query(&headers.user.uuid, &conn),
+            Folder::find_by_user_query(&headers.user.uuid, &conn),
+            FolderCipher::find_by_user_query(&headers.user.uuid, &conn),
+            Favorite::get_all_cipher_uuid_by_user_query(&headers.user.uuid, &conn),
+            Archive::find_by_user_query(&headers.user.uuid, &conn),
+        ])
+        .await
+        .map_res("Error syncing vault")?;
+
+    let twofactor_enabled = !rows::<TwoFactor>(&results[0])?.is_empty();
+    let user_json = headers.user.to_json_with_twofactor(twofactor_enabled);
+
+    // Get all ciphers which are visible by the user
+    let mut ciphers = rows::<Cipher>(&results[1])?;
+
+    // Filter out SSH keys if the client version is less than 2024.12.0
+    let show_ssh_keys = if let Some(client_version) = client_version {
+        let ver_match = semver::VersionReq::parse(">=2024.12.0").unwrap();
+        ver_match.matches(&client_version.0)
+    } else {
+        false
+    };
+    if !show_ssh_keys {
+        ciphers.retain(|c| c.atype != 5);
+    }
+
+    let cipher_sync_data = CipherSyncData::from_rows(
+        rows::<FolderCipher>(&results[3])?,
+        rows::<FavoriteCipherRow>(&results[4])?,
+        rows::<ArchiveRow>(&results[5])?,
+    );
+
+    // Lets generate the ciphers_json using all the gathered info
+    let mut ciphers_json = Vec::with_capacity(ciphers.len());
+    for c in ciphers {
+        ciphers_json.push(
+            c.to_json(&headers.host, &headers.user.uuid, Some(&cipher_sync_data), CipherSyncType::User, &conn).await?,
+        );
+    }
+
+    // Collections, sends and organization policies are not ported yet
+    let collections_json: Vec<Value> = Vec::new();
+
+    let folders_json: Vec<Value> = rows::<Folder>(&results[2])?.iter().map(Folder::to_json).collect();
+
+    let sends_json: Vec<Value> = Vec::new();
+
+    let policies_json: Vec<Value> = Vec::new();
+
+    let policies_new_json: Vec<Value> = Vec::new();
+
+    let domains_json = if data.exclude_domains {
+        Value::Null
+    } else {
+        api::core::get_eq_domains(&headers, true).into_inner()
+    };
+
+    // This is very similar to the userDecryptionOptions sent in connect/token,
+    // but as of 2025-12-19 they're both using different casing conventions.
+    let has_master_password = !headers.user.password_hash.is_empty();
+    let master_password_unlock = if has_master_password {
+        json!({
+            "kdf": {
+                "kdfType": headers.user.client_kdf_type,
+                "iterations": headers.user.client_kdf_iter,
+                "memory": headers.user.client_kdf_memory,
+                "parallelism": headers.user.client_kdf_parallelism
+            },
+            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
+            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
+            "masterKeyEncryptedUserKey": headers.user.akey,
+            "masterKeyWrappedUserKey": headers.user.akey,
+            "salt": headers.user.email
+        })
+    } else {
+        Value::Null
+    };
+
+    Ok(Json(json!({
+        "profile": user_json,
+        "folders": folders_json,
+        "collections": collections_json,
+        "policies": policies_json,
+        "policiesNew": policies_new_json,
+        "ciphers": ciphers_json,
+        "domains": domains_json,
+        "sends": sends_json,
+        "userDecryption": {
+            "masterPasswordUnlock": master_password_unlock,
+            "userKeyId": headers.user.key_id,
+        },
+        "object": "sync"
+    })))
+}
+
+#[worker::send]
+async fn get_ciphers(headers: Headers, conn: DbConn) -> JsonResult {
+    let results = conn
+        .batch_results(vec![
+            Cipher::find_by_user_visible_query(&headers.user.uuid, &conn),
+            FolderCipher::find_by_user_query(&headers.user.uuid, &conn),
+            Favorite::get_all_cipher_uuid_by_user_query(&headers.user.uuid, &conn),
+            Archive::find_by_user_query(&headers.user.uuid, &conn),
+        ])
+        .await
+        .map_res("Error loading ciphers")?;
+
+    let ciphers = rows::<Cipher>(&results[0])?;
+    let cipher_sync_data = CipherSyncData::from_rows(
+        rows::<FolderCipher>(&results[1])?,
+        rows::<FavoriteCipherRow>(&results[2])?,
+        rows::<ArchiveRow>(&results[3])?,
+    );
+
+    let mut ciphers_json = Vec::with_capacity(ciphers.len());
+    for c in ciphers {
+        ciphers_json.push(
+            c.to_json(&headers.host, &headers.user.uuid, Some(&cipher_sync_data), CipherSyncType::User, &conn).await?,
+        );
+    }
+
+    Ok(Json(json!({
+      "data": ciphers_json,
+      "object": "list",
+      "continuationToken": null
+    })))
+}
+
+#[worker::send]
+async fn get_cipher(cipher_id: CipherId, headers: Headers, conn: DbConn) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not owned by user")
+    }
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
+}
+
+#[worker::send]
+async fn get_cipher_details(cipher_id: CipherId, headers: Headers, conn: DbConn) -> JsonResult {
+    get_cipher(cipher_id, headers, conn).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CipherData {
+    // Folder id is not included in import
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    pub folder_id: Option<FolderId>,
+    // TODO: Some of these might appear all the time, no need for Option
+    #[serde(alias = "organizationID")]
+    pub organization_id: Option<String>,
+
+    key: Option<String>,
+
+    pub encrypted_for: UserId, // Added in web-v2025.6.0
+    // Added in web-v2025.8.1, Optional for compat
+    pub encrypted_by_key_id: Option<KeyId>,
+
+    /*
+    Login = 1,
+    SecureNote = 2,
+    Card = 3,
+    Identity = 4,
+    SshKey = 5
+    BankAccount = 6
+    DriversLicense = 7
+    Passport = 8
+    */
+    pub r#type: i32,
+    pub name: String,
+    pub notes: Option<String>,
+    fields: Option<Value>,
+
+    // Only one of these should exist, depending on type
+    login: Option<Value>,
+    secure_note: Option<Value>,
+    card: Option<Value>,
+    identity: Option<Value>,
+    ssh_key: Option<Value>,
+    bank_account: Option<Value>,
+    drivers_license: Option<Value>,
+    passport: Option<Value>,
+
+    favorite: Option<bool>,
+    reprompt: Option<i32>,
+
+    pub password_history: Option<Value>,
+
+    // The revision datetime (in ISO 8601 format) of the client's local copy
+    // of the cipher. This is used to prevent a client from updating a cipher
+    // when it doesn't have the latest version, as that can result in data
+    // loss. It's not an error when no value is provided; this can happen
+    // when using older client versions, or if the operation doesn't involve
+    // updating an existing cipher.
+    last_known_revision_date: Option<String>,
+    archived_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartialCipherData {
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    folder_id: Option<FolderId>,
+    favorite: bool,
+}
+
+/// Called when creating a new org-owned cipher, or cloning a cipher (whether
+/// user- or org-owned). When cloning a cipher to a user-owned cipher,
+/// `organizationId` is null.
+#[worker::send]
+async fn post_ciphers_create(data: Json<ShareCipherData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    let mut data: ShareCipherData = data.into_inner();
+
+    if data.cipher.encrypted_for != headers.user.uuid {
+        err_code!("Invalid user cipher", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+
+    let mut cipher = Cipher::new(data.cipher.r#type, data.cipher.name.clone());
+    cipher.user_uuid = Some(headers.user.uuid.clone());
+    cipher.save(&conn).await?;
+
+    // When cloning a cipher, the Bitwarden clients seem to set this field
+    // based on the cipher being cloned (when creating a new cipher, it's set
+    // to null as expected). However, `cipher.created_at` is initialized to
+    // the current time, so the stale data check will end up failing down the
+    // line. Since this function only creates new ciphers (whether by cloning
+    // or otherwise), we can just ignore this field entirely.
+    data.cipher.last_known_revision_date = None;
+
+    let res = share_cipher_by_uuid(&cipher.uuid, data, &headers, &conn, &nt, None).await;
+    if res.is_err() {
+        cipher.delete(&conn).await?;
+    }
+    res
+}
+
+/// Called when creating a new user-owned cipher.
+#[worker::send]
+async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    let mut data: CipherData = data.into_inner();
+
+    if data.encrypted_for != headers.user.uuid {
+        err_code!("Invalid user cipher", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+
+    if let Some(cipher_key_id) = &data.encrypted_by_key_id
+        && let Some(user_key_id) = &headers.user.key_id
+        && cipher_key_id != user_key_id
+    {
+        err_code!("Invalid key cipher", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+
+    // The web/browser clients set this field to null as expected, but the
+    // mobile clients seem to set the invalid value `0001-01-01T00:00:00`,
+    // which results in a warning message being logged. This field isn't
+    // needed when creating a new cipher, so just ignore it unconditionally.
+    data.last_known_revision_date = None;
+
+    let mut cipher = Cipher::new(data.r#type, data.name.clone());
+    update_cipher_from_data(&mut cipher, data, &headers, None, &conn, &nt, UpdateType::SyncCipherCreate).await?;
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
+}
+
+pub async fn update_cipher_from_data(
+    cipher: &mut Cipher,
+    data: CipherData,
+    headers: &Headers,
+    shared_to_collections: Option<Vec<CollectionId>>,
+    conn: &DbConn,
+    nt: &Notify,
+    ut: UpdateType,
+) -> EmptyResult {
+    // Cleanup cipher data, like removing the 'Response' key.
+    // This key is somewhere generated during Javascript so no way for us this fix this.
+    // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
+    // We do not mind which data is in it, the keep our model more flexible when there are upstream changes.
+    // But, we at least know we do not need to store and return this specific key.
+    fn clean_cipher_data(mut json_data: Value) -> Value {
+        if let Some(items) = json_data.as_array_mut() {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("response");
+            }
+        }
+        json_data
+    }
+
+    // Check that the client isn't updating an existing cipher with stale data.
+    // And only perform this check when not importing ciphers, else the date/time check will fail.
+    if ut != UpdateType::None
+        && let Some(dt) = data.last_known_revision_date
+    {
+        match NaiveDateTime::parse_from_str(&dt, "%+") {
+            // ISO 8601 format
+            Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
+            Ok(dt) if cipher.updated_at.signed_duration_since(dt).num_seconds() > 1 => {
+                err!("The client copy of this cipher is out of date. Resync the client and try again.")
+            }
+            Ok(_) => (),
+        }
+    }
+
+    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
+
+    if let Some(note) = &data.notes {
+        let max_note_size = CONFIG._max_note_size();
+        if note.len() > max_note_size {
+            err!(format!("The field Notes exceeds the maximum encrypted value length of {max_note_size} characters."))
+        }
+    }
+
+    // Check if this cipher is being transferred from a personal to an organization vault
+    let transfer_cipher = cipher.organization_uuid.is_none() && data.organization_id.is_some();
+
+    if data.organization_id.is_some() {
+        // Organizations are not ported yet, so the user can't be a member of one
+        err!("You don't have permission to add item to organization")
+    }
+    cipher.user_uuid = Some(headers.user.uuid.clone());
+
+    if let Some(ref folder_id) = data.folder_id
+        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, conn).await.is_none()
+    {
+        err!("Invalid folder", "Folder does not exist or belongs to another user");
+    }
+
+    let type_data_opt = match data.r#type {
+        1 => data.login,
+        2 => data.secure_note,
+        3 => data.card,
+        4 => data.identity,
+        5 => data.ssh_key,
+        6 => data.bank_account,
+        7 => data.drivers_license,
+        8 => data.passport,
+        _ => err!("Invalid type"),
+    };
+
+    let type_data = if let Some(mut data) = type_data_opt {
+        // Remove the 'Response' key from the base object.
+        if let Some(data_obj) = data.as_object_mut() {
+            data_obj.remove("response");
+        }
+        // Remove the 'Response' key from every Uri.
+        if data["uris"].is_array() {
+            data["uris"] = clean_cipher_data(data["uris"].clone());
+        }
+        data
+    } else {
+        err!("Data missing")
+    };
+
+    cipher.key = data.key;
+    cipher.name = data.name;
+    cipher.notes = data.notes;
+    cipher.fields = data.fields.map(|f| clean_cipher_data(f).to_string());
+    cipher.data = type_data.to_string();
+    cipher.password_history = data.password_history.map(|f| f.to_string());
+    cipher.reprompt = data.reprompt.filter(|r| *r == RepromptType::None as i32 || *r == RepromptType::Password as i32);
+
+    let archived_at = match data.archived_date {
+        Some(dt_str) => match NaiveDateTime::parse_from_str(&dt_str, "%+") {
+            Ok(dt) => Some(dt),
+            Err(err) => {
+                warn!("Error parsing ArchivedDate '{}': {err}", dt_str.escape_debug());
+                None
+            }
+        },
+        None => None,
+    };
+
+    cipher.save_with_user_state(&headers.user.uuid, data.folder_id.as_ref(), data.favorite, archived_at, conn).await?;
+
+    if ut != UpdateType::None {
+        // Only log events for organizational ciphers
+        if let Some(org_id) = &cipher.organization_uuid {
+            let event_type = match (&ut, transfer_cipher) {
+                (UpdateType::SyncCipherCreate, true) => EventType::CipherCreated,
+                (UpdateType::SyncCipherUpdate, true) => EventType::CipherShared,
+                (_, _) => EventType::CipherUpdated,
+            };
+
+            log_event(event_type, &cipher.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
+                .await;
+        }
+        nt.send_cipher_update(ut, cipher, &cipher.user_uuids(), &headers.device, shared_to_collections, conn).await;
+    }
+    Ok(())
+}
+
+#[worker::send]
+async fn post_cipher(
+    cipher_id: CipherId,
+    data: Json<CipherData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    put_cipher(cipher_id, data, headers, conn, nt).await
+}
+
+#[worker::send]
+async fn put_cipher(
+    cipher_id: CipherId,
+    data: Json<CipherData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    let data: CipherData = data.into_inner();
+
+    let Some(mut cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    // TODO: Check if only the folder ID or favorite status is being changed.
+    // These are per-user properties that technically aren't part of the
+    // cipher itself, so the user shouldn't need write access to change these.
+    // Interestingly, upstream Bitwarden doesn't properly handle this either.
+
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not write accessible")
+    }
+
+    // Moving a cipher into an organization is only possible through the share endpoints
+    if cipher.organization_uuid != data.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
+
+    update_cipher_from_data(&mut cipher, data, &headers, None, &conn, &nt, UpdateType::SyncCipherUpdate).await?;
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
+}
+
+#[worker::send]
+async fn post_cipher_partial(
+    cipher_id: CipherId,
+    data: Json<PartialCipherData>,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
+    put_cipher_partial(cipher_id, data, headers, conn).await
+}
+
+// Only update the folder and favorite for the user, since this cipher is read-only
+#[worker::send]
+async fn put_cipher_partial(
+    cipher_id: CipherId,
+    data: Json<PartialCipherData>,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
+    let data: PartialCipherData = data.into_inner();
+
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher does not exist")
+    };
+
+    if !cipher.is_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher does not exist", "Cipher is not accessible for the current user")
+    }
+
+    if let Some(ref folder_id) = data.folder_id
+        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, &conn).await.is_none()
+    {
+        err!("Invalid folder", "Folder does not exist or belongs to another user");
+    }
+
+    // Move cipher and update favorite in one D1 batch
+    cipher.update_folder_and_favorite(data.folder_id.as_ref(), data.favorite, &headers.user.uuid, &conn).await?;
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareCipherData {
+    #[serde(alias = "Cipher")]
+    cipher: CipherData,
+    #[serde(alias = "CollectionIds")]
+    collection_ids: Vec<CollectionId>,
+}
+
+async fn share_cipher_by_uuid(
+    cipher_id: &CipherId,
+    data: ShareCipherData,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+    override_ut: Option<UpdateType>,
+) -> JsonResult {
+    let mut cipher = if let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await {
+        if cipher.is_write_accessible_to_user(&headers.user.uuid) {
+            cipher
+        } else {
+            err!("Cipher is not write accessible")
+        }
+    } else {
+        err!("Cipher doesn't exist")
+    };
+
+    // `update_cipher_from_data()` rejects this too, but only after the collections below were
+    // already linked. There are no transactions, so that would leave the cipher linked to a
+    // collection of another organization.
+    if cipher.organization_uuid.is_some() && cipher.organization_uuid != data.cipher.organization_id {
+        err!("Organization mismatch. Please resync the client before updating the cipher")
+    }
+
+    // Collections are not ported yet
+    let shared_to_collections = vec![];
+    if data.cipher.organization_id.is_some() && !data.collection_ids.is_empty() {
+        err!("Invalid collection ID provided")
+    }
+
+    // When LastKnownRevisionDate is None, it is a new cipher, so send CipherCreate.
+    // If there is an override, like when handling multiple items, we want to prevent a push notification for every single item
+    let ut = if let Some(ut) = override_ut {
+        ut
+    } else if data.cipher.last_known_revision_date.is_some() {
+        UpdateType::SyncCipherUpdate
+    } else {
+        UpdateType::SyncCipherCreate
+    };
+
+    update_cipher_from_data(&mut cipher, data.cipher, headers, Some(shared_to_collections), conn, nt, ut).await?;
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+}
+
+#[worker::send]
+async fn delete_cipher_post(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
+    // permanent delete
+}
+
+#[worker::send]
+async fn delete_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::SoftSingle, &nt).await
+    // soft delete
+}
+
+#[worker::send]
+async fn delete_cipher(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    delete_cipher_by_uuid(&cipher_id, &headers, &conn, &CipherDeleteOptions::HardSingle, &nt).await
+    // permanent delete
+}
+
+#[worker::send]
+async fn delete_cipher_selected(data: Json<CipherIdsData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    // permanent delete
+}
+
+#[worker::send]
+async fn delete_cipher_selected_post(
+    data: Json<CipherIdsData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::HardMulti, nt).await
+    // permanent delete
+}
+
+#[worker::send]
+async fn delete_cipher_selected_put(
+    data: Json<CipherIdsData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    delete_multiple_ciphers(data, headers, conn, CipherDeleteOptions::SoftMulti, nt).await
+    // soft delete
+}
+
+#[worker::send]
+async fn restore_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    restore_cipher_by_uuid(&cipher_id, &headers, false, &conn, &nt).await
+}
+
+#[worker::send]
+async fn restore_cipher_selected(data: Json<CipherIdsData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    restore_multiple_ciphers(data, &headers, &conn, &nt).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoveCipherData {
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    folder_id: Option<FolderId>,
+    ids: Vec<CipherId>,
+}
+
+#[worker::send]
+async fn move_cipher_selected(data: Json<MoveCipherData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data = data.into_inner();
+    let user_id = &headers.user.uuid;
+
+    if let Some(ref folder_id) = data.folder_id
+        && Folder::find_by_uuid_and_user(folder_id, user_id, &conn).await.is_none()
+    {
+        err!("Invalid folder", "Folder does not exist or belongs to another user");
+    }
+
+    let cipher_count = data.ids.len();
+
+    // Find all ciphers a user has access to, all others will be ignored
+    let accessible_ciphers = Cipher::find_by_user_and_ciphers(user_id, &data.ids, &conn).await?;
+    let accessible_ciphers_count = accessible_ciphers.len();
+    let accessible_ids: Vec<CipherId> = accessible_ciphers.iter().map(|c| c.uuid.clone()).collect();
+    Cipher::move_many_to_folder(&accessible_ids, data.folder_id.as_ref(), user_id, &conn).await?;
+
+    let single_cipher = (cipher_count == 1).then(|| accessible_ciphers.into_iter().next()).flatten();
+
+    if let Some(cipher) = single_cipher {
+        nt.send_cipher_update(
+            UpdateType::SyncCipherUpdate,
+            &cipher,
+            std::slice::from_ref(user_id),
+            &headers.device,
+            None,
+            &conn,
+        )
+        .await;
+    } else {
+        // Multi move actions do not send out a push for each cipher, we need to send a general sync here
+        nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
+    }
+
+    if cipher_count != accessible_ciphers_count {
+        err!(format!(
+            "Not all ciphers are moved! {accessible_ciphers_count} of the selected {cipher_count} were moved."
+        ))
+    }
+
+    Ok(())
+}
+
+#[worker::send]
+async fn move_cipher_selected_put(
+    data: Json<MoveCipherData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    move_cipher_selected(data, headers, conn, nt).await
+}
+
+#[worker::send]
+async fn archive_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    archive_cipher(&cipher_id, &headers, false, &conn, &nt).await
+}
+
+#[worker::send]
+async fn archive_cipher_selected(data: Json<CipherIdsData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    archive_multiple_ciphers(data, &headers, &conn, &nt).await
+}
+
+#[worker::send]
+async fn unarchive_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
+    unarchive_cipher(&cipher_id, &headers, false, &conn, &nt).await
+}
+
+#[worker::send]
+async fn unarchive_cipher_selected(
+    data: Json<CipherIdsData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    unarchive_multiple_ciphers(data, &headers, &conn, &nt).await
+}
+
+#[derive(PartialEq)]
+pub enum CipherDeleteOptions {
+    SoftSingle,
+    SoftMulti,
+    HardSingle,
+    HardMulti,
+}
+
+async fn delete_cipher_by_uuid(
+    cipher_id: &CipherId,
+    headers: &Headers,
+    conn: &DbConn,
+    delete_options: &CipherDeleteOptions,
+    nt: &Notify,
+) -> EmptyResult {
+    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher can't be deleted by user")
+    }
+
+    if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
+        cipher.deleted_at = Some(Utc::now().naive_utc());
+        cipher.save(conn).await?;
+        if *delete_options == CipherDeleteOptions::SoftSingle {
+            nt.send_cipher_update(
+                UpdateType::SyncCipherUpdate,
+                &cipher,
+                &cipher.user_uuids(),
+                &headers.device,
+                None,
+                conn,
+            )
+            .await;
+        }
+    } else {
+        cipher.delete(conn).await?;
+        if *delete_options == CipherDeleteOptions::HardSingle {
+            nt.send_cipher_update(
+                UpdateType::SyncLoginDelete,
+                &cipher,
+                &cipher.user_uuids(),
+                &headers.device,
+                None,
+                conn,
+            )
+            .await;
+        }
+    }
+
+    if let Some(org_id) = cipher.organization_uuid {
+        let event_type = if *delete_options == CipherDeleteOptions::SoftSingle
+            || *delete_options == CipherDeleteOptions::SoftMulti
+        {
+            EventType::CipherSoftDeleted
+        } else {
+            EventType::CipherDeleted
+        };
+
+        log_event(event_type, &cipher.uuid, &org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
+            .await;
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CipherIdsData {
+    ids: HashSet<CipherId>,
+}
+
+async fn delete_multiple_ciphers(
+    data: Json<CipherIdsData>,
+    headers: Headers,
+    conn: DbConn,
+    delete_options: CipherDeleteOptions,
+    nt: Notify,
+) -> EmptyResult {
+    let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    if !ids.is_empty() {
+        let ciphers = Cipher::find_by_uuids(&ids, &conn).await?;
+        if ciphers.len() != ids.len() {
+            err!("Cipher doesn't exist")
+        }
+        for cipher in &ciphers {
+            if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+                err!("Cipher can't be deleted by user")
+            }
+        }
+
+        let is_soft =
+            delete_options == CipherDeleteOptions::SoftSingle || delete_options == CipherDeleteOptions::SoftMulti;
+        if is_soft {
+            Cipher::soft_delete_many(&ids, Utc::now().naive_utc(), &headers.user.uuid, &conn).await?;
+        } else {
+            Cipher::hard_delete_many(&ids, &headers.user.uuid, &conn).await?;
+        }
+
+        for cipher in &ciphers {
+            if let Some(org_id) = &cipher.organization_uuid {
+                let event_type = if is_soft {
+                    EventType::CipherSoftDeleted
+                } else {
+                    EventType::CipherDeleted
+                };
+                log_event(
+                    event_type,
+                    &cipher.uuid,
+                    org_id,
+                    &headers.user.uuid,
+                    headers.device.atype,
+                    &headers.ip.ip,
+                    &conn,
+                )
+                .await;
+            }
+        }
+    }
+
+    // Multi delete actions do not send out a push for each cipher, we need to send a general sync here
+    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
+
+    Ok(())
+}
+
+async fn restore_cipher_by_uuid(
+    cipher_id: &CipherId,
+    headers: &Headers,
+    multi_restore: bool,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher can't be restored by user")
+    }
+
+    cipher.deleted_at = None;
+    cipher.save(conn).await?;
+
+    if !multi_restore {
+        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
+            .await;
+    }
+
+    if let Some(org_id) = &cipher.organization_uuid {
+        log_event(
+            EventType::CipherRestored,
+            &cipher.uuid.clone(),
+            org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            conn,
+        )
+        .await;
+    }
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+}
+
+async fn restore_multiple_ciphers(
+    data: Json<CipherIdsData>,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
+
+    if !ids.is_empty() {
+        let mut ciphers = Cipher::find_by_uuids(&ids, conn).await?;
+        if ciphers.len() != ids.len() {
+            err!("Cipher doesn't exist")
+        }
+        for cipher in &ciphers {
+            if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+                err!("Cipher can't be restored by user")
+            }
+        }
+
+        let now = Utc::now().naive_utc();
+        Cipher::restore_many(&ids, now, &headers.user.uuid, conn).await?;
+        let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, conn).await?;
+
+        for cipher in &mut ciphers {
+            cipher.deleted_at = None;
+            cipher.updated_at = now;
+            if let Some(org_id) = &cipher.organization_uuid {
+                log_event(
+                    EventType::CipherRestored,
+                    &cipher.uuid,
+                    org_id,
+                    &headers.user.uuid,
+                    headers.device.atype,
+                    &headers.ip.ip,
+                    conn,
+                )
+                .await;
+            }
+            ciphers_json.push(
+                cipher
+                    .to_json(&headers.host, &headers.user.uuid, Some(&cipher_sync_data), CipherSyncType::User, conn)
+                    .await?,
+            );
+        }
+    }
+
+    // Multi move actions do not send out a push for each cipher, we need to send a general sync here
+    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
+
+    Ok(Json(json!({
+      "data": ciphers_json,
+      "object": "list",
+      "continuationToken": null
+    })))
+}
+
+async fn archive_cipher(
+    cipher_id: &CipherId,
+    headers: &Headers,
+    multi_archive: bool,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not accessible for the current user")
+    }
+
+    cipher.set_archived_at(Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
+
+    if !multi_archive {
+        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
+            .await;
+    }
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+}
+
+async fn unarchive_cipher(
+    cipher_id: &CipherId,
+    headers: &Headers,
+    multi_unarchive: bool,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not accessible for the current user")
+    }
+
+    cipher.unarchive(&headers.user.uuid, conn).await?;
+
+    if !multi_unarchive {
+        nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
+            .await;
+    }
+
+    Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+}
+
+async fn archive_multiple_ciphers(
+    data: Json<CipherIdsData>,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
+
+    if !ids.is_empty() {
+        let ciphers = Cipher::find_by_uuids(&ids, conn).await?;
+        if ciphers.len() != ids.len() {
+            err!("Cipher doesn't exist")
+        }
+        for cipher in &ciphers {
+            if !cipher.is_accessible_to_user(&headers.user.uuid) {
+                err!("Cipher is not accessible for the current user")
+            }
+        }
+
+        Cipher::archive_many(&ids, Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
+        let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, conn).await?;
+        for cipher in &ciphers {
+            ciphers_json.push(
+                cipher
+                    .to_json(&headers.host, &headers.user.uuid, Some(&cipher_sync_data), CipherSyncType::User, conn)
+                    .await?,
+            );
+        }
+    }
+
+    // Multi archive does not send out a push for each cipher, we need to send a general sync here
+    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
+
+    Ok(Json(json!({
+      "data": ciphers_json,
+      "object": "list",
+      "continuationToken": null
+    })))
+}
+
+async fn unarchive_multiple_ciphers(
+    data: Json<CipherIdsData>,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
+
+    if !ids.is_empty() {
+        let ciphers = Cipher::find_by_uuids(&ids, conn).await?;
+        if ciphers.len() != ids.len() {
+            err!("Cipher doesn't exist")
+        }
+        for cipher in &ciphers {
+            if !cipher.is_accessible_to_user(&headers.user.uuid) {
+                err!("Cipher is not accessible for the current user")
+            }
+        }
+
+        Cipher::unarchive_many(&ids, &headers.user.uuid, conn).await?;
+        let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, conn).await?;
+        for cipher in &ciphers {
+            ciphers_json.push(
+                cipher
+                    .to_json(&headers.host, &headers.user.uuid, Some(&cipher_sync_data), CipherSyncType::User, conn)
+                    .await?,
+            );
+        }
+    }
+
+    // Multi unarchive does not send out a push for each cipher, we need to send a general sync here
+    nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
+
+    Ok(Json(json!({
+      "data": ciphers_json,
+      "object": "list",
+      "continuationToken": null
+    })))
+}
+
+/// This will hold all the necessary data to improve a full sync of all the ciphers
+/// It can be used during the `Cipher::to_json()` call.
+/// It will prevent the so called N+1 SQL issue by running just a few queries which will hold all the data needed.
+/// This will not improve the speed of a single cipher.to_json() call that much, so better not to use it for those calls.
+pub struct CipherSyncData {
+    pub cipher_folders: HashMap<CipherId, FolderId>,
+    pub cipher_favorites: HashSet<CipherId>,
+    pub cipher_collections: HashMap<CipherId, Vec<CollectionId>>,
+    pub cipher_archives: HashMap<CipherId, NaiveDateTime>,
+}
+
+#[derive(Eq, PartialEq)]
+pub enum CipherSyncType {
+    User,
+}
+
+impl CipherSyncData {
+    pub fn from_rows(folders: Vec<FolderCipher>, favorites: Vec<FavoriteCipherRow>, archives: Vec<ArchiveRow>) -> Self {
+        Self {
+            cipher_folders: folders.into_iter().map(|fc| (fc.cipher_uuid, fc.folder_uuid)).collect(),
+            cipher_favorites: favorites.into_iter().map(|f| f.cipher_uuid).collect(),
+            // Organizations and collections are not ported yet
+            cipher_collections: HashMap::new(),
+            cipher_archives: archives.into_iter().map(|a| (a.cipher_uuid, a.archived_at)).collect(),
+        }
+    }
+
+    pub async fn new(user_id: &UserId, sync_type: CipherSyncType, conn: &DbConn) -> ApiResult<Self> {
+        match sync_type {
+            // User Sync supports Folders, Favorites, and Archives, loaded in one D1 round trip
+            CipherSyncType::User => {
+                let results = conn
+                    .batch_results(vec![
+                        FolderCipher::find_by_user_query(user_id, conn),
+                        Favorite::get_all_cipher_uuid_by_user_query(user_id, conn),
+                        Archive::find_by_user_query(user_id, conn),
+                    ])
+                    .await
+                    .map_res("Error loading cipher sync data")?;
+                Ok(Self::from_rows(
+                    rows::<FolderCipher>(&results[0])?,
+                    rows::<FavoriteCipherRow>(&results[1])?,
+                    rows::<ArchiveRow>(&results[2])?,
+                ))
+            }
+        }
+    }
+}
