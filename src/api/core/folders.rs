@@ -11,6 +11,7 @@ use crate::{
         DbConn,
         models::{Folder, FolderId},
     },
+    util::deser_opt_nonempty_str,
 };
 
 pub fn routes() -> Router {
@@ -45,6 +46,8 @@ async fn get_folder(folder_id: FolderId, headers: Headers, conn: DbConn) -> Json
 #[serde(rename_all = "camelCase")]
 pub struct FolderData {
     pub name: String,
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    pub id: Option<FolderId>,
 }
 
 #[worker::send]

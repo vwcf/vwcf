@@ -4,7 +4,7 @@ mod ciphers;
 mod events;
 mod folders;
 
-pub use ciphers::{CipherSyncData, CipherSyncType};
+pub use ciphers::{CipherData, CipherSyncData, CipherSyncType};
 pub use events::{log_event, log_user_event};
 
 use std::sync::LazyLock;
@@ -28,7 +28,8 @@ pub fn routes() -> Router {
         .route("/now", get(now))
         .route("/version", get(version))
         .route("/config", get(config))
-        .route("/webauthn", get(get_api_webauthn));
+        .route("/webauthn", get(get_api_webauthn))
+        .route("/two-factor", get(get_twofactor));
 
     Router::new()
         .merge(accounts::routes())
@@ -138,6 +139,16 @@ async fn get_api_webauthn(_headers: Headers) -> Json<Value> {
         "object": "list",
         "data": [],
         "continuationToken": null
+    }))
+}
+
+#[worker::send]
+async fn get_twofactor(_headers: Headers) -> Json<Value> {
+    // Two-step login is not ported yet; return an empty provider list so Settings -> Security loads cleanly.
+    Json(json!({
+        "data": [],
+        "continuationToken": null,
+        "object": "list"
     }))
 }
 

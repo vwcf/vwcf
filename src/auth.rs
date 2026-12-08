@@ -9,7 +9,10 @@ use std::{
     sync::{LazyLock, OnceLock},
 };
 
-use axum::{extract::FromRequestParts, http::request::Parts};
+use axum::{
+    extract::FromRequestParts,
+    http::{Method, request::Parts},
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use data_encoding::BASE64URL_NOPAD;
 use hmac::{KeyInit, Mac};
@@ -383,6 +386,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 err_handler!("Error getting DB")
             };
 
+            let route_name = stamp_exception_route_name(&parts.method, parts.uri.path());
+
             let Ok(results) = conn
                 .batch_results(vec![
                     Device::find_by_uuid_and_user_query(&device_id, &user_id, &conn),
@@ -405,12 +410,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 if let Some(stamp_exception) =
                     user.stamp_exception.as_deref().and_then(|s| serde_json::from_str::<UserStampException>(s).ok())
                 {
-                    // Check if the stamp exception has expired first.
-                    // Stamp exceptions name the next allowed (Rocket) routes. None of those routes are
-                    // ported yet, so a valid exception can't match.
+                    // Check if the stamp exception has expired first, regardless of the requested route,
+                    // so expired exceptions are always cleaned up from the database.
                     if Utc::now().timestamp() > stamp_exception.expire {
-                        // If the stamp exception has been expired remove it from the database.
-                        // This prevents checking this stamp exception for new requests.
                         let mut user = user;
                         user.reset_stamp_exception();
                         if let Err(e) = user.save(&conn).await {
@@ -418,9 +420,19 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                         }
                         err_handler!("Stamp exception is expired")
                     }
-                    err_handler!("Invalid security stamp: Current route and exception route do not match")
+
+                    let Some(current_route) = route_name else {
+                        err_handler!("Invalid security stamp: Current route and exception route do not match")
+                    };
+
+                    if !stamp_exception.routes.iter().any(|r| r == current_route) {
+                        err_handler!("Invalid security stamp: Current route and exception route do not match")
+                    } else if stamp_exception.security_stamp != claims.sstamp {
+                        err_handler!("Invalid security stamp for matched stamp exception")
+                    }
+                } else {
+                    err_handler!("Invalid security stamp")
                 }
-                err_handler!("Invalid security stamp")
             }
 
             Ok(Headers {
@@ -430,6 +442,18 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 ip,
             })
         })
+    }
+}
+
+/// Maps axum method + path to upstream Rocket route names used in `UserStampException::routes`.
+fn stamp_exception_route_name(method: &Method, path: &str) -> Option<&'static str> {
+    let path = path.strip_prefix("/api").unwrap_or(path);
+    match (method, path) {
+        (&Method::POST, "/accounts/key-management/rotate-user-account-keys") => Some("post_rotatekey"),
+        (&Method::GET, "/webauthn") => Some("get_api_webauthn"),
+        (&Method::GET, "/accounts/revision-date") => Some("revision_date"),
+        (&Method::GET, p) if p.starts_with("/users/") && p.ends_with("/public-key") => Some("get_public_keys"),
+        _ => None,
     }
 }
 
@@ -629,6 +653,26 @@ mod tests {
         let idx2 = prelogin_kdf_index_with_key(&key_a, "alice@example.com", 6);
         assert_eq!(idx1, idx2);
         assert!(idx1 < 6);
+    }
+
+    #[test]
+    fn stamp_exception_route_name_matches_expected_routes() {
+        assert_eq!(
+            stamp_exception_route_name(&Method::POST, "/accounts/key-management/rotate-user-account-keys"),
+            Some("post_rotatekey")
+        );
+        assert_eq!(
+            stamp_exception_route_name(&Method::POST, "/api/accounts/key-management/rotate-user-account-keys"),
+            Some("post_rotatekey")
+        );
+        assert_eq!(stamp_exception_route_name(&Method::GET, "/webauthn"), Some("get_api_webauthn"));
+        assert_eq!(stamp_exception_route_name(&Method::GET, "/api/accounts/revision-date"), Some("revision_date"));
+        assert_eq!(
+            stamp_exception_route_name(&Method::GET, "/users/00000000-0000-0000-0000-000000000000/public-key"),
+            Some("get_public_keys")
+        );
+        assert_eq!(stamp_exception_route_name(&Method::GET, "/accounts/key-management/rotate-user-account-keys"), None);
+        assert_eq!(stamp_exception_route_name(&Method::GET, "/sync"), None);
     }
 
     #[test]

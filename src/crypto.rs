@@ -54,6 +54,32 @@ pub fn encode_random_bytes<const N: usize>(e: &Encoding) -> String {
     e.encode(&get_random_bytes::<N>())
 }
 
+/// Generate a random ASCII alphanumeric string of the requested length without modulo bias.
+pub fn get_random_string_alphanum(length: usize) -> String {
+    const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    // Largest multiple of 62 that fits in u8 (62 * 4 = 248)
+    const LIMIT: u8 = 248;
+
+    let mut out = String::with_capacity(length);
+    let mut buf = [0u8; 64];
+    while out.len() < length {
+        getrandom::fill(&mut buf).expect("Error generating random values");
+        for &byte in &buf {
+            if byte < LIMIT {
+                out.push(CHARSET[usize::from(byte) % CHARSET.len()] as char);
+                if out.len() == length {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn generate_api_key() -> String {
+    get_random_string_alphanum(30)
+}
+
 //
 // Constant time compare
 //
@@ -128,6 +154,13 @@ pub mod webcrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_api_key_is_alphanumeric_and_30_chars() {
+        let key = generate_api_key();
+        assert_eq!(key.len(), 30);
+        assert!(key.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
 
     // RFC 7914, section 11
     #[test]

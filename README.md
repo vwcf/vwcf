@@ -29,7 +29,7 @@ database schema and setting names, and it serves the same web vault. It currentl
 | Equivalent domains | ✅ |
 | Website icons, through an icon service | ✅ |
 | Live sync between devices | Not yet. Clients sync when they open and on demand |
-| Change password or KDF, delete account, import | Not yet |
+| Change password or KDF, rotate key, devices, import, delete account | ✅ |
 | Two-step login | Not yet. Accounts that use it can't log in |
 | Attachments and Sends | Not yet |
 | Organizations, collections and emergency access | Not yet |
