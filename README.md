@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="resources/vwcf-logo.svg" alt="vwcf" width="140" height="140" />
+</p>
+
 # vwcf
 
 [Vaultwarden](https://github.com/dani-garcia/vaultwarden) on Cloudflare Workers.
@@ -81,9 +85,9 @@ vwcf is not affiliated with Vaultwarden, Bitwarden, Inc. or Cloudflare. Please r
 with vwcf [here](https://github.com/vwcf/vwcf/issues), not to Vaultwarden or Bitwarden.
 
 The web vault is Bitwarden's web client, modified for Vaultwarden by
-[vaultwarden/vw_web_builds](https://github.com/vaultwarden/vw_web_builds) and built by
-[dani-garcia/bw_web_builds](https://github.com/dani-garcia/bw_web_builds). vwcf serves that
-build unchanged. Bitwarden is a trademark of Bitwarden, Inc.
+[vaultwarden/vw_web_builds](https://github.com/vaultwarden/vw_web_builds) and rebranded and built
+for vwcf by [vwcf/vwcf_web_builds](https://github.com/vwcf/vwcf_web_builds). Bitwarden is a
+trademark of Bitwarden, Inc.
 
 ## License
 
