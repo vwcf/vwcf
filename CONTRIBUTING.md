@@ -75,5 +75,6 @@ as the `UPSTREAM_SYNC_TOKEN` secret to make them start it, or push a commit to t
 
 ## Pull requests
 
-Keep them focused, and run the checks above. By contributing, you agree to license your work
-under the AGPL-3.0.
+Keep them focused, use [Conventional Commits](https://www.conventionalcommits.org/) for PR titles
+(releases and `CHANGELOG.md` are automated by [Knope](https://knope.tech/) from `knope.toml`), and
+run the checks above. By contributing, you agree to license your work under the AGPL-3.0.

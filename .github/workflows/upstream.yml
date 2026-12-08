@@ -19,9 +19,9 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           cache: pnpm
@@ -39,13 +39,13 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}
 
-      - uses: peter-evans/create-pull-request@v8
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
           # Pull requests opened with the default token don't run CI. A token in this
           # secret (a fine-grained PAT or GitHub App token) makes them run it.
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
           branch: upstream/vaultwarden-${{ steps.sync.outputs.tag }}
-          title: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
-          commit-message: Sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          title: chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}
+          commit-message: chore(upstream): sync with Vaultwarden ${{ steps.sync.outputs.tag }}
           body-path: ${{ runner.temp }}/report.md
           delete-branch: true
