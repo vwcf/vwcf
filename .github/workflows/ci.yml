@@ -23,7 +23,7 @@ jobs:
       - uses: knope-dev/action@v2.1.2
         with:
           version: 0.24.0
-      - run: knope --validate
+      - run: git switch -c validate-knope && knope --validate
 
   worker:
     runs-on: ubuntu-latest
