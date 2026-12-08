@@ -410,23 +410,22 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 if let Some(stamp_exception) =
                     user.stamp_exception.as_deref().and_then(|s| serde_json::from_str::<UserStampException>(s).ok())
                 {
-                    let Some(current_route) = route_name else {
-                        err_handler!("Invalid security stamp: Current route and exception route do not match")
-                    };
-
-                    // Check if the stamp exception has expired first.
-                    // Then, check if the current route matches any of the allowed routes.
-                    // After that check the stamp in exception matches the one in the claims.
+                    // Check if the stamp exception has expired first, regardless of the requested route,
+                    // so expired exceptions are always cleaned up from the database.
                     if Utc::now().timestamp() > stamp_exception.expire {
-                        // If the stamp exception has been expired remove it from the database.
-                        // This prevents checking this stamp exception for new requests.
                         let mut user = user;
                         user.reset_stamp_exception();
                         if let Err(e) = user.save(&conn).await {
                             error!("Error updating user: {e:#?}");
                         }
                         err_handler!("Stamp exception is expired")
-                    } else if !stamp_exception.routes.iter().any(|r| r == current_route) {
+                    }
+
+                    let Some(current_route) = route_name else {
+                        err_handler!("Invalid security stamp: Current route and exception route do not match")
+                    };
+
+                    if !stamp_exception.routes.iter().any(|r| r == current_route) {
                         err_handler!("Invalid security stamp: Current route and exception route do not match")
                     } else if stamp_exception.security_stamp != claims.sstamp {
                         err_handler!("Invalid security stamp for matched stamp exception")

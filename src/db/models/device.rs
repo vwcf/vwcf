@@ -141,6 +141,20 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
+    /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.
+    pub async fn update_push_token(&mut self, token: String, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        self.push_token = Some(token);
+        conn.query("UPDATE devices SET push_token = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
+            .bind(&self.push_token)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .execute()
+            .await
+            .map_res("Error saving device push token")
+    }
+
     pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(user_uuid)
     }
@@ -153,18 +167,32 @@ impl Device {
             .map_res("Error removing push token")
     }
 
+    /// Generates chunked multi-row refresh-token updates (3 params/device -> 30 devices/query <= 100 D1 limit).
     pub async fn rotate_refresh_tokens_queries<'a>(user_uuid: &UserId, conn: &'a DbConn) -> ApiResult<Vec<Query<'a>>> {
-        // Generate a new token per device.
-        // We cannot do a single UPDATE with one value because each device needs a unique token.
         let mut devices = Self::find_by_user(user_uuid, conn).await?;
-        Ok(devices
-            .iter_mut()
-            .map(|device| {
+        let mut queries = Vec::new();
+        for chunk in devices.chunks_mut(30) {
+            let mut sql = String::from("UPDATE devices SET refresh_token = CASE uuid ");
+            for _ in chunk.iter() {
+                sql.push_str("WHEN ? THEN ? ");
+            }
+            sql.push_str("END, twofactor_remember = NULL WHERE user_uuid = ? AND uuid IN (");
+            sql.push_str(&crate::db::placeholders(chunk.len()));
+            sql.push(')');
+
+            let mut q = conn.query(sql);
+            for device in chunk.iter_mut() {
                 device.refresh_token = Device::generate_refresh_token();
                 device.twofactor_remember = None;
-                device.save_query(false, conn)
-            })
-            .collect())
+                q = q.bind(&device.uuid).bind(&device.refresh_token);
+            }
+            q = q.bind(user_uuid);
+            for device in chunk.iter() {
+                q = q.bind(&device.uuid);
+            }
+            queries.push(q);
+        }
+        Ok(queries)
     }
 
     pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {

@@ -278,7 +278,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     set_kdf_data(&mut user, data.kdf())?;
 
-    user.set_password(&data.hash(), Some(data.key()), true, None, &conn).await?;
+    user.apply_password_change(&data.hash(), Some(data.key()), true, None).await?;
     user.password_hint = password_hint;
 
     // Add extra fields if present
@@ -441,22 +441,30 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
 
     log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
-    let (new_master_password_hash, new_key) =
+    let (new_master_password_hash, new_key, new_kdf) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
             authentication_data.check(&user, &unlock_data)?;
-            (authentication_data.master_password_authentication_hash, unlock_data.master_key_wrapped_user_key)
+            (
+                authentication_data.master_password_authentication_hash,
+                unlock_data.master_key_wrapped_user_key,
+                Some(unlock_data.kdf),
+            )
         } else if let (Some(new_master_password_hash), Some(new_key)) = (data.new_master_password_hash, data.key) {
-            (new_master_password_hash, new_key)
+            (new_master_password_hash, new_key, None)
         } else {
             err!("Invalid request!")
         };
 
     let mut user = user;
 
+    if let Some(kdf) = &new_kdf {
+        set_kdf_data(&mut user, kdf)?;
+    }
+
     user.password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(user.password_hint.as_ref())?;
 
-    user.set_password(
+    user.apply_password_change(
         &new_master_password_hash,
         Some(new_key),
         true,
@@ -466,18 +474,19 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
             String::from("get_public_keys"),
             String::from("get_api_webauthn"),
         ]),
-        &conn,
     )
     .await?;
 
-    let save_result = user.save(&conn).await;
+    let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
+    queries.push(user.save_query(&conn)?);
+    conn.batch(queries).await.map_res("Error saving password change")?;
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
     // Adding the device uuid will prevent this.
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -535,19 +544,21 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
 
     set_kdf_data(&mut user, &data.unlock_data.kdf)?;
 
-    user.set_password(
+    user.apply_password_change(
         &data.authentication_data.master_password_authentication_hash,
         Some(data.unlock_data.master_key_wrapped_user_key),
         true,
         None,
-        &conn,
     )
     .await?;
-    let save_result = user.save(&conn).await;
+
+    let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
+    queries.push(user.save_query(&conn)?);
+    conn.batch(queries).await.map_res("Error saving KDF change")?;
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -626,23 +637,29 @@ fn validate_keydata(
         err!("Changing the asymmetric keypair is not possible during key rotation")
     }
 
-    // Check that we're correctly rotating all the user's ciphers
+    // Check that we're correctly rotating all the user's ciphers without duplicates
     let existing_cipher_ids = existing_ciphers.iter().map(|c| &c.uuid).collect::<HashSet<&CipherId>>();
-    let provided_cipher_ids = data
-        .account_data
-        .ciphers
-        .iter()
-        .filter(|c| c.organization_id.is_none())
-        .filter_map(|c| c.id.as_ref())
-        .collect::<HashSet<&CipherId>>();
+    let mut provided_cipher_ids = HashSet::new();
+    for cipher in data.account_data.ciphers.iter().filter(|c| c.organization_id.is_none()) {
+        let Some(id) = cipher.id.as_ref() else {
+            err!("Cipher doesn't exist")
+        };
+        if !provided_cipher_ids.insert(id) {
+            err!("Duplicate cipher in key rotation")
+        }
+    }
     if !provided_cipher_ids.is_superset(&existing_cipher_ids) {
         err!("All existing ciphers must be included in the rotation")
     }
 
-    // Check that we're correctly rotating all the user's folders
+    // Check that we're correctly rotating all the user's folders without duplicates
     let existing_folder_ids = existing_folders.iter().map(|f| &f.uuid).collect::<HashSet<&FolderId>>();
-    let provided_folder_ids =
-        data.account_data.folders.iter().filter_map(|f| f.id.as_ref()).collect::<HashSet<&FolderId>>();
+    let mut provided_folder_ids = HashSet::new();
+    for folder_id in data.account_data.folders.iter().filter_map(|f| f.id.as_ref()) {
+        if !provided_folder_ids.insert(folder_id) {
+            err!("Duplicate folder in key rotation")
+        }
+    }
     if !provided_folder_ids.is_superset(&existing_folder_ids) {
         err!("All existing folders must be included in the rotation")
     }
@@ -686,52 +703,48 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     let valid_folder_ids: HashSet<FolderId> = existing_folders.iter().map(|f| f.uuid.clone()).collect();
 
-    // Prepare all updates in memory first, then commit everything in one atomic D1 batch.
-    let mut queries = Vec::new();
-
+    // Prepare all updates in memory first, then commit everything in one chunked atomic D1 batch.
+    let mut updated_folders = Vec::with_capacity(data.account_data.folders.len());
     for folder_data in data.account_data.folders {
         // Skip `null` folder id entries.
         // See: https://github.com/bitwarden/clients/issues/8453
         if let Some(folder_id) = folder_data.id {
-            let Some(saved_folder) = existing_folders.iter_mut().find(|f| f.uuid == folder_id) else {
+            let Some(pos) = existing_folders.iter().position(|f| f.uuid == folder_id) else {
                 err!("Folder doesn't exist")
             };
+            let mut saved_folder = existing_folders.swap_remove(pos);
             saved_folder.name = folder_data.name;
-            queries.push(saved_folder.save_query(&conn));
+            updated_folders.push(saved_folder);
         }
     }
 
+    let mut updated_ciphers = Vec::with_capacity(data.account_data.ciphers.len());
     for cipher_data in data.account_data.ciphers {
         if cipher_data.organization_id.is_none() {
-            let Some(saved_cipher) =
-                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
+            let Some(pos) = cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter().position(|c| &c.uuid == id))
             else {
                 err!("Cipher doesn't exist")
             };
-            let state = apply_cipher_data(saved_cipher, cipher_data, user_id, false, Some(&valid_folder_ids))?;
-            queries.extend(saved_cipher.save_with_user_state_queries(
-                user_id,
-                state.folder_id.as_ref(),
-                state.favorite,
-                state.archived_at,
-                &conn,
-            ));
+            let mut saved_cipher = existing_ciphers.swap_remove(pos);
+            let state = apply_cipher_data(&mut saved_cipher, cipher_data, user_id, false, Some(&valid_folder_ids))?;
+            updated_ciphers.push((saved_cipher, state.folder_id, state.favorite, state.archive));
         }
     }
 
-    // Update user data and rotate device refresh tokens in the same batch.
+    // Update user data and rotate device refresh tokens in the same atomic batch.
     let mut user = headers.user;
     user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
-    user.password_hash = crypto::hash_password(
-        data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash.as_bytes(),
-        &user.salt,
-        user.password_iterations.cast_unsigned(),
+    user.apply_password_change(
+        &data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash,
+        Some(data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key),
+        true,
+        None,
     )
     .await?;
-    user.akey = data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key;
-    user.security_stamp = get_uuid();
-    user.reset_stamp_exception();
 
+    let mut queries = Vec::new();
+    queries.extend(Folder::upsert_many_queries(&mut updated_folders, &conn));
+    queries.extend(Cipher::upsert_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
     queries.extend(Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?);
     queries.push(user.save_query(&conn)?);
 
@@ -742,11 +755,13 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 }
 
 fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
-    if data.kdf == UserKdfType::Pbkdf2 as i32 && data.kdf_iterations < 100_000 {
-        err!("PBKDF2 KDF iterations must be at least 100000.")
-    }
-
-    if data.kdf == UserKdfType::Argon2id as i32 {
+    if data.kdf == UserKdfType::Pbkdf2 as i32 {
+        if data.kdf_iterations < 100_000 {
+            err!("PBKDF2 KDF iterations must be at least 100000.")
+        }
+        user.client_kdf_memory = None;
+        user.client_kdf_parallelism = None;
+    } else if data.kdf == UserKdfType::Argon2id as i32 {
         if data.kdf_iterations < 1 {
             err!("Argon2 KDF iterations must be at least 1.")
         }
@@ -767,8 +782,7 @@ fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
             err!("Argon2 parallelism parameter is required.")
         }
     } else {
-        user.client_kdf_memory = None;
-        user.client_kdf_parallelism = None;
+        err!("Unsupported KDF type.")
     }
     user.client_kdf_iter = data.kdf_iterations;
     user.client_kdf_type = data.kdf;
@@ -1031,18 +1045,22 @@ async fn post_device_token(device_id: DeviceId, data: Json<PushToken>, headers: 
 async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: Headers, conn: DbConn) -> EmptyResult {
     let token = data.into_inner().push_token;
 
-    let Some(mut device) = Device::find_by_uuid_and_user(&headers.device.uuid, &headers.user.uuid, &conn).await else {
-        err!(format!("Error: device {device_id} should be present before a token can be assigned"))
+    let mut device = if device_id == headers.device.uuid {
+        headers.device
+    } else if let Some(device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
+        device
+    } else {
+        err!(format!(
+            "Error: device {} should be present before a token can be assigned",
+            device_id.to_string().escape_debug()
+        ))
     };
 
     if device.push_token.as_ref() == Some(&token) {
         return Ok(());
     }
 
-    device.push_token = Some(token);
-    if let Err(e) = device.save(true, &conn).await {
-        err!(format!("An error occurred while trying to save the device push token: {e}"));
-    }
+    device.update_push_token(token, &conn).await?;
 
     // Push notification relay registration is not ported yet.
     Ok(())

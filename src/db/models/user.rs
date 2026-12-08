@@ -144,8 +144,8 @@ impl User {
         }
     }
 
-    pub fn master_password_salt(&self) -> &str {
-        &self.email
+    pub fn master_password_salt(&self) -> String {
+        self.email.trim().to_lowercase()
     }
 
     pub async fn check_valid_password(&self, password: &str) -> bool {
@@ -169,6 +169,33 @@ impl User {
     ///   These routes are able to use the previous stamp id for the next 2 minutes.
     ///   After these 2 minutes this stamp will expire.
     ///
+    /// Updates password hash, key, security stamp, and stamp exception in memory without writing to D1.
+    pub async fn apply_password_change(
+        &mut self,
+        password: &str,
+        new_key: Option<String>,
+        reset_security_stamp: bool,
+        allow_next_route: Option<Vec<String>>,
+    ) -> EmptyResult {
+        self.password_hash =
+            crypto::hash_password(password.as_bytes(), &self.salt, self.password_iterations.cast_unsigned()).await?;
+
+        if let Some(route) = allow_next_route {
+            self.set_stamp_exception(route);
+        } else if reset_security_stamp {
+            self.reset_stamp_exception();
+        }
+
+        if let Some(new_key) = new_key {
+            self.akey = new_key;
+        }
+
+        if reset_security_stamp {
+            self.security_stamp = get_uuid();
+        }
+        Ok(())
+    }
+
     pub async fn set_password(
         &mut self,
         password: &str,
@@ -177,26 +204,10 @@ impl User {
         allow_next_route: Option<Vec<String>>,
         conn: &DbConn,
     ) -> EmptyResult {
-        self.password_hash =
-            crypto::hash_password(password.as_bytes(), &self.salt, self.password_iterations.cast_unsigned()).await?;
-
-        if let Some(route) = allow_next_route {
-            self.set_stamp_exception(route);
-        }
-
-        if let Some(new_key) = new_key {
-            self.akey = new_key;
-        }
-
+        self.apply_password_change(password, new_key, reset_security_stamp, allow_next_route).await?;
         if reset_security_stamp {
-            self.reset_security_stamp(conn).await?;
+            Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
         }
-        Ok(())
-    }
-
-    pub async fn reset_security_stamp(&mut self, conn: &DbConn) -> EmptyResult {
-        self.security_stamp = get_uuid();
-        Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
         Ok(())
     }
 
@@ -372,21 +383,31 @@ impl User {
             .bind(&self.uuid),
             conn.query("DELETE FROM users_organizations WHERE user_uuid = ?").bind(&self.uuid),
             conn.query(
-                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)",
+                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
             )
             .bind(&self.uuid)
             .bind(&self.uuid),
-            conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+            conn.query(
+                "DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(&self.uuid),
+            conn.query(
+                "DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(&self.uuid),
+            conn.query(
+                "DELETE FROM favorites WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(&self.uuid)
+            .bind(&self.uuid),
+            conn.query(
+                "DELETE FROM archives WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(&self.uuid)
+            .bind(&self.uuid),
+            conn.query("DELETE FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL").bind(&self.uuid),
+            conn.query("UPDATE ciphers SET user_uuid = NULL WHERE user_uuid = ? AND organization_uuid IS NOT NULL")
                 .bind(&self.uuid),
-            conn.query("DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(&self.uuid),
-            conn.query("DELETE FROM favorites WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(&self.uuid)
-                .bind(&self.uuid),
-            conn.query("DELETE FROM archives WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(&self.uuid)
-                .bind(&self.uuid),
-            conn.query("DELETE FROM ciphers WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM folders WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(&self.uuid),

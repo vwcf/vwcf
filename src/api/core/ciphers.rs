@@ -19,8 +19,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Archive, ArchiveRow, Cipher, CipherId, CollectionId, EventType, Favorite, FavoriteCipherRow, Folder,
-            FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, User, UserId,
+            Archive, ArchiveRow, ArchiveUpdate, Cipher, CipherId, CollectionId, EventType, Favorite, FavoriteCipherRow,
+            Folder, FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, User, UserId,
         },
         rows,
     },
@@ -341,7 +341,7 @@ async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt
 pub(crate) struct CipherUserState {
     pub folder_id: Option<FolderId>,
     pub favorite: Option<bool>,
-    pub archived_at: Option<NaiveDateTime>,
+    pub archive: ArchiveUpdate,
     pub transfer_cipher: bool,
 }
 
@@ -441,21 +441,21 @@ pub(crate) fn apply_cipher_data(
     cipher.password_history = data.password_history.map(|f| f.to_string());
     cipher.reprompt = data.reprompt.filter(|r| *r == RepromptType::None as i32 || *r == RepromptType::Password as i32);
 
-    let archived_at = match data.archived_date {
+    let archive = match data.archived_date {
         Some(dt_str) => match NaiveDateTime::parse_from_str(&dt_str, "%+") {
-            Ok(dt) => Some(dt),
+            Ok(dt) => ArchiveUpdate::Set(dt),
             Err(err) => {
                 warn!("Error parsing ArchivedDate '{}': {err}", dt_str.escape_debug());
-                None
+                ArchiveUpdate::Keep
             }
         },
-        None => None,
+        None => ArchiveUpdate::Clear,
     };
 
     Ok(CipherUserState {
         folder_id: data.folder_id,
         favorite: data.favorite,
-        archived_at,
+        archive,
         transfer_cipher,
     })
 }
@@ -478,7 +478,7 @@ pub async fn update_cipher_from_data(
     let state = apply_cipher_data(cipher, data, &headers.user.uuid, ut != UpdateType::None, None)?;
 
     cipher
-        .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archived_at, conn)
+        .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archive, conn)
         .await?;
 
     if ut != UpdateType::None {
@@ -551,9 +551,11 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
         relations_map.insert(relation.key, relation.value);
     }
 
-    let mut prepared: Vec<(Cipher, Option<FolderId>, bool, Option<NaiveDateTime>)> =
-        Vec::with_capacity(data.ciphers.len());
+    let mut prepared: Vec<(Cipher, Option<FolderId>, bool, ArchiveUpdate)> = Vec::with_capacity(data.ciphers.len());
     for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
+        if cipher_data.encrypted_for != headers.user.uuid {
+            err_code!("Invalid user cipher", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+        }
         let folder_id = relations_map.get(&index).and_then(|i| folders.get(*i).cloned());
         cipher_data.folder_id = folder_id;
         // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
@@ -561,7 +563,7 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
 
         let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
         let state = apply_cipher_data(&mut cipher, cipher_data, &headers.user.uuid, false, Some(&all_folder_ids))?;
-        prepared.push((cipher, state.folder_id, state.favorite.unwrap_or(false), state.archived_at));
+        prepared.push((cipher, state.folder_id, state.favorite.unwrap_or(false), state.archive));
     }
 
     let mut queries = Vec::new();
@@ -574,13 +576,26 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     Ok(())
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PurgeQuery {
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    organization_id: Option<String>,
+}
+
 #[worker::send]
 async fn purge_personal_vault(
+    Query(query): Query<PurgeQuery>,
     data: Json<PasswordOrOtpData>,
     headers: Headers,
     conn: DbConn,
     nt: Notify,
 ) -> EmptyResult {
+    if query.organization_id.is_some() {
+        // Organizations are not ported yet; never fall through to purging the personal vault.
+        err!("You don't have permission to purge the organization vault")
+    }
+
     let data: PasswordOrOtpData = data.into_inner();
     let user = headers.user;
 

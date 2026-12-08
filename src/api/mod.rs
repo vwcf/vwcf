@@ -213,7 +213,11 @@ macro_rules! id_from_param {
                     .await
                     .map_err(IntoResponse::into_response)?;
                 match params.iter().find(|(name, _)| *name == $name) {
-                    Some((_, value)) if !value.is_empty() => Ok(Self::from(value.to_owned())),
+                    Some((_, value))
+                        if !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+                    {
+                        Ok(Self::from(value.to_owned()))
+                    }
                     _ => Err(axum::http::StatusCode::NOT_FOUND.into_response()),
                 }
             }

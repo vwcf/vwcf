@@ -356,6 +356,12 @@ async function accountManagement(initialPasswordHash, publicKey) {
   assert.equal(badAvatar.status, 400);
   const avatarProfile = await api('/api/accounts/avatar', { method: 'PUT', token, json: { avatarColor: '#112233' } });
   assert.equal(avatarProfile.avatarColor, '#112233');
+  const persistedProfile = await api('/api/accounts/profile', { token });
+  assert.equal(persistedProfile.avatarColor, '#112233');
+
+  const twoFactor = await api('/api/two-factor', { token });
+  assert.deepEqual(twoFactor.data, []);
+  assert.equal(twoFactor.object, 'list');
 
   const pubKeyRes = await api(`/api/users/${profile.id}/public-key`, { token });
   assert.equal(pubKeyRes.publicKey, publicKey);
@@ -414,7 +420,19 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const afterImport = await api('/api/sync', { token });
   assert.equal(afterImport.folders.length, 2);
   assert.equal(afterImport.ciphers.length, 2);
-  assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-note-0' && c.favorite && c.folderId));
+  const impFolder0 = afterImport.folders.find((f) => f.name === '2.imp-folder-0');
+  const impFolder1 = afterImport.folders.find((f) => f.name === '2.imp-folder-1');
+  assert.ok(impFolder0 && impFolder1);
+  assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-note-0' && c.favorite && c.folderId === impFolder0.id));
+  assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-login-1' && c.folderId === impFolder1.id));
+
+  const orgPurge = await apiRaw('/api/ciphers/purge?organizationId=00000000-0000-0000-0000-000000000000', {
+    token,
+    json: { masterPasswordHash: initialPasswordHash },
+  });
+  assert.equal(orgPurge.status, 400);
+  const afterOrgPurge = await api('/api/sync', { token });
+  assert.equal(afterOrgPurge.ciphers.length, 2);
 
   const badPurge = await apiRaw('/api/ciphers/purge', { token, json: { masterPasswordHash: 'wrong' } });
   assert.equal(badPurge.status, 400);

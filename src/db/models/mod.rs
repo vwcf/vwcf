@@ -9,7 +9,7 @@ mod two_factor;
 mod user;
 
 pub use self::archive::{Archive, ArchiveRow};
-pub use self::cipher::{Cipher, CipherId, RepromptType};
+pub use self::cipher::{ArchiveUpdate, Cipher, CipherId, RepromptType};
 pub use self::collection::CollectionId;
 pub use self::device::{Device, DeviceId, DeviceType, PushId};
 pub use self::event::EventType;

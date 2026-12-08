@@ -92,6 +92,26 @@ impl Folder {
             .collect()
     }
 
+    /// Builds chunked multi-row upsert queries for bulk folder updates (e.g. key rotation).
+    pub fn upsert_many_queries<'a>(folders: &mut [Self], conn: &'a DbConn) -> Vec<Query<'a>> {
+        let now = Utc::now().naive_utc();
+        folders
+            .chunks_mut(18)
+            .map(|chunk| {
+                let values = vec!["(?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+                let mut q = conn.query(format!(
+                    "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES {values}
+                    ON CONFLICT (uuid) DO UPDATE SET updated_at = excluded.updated_at, name = excluded.name"
+                ));
+                for f in chunk {
+                    f.updated_at = now;
+                    q = q.bind(&f.uuid).bind(f.created_at).bind(f.updated_at).bind(&f.user_uuid).bind(&f.name);
+                }
+                q
+            })
+            .collect()
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         // Upstream deletes the folder's ciphers mapping first, then the folder
         conn.batch(vec![

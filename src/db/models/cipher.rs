@@ -60,6 +60,13 @@ pub enum RepromptType {
     Password = 1,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveUpdate {
+    Keep,
+    Set(NaiveDateTime),
+    Clear,
+}
+
 /// Local methods
 impl Cipher {
     pub fn new(atype: i32, name: String) -> Self {
@@ -411,7 +418,7 @@ impl Cipher {
                         && pwo.get("password").is_some_and(|p| !p.is_string())
                     {
                         validation_errors.insert(
-                            format!("Ciphers[{index}].Notes"),
+                            format!("Ciphers[{index}].PasswordHistory"),
                             serde_json::to_value([
                                 "The password history contains a `null` value. Only strings are allowed.",
                             ])
@@ -440,7 +447,7 @@ impl Cipher {
         user_uuid: &UserId,
         folder_uuid: Option<&FolderId>,
         favorite: Option<bool>,
-        archived_at: Option<NaiveDateTime>,
+        archive: ArchiveUpdate,
         conn: &'a DbConn,
     ) -> Vec<Query<'a>> {
         let mut queries = Vec::with_capacity(5);
@@ -449,9 +456,10 @@ impl Cipher {
         if let Some(status) = favorite {
             queries.push(Favorite::set_favorite_query(status, &self.uuid, user_uuid, conn));
         }
-        match archived_at {
-            Some(dt) => queries.push(Archive::save_query(user_uuid, &self.uuid, dt, conn)),
-            None => queries.push(Archive::delete_by_cipher_query(user_uuid, &self.uuid, conn)),
+        match archive {
+            ArchiveUpdate::Keep => {}
+            ArchiveUpdate::Set(dt) => queries.push(Archive::save_query(user_uuid, &self.uuid, dt, conn)),
+            ArchiveUpdate::Clear => queries.push(Archive::delete_by_cipher_query(user_uuid, &self.uuid, conn)),
         }
         queries
     }
@@ -463,24 +471,24 @@ impl Cipher {
         user_uuid: &UserId,
         folder_uuid: Option<&FolderId>,
         favorite: Option<bool>,
-        archived_at: Option<NaiveDateTime>,
+        archive: ArchiveUpdate,
         conn: &DbConn,
     ) -> EmptyResult {
         let mut queries = Vec::with_capacity(6);
         queries.push(User::update_revision_query(user_uuid, conn));
-        queries.extend(self.save_with_user_state_queries(user_uuid, folder_uuid, favorite, archived_at, conn));
+        queries.extend(self.save_with_user_state_queries(user_uuid, folder_uuid, favorite, archive, conn));
         conn.batch(queries).await.map_res("Error saving cipher")
     }
 
     /// Builds chunked multi-row INSERT queries for bulk cipher imports (staying under D1's 100-param limit).
     pub fn insert_many_queries<'a>(
-        entries: &[(Self, Option<FolderId>, bool, Option<NaiveDateTime>)],
+        entries: &[(Self, Option<FolderId>, bool, ArchiveUpdate)],
         user_uuid: &UserId,
         conn: &'a DbConn,
     ) -> Vec<Query<'a>> {
         let mut queries = Vec::new();
-        // 14 params per cipher row -> 6 rows = 84 params <= 100
-        for chunk in entries.chunks(6) {
+        // 14 params per cipher row -> 7 rows = 98 params <= 100
+        for chunk in entries.chunks(7) {
             let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
             let mut q = conn.query(format!(
                 "INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, key, atype, name,
@@ -535,8 +543,13 @@ impl Cipher {
         }
 
         // Archives: 3 params/row -> 30 rows = 90 params
-        let archived: Vec<(&CipherId, NaiveDateTime)> =
-            entries.iter().filter_map(|(c, _, _, arch)| arch.map(|dt| (&c.uuid, dt))).collect();
+        let archived: Vec<(&CipherId, NaiveDateTime)> = entries
+            .iter()
+            .filter_map(|(c, _, _, arch)| match arch {
+                ArchiveUpdate::Set(dt) => Some((&c.uuid, *dt)),
+                ArchiveUpdate::Keep | ArchiveUpdate::Clear => None,
+            })
+            .collect();
         for chunk in archived.chunks(30) {
             let values = vec!["(?, ?, ?)"; chunk.len()].join(", ");
             let mut q = conn.query(format!(
@@ -552,25 +565,171 @@ impl Cipher {
         queries
     }
 
-    /// Deletes all personal ciphers and folders for a user in a single atomic D1 batch.
+    /// Builds chunked multi-row upsert queries for bulk cipher updates (e.g. account key rotation),
+    /// staying well within D1's per-statement parameter limit and per-request query limit.
+    pub fn upsert_many_with_user_state_queries<'a>(
+        entries: &mut [(Self, Option<FolderId>, Option<bool>, ArchiveUpdate)],
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let now = Utc::now().naive_utc();
+        let mut queries = Vec::new();
+
+        // 14 params per cipher row -> 7 rows = 98 params <= 100
+        for chunk in entries.chunks_mut(7) {
+            let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, key, atype, name,
+                    notes, fields, data, password_history, deleted_at, reprompt)
+                VALUES {values}
+                ON CONFLICT (uuid) DO UPDATE SET updated_at = excluded.updated_at, user_uuid = excluded.user_uuid,
+                    organization_uuid = excluded.organization_uuid, key = excluded.key, atype = excluded.atype,
+                    name = excluded.name, notes = excluded.notes, fields = excluded.fields, data = excluded.data,
+                    password_history = excluded.password_history, deleted_at = excluded.deleted_at,
+                    reprompt = excluded.reprompt"
+            ));
+            for (c, _, _, _) in chunk {
+                c.updated_at = now;
+                q = q
+                    .bind(&c.uuid)
+                    .bind(c.created_at)
+                    .bind(c.updated_at)
+                    .bind(&c.user_uuid)
+                    .bind(&c.organization_uuid)
+                    .bind(&c.key)
+                    .bind(c.atype)
+                    .bind(&c.name)
+                    .bind(&c.notes)
+                    .bind(&c.fields)
+                    .bind(&c.data)
+                    .bind(&c.password_history)
+                    .bind(c.deleted_at)
+                    .bind(c.reprompt);
+            }
+            queries.push(q);
+        }
+
+        // Replace folder links for all rotated ciphers in chunked DELETE + multi-row INSERT
+        for chunk in entries.chunks(MAX_IN_PARAMS) {
+            let mut del = conn
+                .query(format!(
+                    "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) AND cipher_uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid);
+            for (c, _, _, _) in chunk {
+                del = del.bind(&c.uuid);
+            }
+            queries.push(del);
+        }
+        let folder_links: Vec<(&CipherId, &FolderId)> =
+            entries.iter().filter_map(|(c, f, _, _)| f.as_ref().map(|fid| (&c.uuid, fid))).collect();
+        for chunk in folder_links.chunks(45) {
+            let values = vec!["(?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES {values} ON CONFLICT DO NOTHING"
+            ));
+            for (cid, fid) in chunk {
+                q = q.bind(*cid).bind(*fid);
+            }
+            queries.push(q);
+        }
+
+        // Favorites: chunked INSERT for true, chunked DELETE for false
+        let fav_add: Vec<&CipherId> =
+            entries.iter().filter_map(|(c, _, fav, _)| (*fav == Some(true)).then_some(&c.uuid)).collect();
+        for chunk in fav_add.chunks(45) {
+            let values = vec!["(?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO favorites (user_uuid, cipher_uuid) VALUES {values} ON CONFLICT DO NOTHING"
+            ));
+            for cid in chunk {
+                q = q.bind(user_uuid).bind(*cid);
+            }
+            queries.push(q);
+        }
+        let fav_del: Vec<&CipherId> =
+            entries.iter().filter_map(|(c, _, fav, _)| (*fav == Some(false)).then_some(&c.uuid)).collect();
+        for chunk in fav_del.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "DELETE FROM favorites WHERE user_uuid = ? AND cipher_uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid);
+            for cid in chunk {
+                q = q.bind(*cid);
+            }
+            queries.push(q);
+        }
+
+        // Archives: chunked upsert for Set, chunked DELETE for Clear, untouched for Keep
+        let arch_set: Vec<(&CipherId, NaiveDateTime)> = entries
+            .iter()
+            .filter_map(|(c, _, _, arch)| match arch {
+                ArchiveUpdate::Set(dt) => Some((&c.uuid, *dt)),
+                ArchiveUpdate::Keep | ArchiveUpdate::Clear => None,
+            })
+            .collect();
+        for chunk in arch_set.chunks(30) {
+            let values = vec!["(?, ?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO archives (user_uuid, cipher_uuid, archived_at) VALUES {values}
+                ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = excluded.archived_at"
+            ));
+            for (cid, dt) in chunk {
+                q = q.bind(user_uuid).bind(*cid).bind(*dt);
+            }
+            queries.push(q);
+        }
+        let arch_del: Vec<&CipherId> = entries
+            .iter()
+            .filter_map(|(c, _, _, arch)| matches!(arch, ArchiveUpdate::Clear).then_some(&c.uuid))
+            .collect();
+        for chunk in arch_del.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "DELETE FROM archives WHERE user_uuid = ? AND cipher_uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid);
+            for cid in chunk {
+                q = q.bind(*cid);
+            }
+            queries.push(q);
+        }
+
+        queries
+    }
+
+    /// Deletes all personal ciphers (`organization_uuid IS NULL`) and folders for a user in a single atomic D1 batch.
     pub async fn purge_personal_vault(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         conn.batch(vec![
             conn.query(
-                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)",
+                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
             )
             .bind(user_uuid)
             .bind(user_uuid),
-            conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(user_uuid),
-            conn.query("DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(user_uuid),
-            conn.query("DELETE FROM favorites WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(user_uuid)
-                .bind(user_uuid),
-            conn.query("DELETE FROM archives WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
-                .bind(user_uuid)
-                .bind(user_uuid),
-            conn.query("DELETE FROM ciphers WHERE user_uuid = ?").bind(user_uuid),
+            conn.query(
+                "DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(user_uuid),
+            conn.query(
+                "DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(user_uuid),
+            conn.query(
+                "DELETE FROM favorites WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(user_uuid),
+            conn.query(
+                "DELETE FROM archives WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
+            )
+            .bind(user_uuid),
+            conn.query("DELETE FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL").bind(user_uuid),
             conn.query("DELETE FROM folders WHERE user_uuid = ?").bind(user_uuid),
             User::update_revision_query(user_uuid, conn),
         ])
@@ -973,7 +1132,7 @@ mod tests {
         let err = Cipher::validate_cipher_data_with_max_note_size(&data, 10_000).unwrap_err();
         let body: Value = serde_json::from_str(&err.to_string()).unwrap();
         assert_eq!(body["object"], "error");
-        assert!(body["validationErrors"]["Ciphers[0].Notes"].is_array());
+        assert!(body["validationErrors"]["Ciphers[0].PasswordHistory"].is_array());
     }
 
     #[test]
