@@ -25,6 +25,7 @@ pub fn routes() -> Router {
         .route("/accounts/revision-date", get(revision_date))
         .route("/devices/knowndevice", get(get_known_device))
         .route("/tasks", get(get_tasks))
+        .route("/auth-requests/pending", get(get_auth_requests_pending))
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -520,6 +521,16 @@ impl<S: Send + Sync> FromRequestParts<S> for KnownDevice {
 async fn get_tasks(_client_headers: ClientHeaders) -> JsonResult {
     Ok(Json(json!({
         "data": [],
+        "object": "list"
+    })))
+}
+
+#[worker::send]
+async fn get_auth_requests_pending(_headers: Headers) -> JsonResult {
+    // Login with device is not ported yet
+    Ok(Json(json!({
+        "data": [],
+        "continuationToken": null,
         "object": "list"
     })))
 }
