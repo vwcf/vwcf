@@ -29,10 +29,15 @@ jobs:
 
       - id: sync
         run: |
-          pnpm upstream:sync ${{ inputs.tag }} --report "$RUNNER_TEMP/report.md"
+          if [ -n "$INPUT_TAG" ]; then
+            pnpm upstream:sync "$INPUT_TAG" --report "$RUNNER_TEMP/report.md"
+          else
+            pnpm upstream:sync --report "$RUNNER_TEMP/report.md"
+          fi
           echo "tag=$(jq -r .vaultwarden.tag upstream.json)" >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
 
       - uses: peter-evans/create-pull-request@v8
         with:
