@@ -8,7 +8,7 @@ itself), and `openssl` for the end-to-end test.
 ```sh
 pnpm install
 pnpm run setup --local   # creates an RSA_KEY in .dev.vars
-pnpm dev                 # http://localhost:8787, with a local D1 database
+pnpm dev                 # https://localhost:8787 (self-signed cert, required by the web vault)
 ```
 
 Checks, also run by CI:
