@@ -105,7 +105,7 @@ impl std::fmt::Debug for Error {
                         write!(f, "{}. {}", self.message, s)
                     }
                 }
-                ErrorKind::Json(_) => write!(f, "{}", self.message),
+                ErrorKind::Compact(_) | ErrorKind::Json(_) => write!(f, "{}", self.message),
                 _ => unreachable!(),
             },
         }
