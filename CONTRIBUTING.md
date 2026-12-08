@@ -70,8 +70,7 @@ report of the upstream files that changed since the previous pin:
 - **Not ported yet:** for reference.
 
 The *Upstream sync* workflow runs this every week and opens a pull request with the report as
-a checklist. Pull requests opened with the default `GITHUB_TOKEN` don't start CI; add a token
-as the `UPSTREAM_SYNC_TOKEN` secret to make them start it, or push a commit to the branch.
+a checklist.
 
 ## Pull requests
 

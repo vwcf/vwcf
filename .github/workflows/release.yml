@@ -3,26 +3,46 @@ name: Release
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [closed]
-    branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
-  prepare-release:
-    if: >-
-      github.event_name != 'pull_request' &&
-      !startsWith(github.event.head_commit.message, 'chore: prepare release')
+  detect:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      is_release_merge: ${{ steps.check.outputs.is_release_merge }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "is_release_merge=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          is_release=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq 'any(.[]; .head.ref == "chore/release" and .merged_at != null)')
+          echo "is_release_merge=$is_release" >> "$GITHUB_OUTPUT"
+
+  prepare-release:
+    needs: detect
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      needs.detect.outputs.is_release_merge != 'true'
+    runs-on: ubuntu-latest
+    environment: automation
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          persist-credentials: false
 
       - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
         with:
@@ -47,13 +67,21 @@ jobs:
             awk '/^## /{if (n++) exit; next} n {print}' CHANGELOG.md
           } > "$RUNNER_TEMP/release-body.md"
 
+      - name: Generate GitHub App token
+        id: app-token
+        if: steps.meta.outputs.changed == 'true' && vars.BOT_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Create release PR
         if: steps.meta.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
         with:
-          # Pull requests opened with the default token don't run CI. A GitHub App
-          # token in this secret makes them run it (PATs can't bot-sign commits).
-          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          token: ${{ steps.app-token.outputs.token || github.token }}
           branch: chore/release
           sign-commits: true
           commit-message: "chore: prepare release ${{ steps.meta.outputs.version }}"
@@ -62,22 +90,35 @@ jobs:
           delete-branch: true
 
   release:
+    needs: detect
     if: >-
-      github.event_name == 'pull_request' &&
-      github.head_ref == 'chore/release' &&
-      github.event.pull_request.merged == true
+      github.event_name == 'push' &&
+      needs.detect.outputs.is_release_merge == 'true'
     runs-on: ubuntu-latest
+    environment: automation
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
         with:
           version: 0.24.0
 
+      - name: Generate GitHub App token
+        id: app-token
+        if: vars.BOT_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Publish GitHub release
         run: knope release --verbose
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
