@@ -18,6 +18,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --target wasm32-unknown-unknown
       - run: cargo test
+      - uses: knope-dev/action@v2
+        with:
+          version: 0.24.0
+      - run: knope --validate
 
   worker:
     runs-on: ubuntu-latest
