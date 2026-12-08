@@ -70,9 +70,7 @@ report of the upstream files that changed since the previous pin:
 - **Not ported yet:** for reference.
 
 The *Upstream sync* workflow runs this every week and opens a pull request with the report as
-a checklist. Pull requests opened with the default `GITHUB_TOKEN` don't start CI; configure
-`BOT_APP_CLIENT_ID` (variable) and `BOT_APP_PRIVATE_KEY` (secret) in the `automation`
-environment to mint a GitHub App token so automated PRs start CI and stay bot-signed.
+a checklist.
 
 ## Pull requests
 
