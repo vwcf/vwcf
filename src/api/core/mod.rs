@@ -7,6 +7,8 @@ mod folders;
 pub use ciphers::{CipherSyncData, CipherSyncType};
 pub use events::{log_event, log_user_event};
 
+use std::sync::LazyLock;
+
 use axum::{Router, routing::get};
 use serde_json::Value;
 
@@ -36,7 +38,7 @@ pub fn routes() -> Router {
         .merge(meta_routes)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GlobalDomain {
     r#type: i32,
@@ -45,6 +47,8 @@ struct GlobalDomain {
 }
 
 const GLOBAL_DOMAINS: &str = include_str!("../../static/global_domains.json");
+static PARSED_GLOBAL_DOMAINS: LazyLock<Vec<GlobalDomain>> =
+    LazyLock::new(|| serde_json::from_str(GLOBAL_DOMAINS).expect("Valid global_domains.json"));
 
 #[worker::send]
 async fn get_settings_domains(headers: Headers) -> Json<Value> {
@@ -59,7 +63,7 @@ fn get_eq_domains(headers: &Headers, no_excluded: bool) -> Json<Value> {
     let equivalent_domains: Vec<Vec<String>> = from_str(&user.equivalent_domains).unwrap();
     let excluded_globals: Vec<i32> = from_str(&user.excluded_globals).unwrap();
 
-    let mut globals: Vec<GlobalDomain> = from_str(GLOBAL_DOMAINS).unwrap();
+    let mut globals = PARSED_GLOBAL_DOMAINS.clone();
 
     for global in &mut globals {
         global.excluded = excluded_globals.contains(&global.r#type);
