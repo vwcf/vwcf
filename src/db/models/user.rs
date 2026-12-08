@@ -144,6 +144,10 @@ impl User {
         }
     }
 
+    pub fn master_password_salt(&self) -> &str {
+        &self.email
+    }
+
     pub async fn check_valid_password(&self, password: &str) -> bool {
         crypto::verify_password_hash(
             password.as_bytes(),
@@ -288,65 +292,112 @@ impl User {
         })
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
         self.updated_at = Utc::now().naive_utc();
 
-        conn.query(
-            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
-                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
-                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
-                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
-                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
-                key_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
-                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
-                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
-                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
-                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
-                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
-                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
-        )
-        .bind(&self.uuid)
-        .bind(self.enabled)
-        .bind(self.created_at)
-        .bind(self.updated_at)
-        .bind(self.verified_at)
-        .bind(self.last_verifying_at)
-        .bind(self.login_verify_count)
-        .bind(&self.email)
-        .bind(&self.email_new)
-        .bind(&self.email_new_token)
-        .bind(&self.name)
-        .bind(&self.password_hash)
-        .bind(&self.salt)
-        .bind(self.password_iterations)
-        .bind(&self.password_hint)
-        .bind(&self.akey)
-        .bind(&self.private_key)
-        .bind(&self.public_key)
-        .bind(&self._totp_secret)
-        .bind(&self.totp_recover)
-        .bind(&self.security_stamp)
-        .bind(&self.stamp_exception)
-        .bind(&self.equivalent_domains)
-        .bind(&self.excluded_globals)
-        .bind(self.client_kdf_type)
-        .bind(self.client_kdf_iter)
-        .bind(self.client_kdf_memory)
-        .bind(self.client_kdf_parallelism)
-        .bind(&self.api_key)
-        .bind(&self.avatar_color)
-        .bind(&self.external_id)
-        .bind(&self.key_id)
-        .execute()
+        Ok(conn
+            .query(
+                "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                    login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                    password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                    security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                    client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                    key_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+                ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
+                    last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
+                    email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
+                    password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
+                    totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
+                    excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
+                    client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
+            )
+            .bind(&self.uuid)
+            .bind(self.enabled)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(self.verified_at)
+            .bind(self.last_verifying_at)
+            .bind(self.login_verify_count)
+            .bind(&self.email)
+            .bind(&self.email_new)
+            .bind(&self.email_new_token)
+            .bind(&self.name)
+            .bind(&self.password_hash)
+            .bind(&self.salt)
+            .bind(self.password_iterations)
+            .bind(&self.password_hint)
+            .bind(&self.akey)
+            .bind(&self.private_key)
+            .bind(&self.public_key)
+            .bind(&self._totp_secret)
+            .bind(&self.totp_recover)
+            .bind(&self.security_stamp)
+            .bind(&self.stamp_exception)
+            .bind(&self.equivalent_domains)
+            .bind(&self.excluded_globals)
+            .bind(self.client_kdf_type)
+            .bind(self.client_kdf_iter)
+            .bind(self.client_kdf_memory)
+            .bind(self.client_kdf_parallelism)
+            .bind(&self.api_key)
+            .bind(&self.avatar_color)
+            .bind(&self.external_id)
+            .bind(&self.key_id))
+    }
+
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        self.save_query(conn)?.execute().await.map_res("Error saving user")
+    }
+
+    /// Deletes the user and all owned rows in one atomic D1 batch, in foreign-key-safe order.
+    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        // Organization last-owner check will be added when organizations are ported.
+        let lower_email = self.email.to_lowercase();
+        conn.batch(vec![
+            conn.query("DELETE FROM sends WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM emergency_access WHERE grantor_uuid = ? OR grantee_uuid = ? OR email = ?")
+                .bind(&self.uuid)
+                .bind(&self.uuid)
+                .bind(&lower_email),
+            conn.query("DELETE FROM users_collections WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query(
+                "DELETE FROM groups_users WHERE users_organizations_uuid IN (SELECT uuid FROM users_organizations WHERE user_uuid = ?)",
+            )
+            .bind(&self.uuid),
+            conn.query("DELETE FROM users_organizations WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query(
+                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)",
+            )
+            .bind(&self.uuid)
+            .bind(&self.uuid),
+            conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(&self.uuid),
+            conn.query("DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(&self.uuid),
+            conn.query("DELETE FROM favorites WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(&self.uuid)
+                .bind(&self.uuid),
+            conn.query("DELETE FROM archives WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(&self.uuid)
+                .bind(&self.uuid),
+            conn.query("DELETE FROM ciphers WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM folders WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM twofactor WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM twofactor_incomplete WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM sso_users WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM invitations WHERE email = ?").bind(&lower_email),
+            conn.query("DELETE FROM users WHERE uuid = ?").bind(&self.uuid),
+        ])
         .await
-        .map_res("Error saving user")
+        .map_res("Error deleting user")
     }
 
     pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -360,6 +411,10 @@ impl User {
 
     pub fn find_by_uuid_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("SELECT * FROM users WHERE uuid = ?").bind(uuid)
+    }
+
+    pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::find_by_uuid_query(uuid, conn).first().await.ok().flatten()
     }
 }
 

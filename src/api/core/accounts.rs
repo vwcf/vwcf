@@ -1,29 +1,60 @@
+use std::collections::HashSet;
+
 use axum::{
     Router,
     extract::FromRequestParts,
     http::{StatusCode, request::Parts},
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use chrono::Utc;
+use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, Json, JsonResult},
+    api::{
+        ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData,
+        core::{
+            ciphers::{CipherData, apply_cipher_data},
+            log_user_event,
+        },
+        master_password_policy,
+    },
     auth::{ClientHeaders, ClientIp, Headers},
+    crypto,
     db::{
         DbConn,
-        models::{Device, DeviceId, Invitation, KeyId, User, UserKdfType},
+        models::{
+            Cipher, CipherId, Device, DeviceId, EventType, Folder, FolderId, Invitation, KeyId, User, UserId,
+            UserKdfType,
+        },
+        rows,
     },
-    util::header_str,
+    error::MapResult,
+    util::{deser_opt_nonempty_str, format_date, get_uuid, header_str},
 };
 
 pub fn routes() -> Router {
     Router::new()
+        .route("/accounts", delete(delete_account))
+        .route("/accounts/delete", post(post_delete_account))
         .route("/accounts/profile", get(profile).put(put_profile).post(post_profile))
+        .route("/accounts/avatar", put(put_avatar))
+        .route("/users/{user_id}/public-key", get(get_public_keys))
         .route("/accounts/keys", get(get_keys).post(post_keys))
+        .route("/accounts/password", post(post_password))
+        .route("/accounts/kdf", post(post_kdf))
+        .route("/accounts/key-management/rotate-user-account-keys", post(post_rotatekey))
         .route("/accounts/key-management/user-key-id", post(post_user_key))
+        .route("/accounts/security-stamp", post(post_sstamp))
+        .route("/accounts/verify-password", post(verify_password))
+        .route("/accounts/api-key", post(post_api_key))
+        .route("/accounts/rotate-api-key", post(rotate_api_key))
         .route("/accounts/revision-date", get(revision_date))
         .route("/devices/knowndevice", get(get_known_device))
+        .route("/devices", get(get_all_devices))
+        .route("/devices/identifier/{device_id}", get(get_device))
+        .route("/devices/identifier/{device_id}/token", post(post_device_token).put(put_device_token))
+        .route("/devices/identifier/{device_id}/clear-token", post(post_clear_device_token).put(put_clear_device_token))
         .route("/tasks", get(get_tasks))
         .route("/auth-requests/pending", get(get_auth_requests_pending))
 }
@@ -305,6 +336,47 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     Ok(Json(user.to_json(&conn).await?))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AvatarData {
+    avatar_color: Option<String>,
+}
+
+#[worker::send]
+async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> JsonResult {
+    let data: AvatarData = data.into_inner();
+
+    // It looks like it only supports the 6 hex color format.
+    // If you try to add the short value it will not show that color.
+    // Check and force 7 chars, including the #.
+    if let Some(color) = &data.avatar_color
+        && (color.len() != 7 || !color.starts_with('#') || !color[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        err!("The field AvatarColor must be a HTML/Hex color code with a length of 7 characters")
+    }
+
+    let mut user = headers.user;
+    user.avatar_color = data.avatar_color;
+
+    user.save(&conn).await?;
+    Ok(Json(user.to_json(&conn).await?))
+}
+
+#[worker::send]
+async fn get_public_keys(user_id: UserId, _headers: Headers, conn: DbConn) -> JsonResult {
+    let user = match User::find_by_uuid(&user_id, &conn).await {
+        Some(user) if user.public_key.is_some() => user,
+        Some(_) => err_code!("User has no public_key", StatusCode::NOT_FOUND.as_u16()),
+        None => err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16()),
+    };
+
+    Ok(Json(json!({
+        "userId": user.uuid,
+        "publicKey": user.public_key,
+        "object": "userKey"
+    })))
+}
+
 #[worker::send]
 async fn get_keys(headers: Headers) -> JsonResult {
     let user = headers.user;
@@ -343,6 +415,330 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
         "publicKey": user.public_key,
         "object":"keys"
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangePassData {
+    master_password_hash: String,
+    master_password_hint: Option<String>,
+    authentication_data: Option<AuthenticationData>,
+    unlock_data: Option<UnlockData>,
+
+    // Outdated values, might still be used by older clients
+    new_master_password_hash: Option<String>,
+    key: Option<String>,
+}
+
+#[worker::send]
+async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data: ChangePassData = data.into_inner();
+    let user = headers.user;
+
+    if !user.check_valid_password(&data.master_password_hash).await {
+        err!("Invalid password")
+    }
+
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+
+    let (new_master_password_hash, new_key) =
+        if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
+            authentication_data.check(&user, &unlock_data)?;
+            (authentication_data.master_password_authentication_hash, unlock_data.master_key_wrapped_user_key)
+        } else if let (Some(new_master_password_hash), Some(new_key)) = (data.new_master_password_hash, data.key) {
+            (new_master_password_hash, new_key)
+        } else {
+            err!("Invalid request!")
+        };
+
+    let mut user = user;
+
+    user.password_hint = clean_password_hint(data.master_password_hint.as_ref());
+    enforce_password_hint_setting(user.password_hint.as_ref())?;
+
+    user.set_password(
+        &new_master_password_hash,
+        Some(new_key),
+        true,
+        Some(vec![
+            String::from("post_rotatekey"),
+            String::from("get_contacts"),
+            String::from("get_public_keys"),
+            String::from("get_api_webauthn"),
+        ]),
+        &conn,
+    )
+    .await?;
+
+    let save_result = user.save(&conn).await;
+
+    // Prevent logging out the client where the user requested this endpoint from.
+    // If you do logout the user it will causes issues at the client side.
+    // Adding the device uuid will prevent this.
+    nt.send_logout(&user, Some(&headers.device), &conn).await;
+
+    save_result
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticationData {
+    #[serde(alias = "Salt")]
+    salt: String,
+    #[serde(alias = "Kdf")]
+    kdf: KDFData,
+    #[serde(alias = "MasterPasswordAuthenticationHash")]
+    master_password_authentication_hash: String,
+}
+
+impl AuthenticationData {
+    fn check(&self, user: &User, unlock: &UnlockData) -> EmptyResult {
+        if self.kdf != unlock.kdf {
+            err!("KDF settings must be equal for authentication and unlock")
+        }
+
+        if self.salt != user.master_password_salt() || self.salt != unlock.salt {
+            err!("Invalid master password salt")
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnlockData {
+    salt: String,
+    kdf: KDFData,
+    master_key_wrapped_user_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeKdfData {
+    authentication_data: AuthenticationData,
+    unlock_data: UnlockData,
+    master_password_hash: String,
+}
+
+#[worker::send]
+async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data: ChangeKdfData = data.into_inner();
+
+    if !headers.user.check_valid_password(&data.master_password_hash).await {
+        err!("Invalid password")
+    }
+
+    data.authentication_data.check(&headers.user, &data.unlock_data)?;
+
+    let mut user = headers.user;
+
+    set_kdf_data(&mut user, &data.unlock_data.kdf)?;
+
+    user.set_password(
+        &data.authentication_data.master_password_authentication_hash,
+        Some(data.unlock_data.master_key_wrapped_user_key),
+        true,
+        None,
+        &conn,
+    )
+    .await?;
+    let save_result = user.save(&conn).await;
+
+    nt.send_logout(&user, Some(&headers.device), &conn).await;
+
+    save_result
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateFolderData {
+    // There is a bug in 2024.3.x which adds a `null` item.
+    // To bypass this we allow a Option here, but skip it during the updates
+    // See: https://github.com/bitwarden/clients/issues/8453
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    id: Option<FolderId>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyData {
+    account_unlock_data: RotateAccountUnlockData,
+    account_keys: RotateAccountKeys,
+    account_data: RotateAccountData,
+    old_master_key_authentication_hash: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RotateAccountUnlockData {
+    #[serde(default)]
+    emergency_access_unlock_data: Vec<Value>,
+    master_password_unlock_data: MasterPasswordUnlockData,
+    #[serde(default)]
+    organization_account_recovery_unlock_data: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MasterPasswordUnlockData {
+    kdf_type: i32,
+    kdf_iterations: i32,
+    kdf_parallelism: Option<i32>,
+    kdf_memory: Option<i32>,
+    email: String,
+    master_key_authentication_hash: String,
+    master_key_encrypted_user_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RotateAccountKeys {
+    user_key_encrypted_account_private_key: String,
+    account_public_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RotateAccountData {
+    ciphers: Vec<CipherData>,
+    folders: Vec<UpdateFolderData>,
+    #[serde(default)]
+    sends: Vec<Value>,
+}
+
+fn validate_keydata(
+    data: &KeyData,
+    existing_ciphers: &[Cipher],
+    existing_folders: &[Folder],
+    user: &User,
+) -> EmptyResult {
+    if user.client_kdf_type != data.account_unlock_data.master_password_unlock_data.kdf_type
+        || user.client_kdf_iter != data.account_unlock_data.master_password_unlock_data.kdf_iterations
+        || user.client_kdf_memory != data.account_unlock_data.master_password_unlock_data.kdf_memory
+        || user.client_kdf_parallelism != data.account_unlock_data.master_password_unlock_data.kdf_parallelism
+        || user.email != data.account_unlock_data.master_password_unlock_data.email
+    {
+        err!("Changing the kdf variant or email is not supported during key rotation");
+    }
+    if user.public_key.as_ref() != Some(&data.account_keys.account_public_key) {
+        err!("Changing the asymmetric keypair is not possible during key rotation")
+    }
+
+    // Check that we're correctly rotating all the user's ciphers
+    let existing_cipher_ids = existing_ciphers.iter().map(|c| &c.uuid).collect::<HashSet<&CipherId>>();
+    let provided_cipher_ids = data
+        .account_data
+        .ciphers
+        .iter()
+        .filter(|c| c.organization_id.is_none())
+        .filter_map(|c| c.id.as_ref())
+        .collect::<HashSet<&CipherId>>();
+    if !provided_cipher_ids.is_superset(&existing_cipher_ids) {
+        err!("All existing ciphers must be included in the rotation")
+    }
+
+    // Check that we're correctly rotating all the user's folders
+    let existing_folder_ids = existing_folders.iter().map(|f| &f.uuid).collect::<HashSet<&FolderId>>();
+    let provided_folder_ids =
+        data.account_data.folders.iter().filter_map(|f| f.id.as_ref()).collect::<HashSet<&FolderId>>();
+    if !provided_folder_ids.is_superset(&existing_folder_ids) {
+        err!("All existing folders must be included in the rotation")
+    }
+
+    // Emergency access, organizations, and sends are not ported yet, so none exist.
+    if !data.account_unlock_data.emergency_access_unlock_data.is_empty() {
+        err!("Emergency access doesn't exist or is not owned by the user")
+    }
+    if !data.account_unlock_data.organization_account_recovery_unlock_data.is_empty() {
+        err!("Reset password doesn't exist")
+    }
+    if !data.account_data.sends.is_empty() {
+        err!("Send doesn't exist")
+    }
+
+    Ok(())
+}
+
+#[worker::send]
+async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data: KeyData = data.into_inner();
+
+    if !headers.user.check_valid_password(&data.old_master_key_authentication_hash).await {
+        err!("Invalid password")
+    }
+
+    Cipher::validate_cipher_data(&data.account_data.ciphers)?;
+
+    let user_id = &headers.user.uuid;
+    let results = conn
+        .batch_results(vec![
+            Cipher::find_owned_by_user_query(user_id, &conn),
+            Folder::find_by_user_query(user_id, &conn),
+        ])
+        .await
+        .map_res("Error loading account data for key rotation")?;
+    let mut existing_ciphers = rows::<Cipher>(&results[0])?;
+    let mut existing_folders = rows::<Folder>(&results[1])?;
+
+    validate_keydata(&data, &existing_ciphers, &existing_folders, &headers.user)?;
+
+    let valid_folder_ids: HashSet<FolderId> = existing_folders.iter().map(|f| f.uuid.clone()).collect();
+
+    // Prepare all updates in memory first, then commit everything in one atomic D1 batch.
+    let mut queries = Vec::new();
+
+    for folder_data in data.account_data.folders {
+        // Skip `null` folder id entries.
+        // See: https://github.com/bitwarden/clients/issues/8453
+        if let Some(folder_id) = folder_data.id {
+            let Some(saved_folder) = existing_folders.iter_mut().find(|f| f.uuid == folder_id) else {
+                err!("Folder doesn't exist")
+            };
+            saved_folder.name = folder_data.name;
+            queries.push(saved_folder.save_query(&conn));
+        }
+    }
+
+    for cipher_data in data.account_data.ciphers {
+        if cipher_data.organization_id.is_none() {
+            let Some(saved_cipher) =
+                cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter_mut().find(|c| &c.uuid == id))
+            else {
+                err!("Cipher doesn't exist")
+            };
+            let state = apply_cipher_data(saved_cipher, cipher_data, user_id, false, Some(&valid_folder_ids))?;
+            queries.extend(saved_cipher.save_with_user_state_queries(
+                user_id,
+                state.folder_id.as_ref(),
+                state.favorite,
+                state.archived_at,
+                &conn,
+            ));
+        }
+    }
+
+    // Update user data and rotate device refresh tokens in the same batch.
+    let mut user = headers.user;
+    user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
+    user.password_hash = crypto::hash_password(
+        data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash.as_bytes(),
+        &user.salt,
+        user.password_iterations.cast_unsigned(),
+    )
+    .await?;
+    user.akey = data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key;
+    user.security_stamp = get_uuid();
+    user.reset_stamp_exception();
+
+    queries.extend(Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?);
+    queries.push(user.save_query(&conn)?);
+
+    conn.batch(queries).await.map_res("Error rotating account encryption key")?;
+
+    nt.send_logout(&user, Some(&headers.device), &conn).await;
+    Ok(())
 }
 
 fn set_kdf_data(user: &mut User, data: &KDFData) -> EmptyResult {
@@ -395,6 +791,89 @@ async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) ->
 
     user.key_id = Some(data.into_inner().user_key_id);
     user.save(&conn).await
+}
+
+#[worker::send]
+async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data: PasswordOrOtpData = data.into_inner();
+    let mut user = headers.user;
+
+    data.validate(&user, true, &conn).await?;
+
+    user.security_stamp = get_uuid();
+    user.reset_stamp_exception();
+    conn.batch(vec![user.save_query(&conn)?, Device::delete_all_by_user_query(&user.uuid, &conn)])
+        .await
+        .map_res("Error deauthorizing sessions")?;
+
+    nt.send_logout(&user, None, &conn).await;
+
+    Ok(())
+}
+
+#[worker::send]
+async fn post_delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    delete_account(data, headers, conn, nt).await
+}
+
+#[worker::send]
+async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    let data: PasswordOrOtpData = data.into_inner();
+    let user = headers.user;
+
+    data.validate(&user, true, &conn).await?;
+
+    user.delete(&conn).await?;
+    nt.send_logout(&user, None, &conn).await;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretVerificationRequest {
+    master_password_hash: String,
+}
+
+#[worker::send]
+async fn verify_password(data: Json<SecretVerificationRequest>, headers: Headers, conn: DbConn) -> JsonResult {
+    let data: SecretVerificationRequest = data.into_inner();
+    let mut user = headers.user;
+
+    if !user.check_valid_password(&data.master_password_hash).await {
+        err!("Invalid password")
+    }
+
+    kdf_upgrade(&mut user, &data.master_password_hash, &conn).await?;
+
+    Ok(Json(master_password_policy(&user, &conn)))
+}
+
+async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: Headers, conn: DbConn) -> JsonResult {
+    let data: PasswordOrOtpData = data.into_inner();
+    let mut user = headers.user;
+
+    data.validate(&user, true, &conn).await?;
+
+    if rotate || user.api_key.is_none() {
+        user.api_key = Some(crypto::generate_api_key());
+        user.save(&conn).await?;
+    }
+
+    Ok(Json(json!({
+        "apiKey": user.api_key,
+        "revisionDate": format_date(&user.updated_at),
+        "object": "apiKey",
+    })))
+}
+
+#[worker::send]
+async fn post_api_key(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) -> JsonResult {
+    update_api_key(data, false, headers, conn).await
+}
+
+#[worker::send]
+async fn rotate_api_key(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) -> JsonResult {
+    update_api_key(data, true, headers, conn).await
 }
 
 #[worker::send]
@@ -515,6 +994,71 @@ impl<S: Send + Sync> FromRequestParts<S> for KnownDevice {
             uuid,
         })
     }
+}
+
+#[worker::send]
+async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
+    let devices = Device::find_by_user(&headers.user.uuid, &conn).await?;
+    let devices: Vec<Value> = devices.iter().map(Device::to_json_with_pending_auth).collect();
+
+    Ok(Json(json!({
+        "data": devices,
+        "continuationToken": null,
+        "object": "list"
+    })))
+}
+
+#[worker::send]
+async fn get_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> JsonResult {
+    let Some(device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await else {
+        err!("No device found");
+    };
+    Ok(Json(device.to_json()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushToken {
+    push_token: String,
+}
+
+#[worker::send]
+async fn post_device_token(device_id: DeviceId, data: Json<PushToken>, headers: Headers, conn: DbConn) -> EmptyResult {
+    put_device_token(device_id, data, headers, conn).await
+}
+
+#[worker::send]
+async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: Headers, conn: DbConn) -> EmptyResult {
+    let token = data.into_inner().push_token;
+
+    let Some(mut device) = Device::find_by_uuid_and_user(&headers.device.uuid, &headers.user.uuid, &conn).await else {
+        err!(format!("Error: device {device_id} should be present before a token can be assigned"))
+    };
+
+    if device.push_token.as_ref() == Some(&token) {
+        return Ok(());
+    }
+
+    device.push_token = Some(token);
+    if let Err(e) = device.save(true, &conn).await {
+        err!(format!("An error occurred while trying to save the device push token: {e}"));
+    }
+
+    // Push notification relay registration is not ported yet.
+    Ok(())
+}
+
+#[worker::send]
+async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+
+    // Push notification relay unregistration is not ported yet.
+    Device::clear_push_token_by_uuid(&device_id, &conn).await
+}
+
+#[worker::send]
+async fn post_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    put_clear_device_token(device_id, ip, conn).await
 }
 
 #[worker::send]

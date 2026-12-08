@@ -194,11 +194,66 @@ macro_rules! uuid_from_param {
 uuid_from_param! {
     crate::db::models::CipherId => "cipher_id",
     crate::db::models::FolderId => "folder_id",
+    crate::db::models::UserId => "user_id",
+}
+
+/// Lets arbitrary non-empty ID types be route parameters, like upstream's `IdFromParam`.
+macro_rules! id_from_param {
+    ($($id:ty => $name:literal),+ $(,)?) => {$(
+        impl<S: Send + Sync> axum::extract::FromRequestParts<S> for $id {
+            type Rejection = axum::response::Response;
+
+            async fn from_request_parts(
+                parts: &mut axum::http::request::Parts,
+                state: &S,
+            ) -> Result<Self, Self::Rejection> {
+                use axum::response::IntoResponse;
+
+                let params = axum::extract::RawPathParams::from_request_parts(parts, state)
+                    .await
+                    .map_err(IntoResponse::into_response)?;
+                match params.iter().find(|(name, _)| *name == $name) {
+                    Some((_, value)) if !value.is_empty() => Ok(Self::from(value.to_owned())),
+                    _ => Err(axum::http::StatusCode::NOT_FOUND.into_response()),
+                }
+            }
+        }
+    )+};
+}
+
+id_from_param! {
+    crate::db::models::DeviceId => "device_id",
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordOrOtpData {
+    #[serde(alias = "MasterPasswordHash")]
+    master_password_hash: Option<String>,
+    otp: Option<String>,
+}
+
+impl PasswordOrOtpData {
+    pub async fn validate(&self, user: &User, _delete_if_valid: bool, _conn: &DbConn) -> EmptyResult {
+        match (self.master_password_hash.as_deref(), self.otp.as_deref()) {
+            (Some(pw_hash), None) => {
+                if !user.check_valid_password(pw_hash).await {
+                    err!("Invalid password");
+                }
+            }
+            (None, Some(_otp)) => {
+                // Protected action OTP (email) is not ported yet
+                err!("Protected action OTP is not supported yet");
+            }
+            _ => err!("No validation provided"),
+        }
+        Ok(())
+    }
 }
 
 // Fetch all valid Master Password Policies and merge them into one with all trues and largest numbers as one policy
 // Organization policies are not ported yet, so there are none.
-fn master_password_policy(_user: &User, _conn: &DbConn) -> Value {
+pub(crate) fn master_password_policy(_user: &User, _conn: &DbConn) -> Value {
     let mut mpp_json = json!({});
 
     // NOTE: Upstream still uses PascalCase here for `Object`!

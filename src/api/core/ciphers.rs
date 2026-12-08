@@ -11,13 +11,16 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{self, ApiResult, EmptyResult, Json, JsonResult, Notify, UpdateType, core::log_event},
+    api::{
+        self, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData, UpdateType,
+        core::{folders::FolderData, log_event},
+    },
     auth::{ClientVersion, Headers},
     db::{
         DbConn,
         models::{
             Archive, ArchiveRow, Cipher, CipherId, CollectionId, EventType, Favorite, FavoriteCipherRow, Folder,
-            FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, UserId,
+            FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, User, UserId,
         },
         rows,
     },
@@ -25,12 +28,14 @@ use crate::{
     util::deser_opt_nonempty_str,
 };
 
-// Organizations, collections, attachments, imports and sends are not ported yet.
+// Organizations, collections, attachments and sends are not ported yet.
 pub fn routes() -> Router {
     Router::new()
         .route("/sync", get(sync))
         .route("/ciphers", get(get_ciphers).post(post_ciphers).delete(delete_cipher_selected))
         .route("/ciphers/create", post(post_ciphers_create))
+        .route("/ciphers/import", post(post_ciphers_import))
+        .route("/ciphers/purge", post(purge_personal_vault))
         .route("/ciphers/delete", post(delete_cipher_selected_post).put(delete_cipher_selected_put))
         .route("/ciphers/restore", put(restore_cipher_selected))
         .route("/ciphers/move", post(move_cipher_selected).put(move_cipher_selected_put))
@@ -211,6 +216,9 @@ async fn get_cipher_details(cipher_id: CipherId, headers: Headers, conn: DbConn)
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CipherData {
+    // Id is optional as it is included only in bulk share and key rotation
+    #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
+    pub id: Option<CipherId>,
     // Folder id is not included in import
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
     pub folder_id: Option<FolderId>,
@@ -330,15 +338,22 @@ async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
 
-pub async fn update_cipher_from_data(
+pub(crate) struct CipherUserState {
+    pub folder_id: Option<FolderId>,
+    pub favorite: Option<bool>,
+    pub archived_at: Option<NaiveDateTime>,
+    pub transfer_cipher: bool,
+}
+
+/// Validates and applies `CipherData` fields to `cipher` in memory without executing DB writes.
+/// Callers with an in-memory set of valid folder IDs can pass it to avoid per-cipher folder queries.
+pub(crate) fn apply_cipher_data(
     cipher: &mut Cipher,
     data: CipherData,
-    headers: &Headers,
-    shared_to_collections: Option<Vec<CollectionId>>,
-    conn: &DbConn,
-    nt: &Notify,
-    ut: UpdateType,
-) -> EmptyResult {
+    user_uuid: &UserId,
+    check_revision: bool,
+    valid_folders: Option<&HashSet<FolderId>>,
+) -> ApiResult<CipherUserState> {
     // Cleanup cipher data, like removing the 'Response' key.
     // This key is somewhere generated during Javascript so no way for us this fix this.
     // Also, upstream only retrieves keys they actually want to store, and thus skip the 'Response' key.
@@ -355,9 +370,7 @@ pub async fn update_cipher_from_data(
 
     // Check that the client isn't updating an existing cipher with stale data.
     // And only perform this check when not importing ciphers, else the date/time check will fail.
-    if ut != UpdateType::None
-        && let Some(dt) = data.last_known_revision_date
-    {
+    if check_revision && let Some(dt) = data.last_known_revision_date {
         match NaiveDateTime::parse_from_str(&dt, "%+") {
             // ISO 8601 format
             Err(err) => warn!("Error parsing LastKnownRevisionDate '{}': {err}", dt.escape_debug()),
@@ -386,10 +399,10 @@ pub async fn update_cipher_from_data(
         // Organizations are not ported yet, so the user can't be a member of one
         err!("You don't have permission to add item to organization")
     }
-    cipher.user_uuid = Some(headers.user.uuid.clone());
+    cipher.user_uuid = Some(user_uuid.clone());
 
-    if let Some(ref folder_id) = data.folder_id
-        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, conn).await.is_none()
+    if let (Some(valid), Some(folder_id)) = (valid_folders, &data.folder_id)
+        && !valid.contains(folder_id)
     {
         err!("Invalid folder", "Folder does not exist or belongs to another user");
     }
@@ -439,12 +452,39 @@ pub async fn update_cipher_from_data(
         None => None,
     };
 
-    cipher.save_with_user_state(&headers.user.uuid, data.folder_id.as_ref(), data.favorite, archived_at, conn).await?;
+    Ok(CipherUserState {
+        folder_id: data.folder_id,
+        favorite: data.favorite,
+        archived_at,
+        transfer_cipher,
+    })
+}
+
+pub async fn update_cipher_from_data(
+    cipher: &mut Cipher,
+    data: CipherData,
+    headers: &Headers,
+    shared_to_collections: Option<Vec<CollectionId>>,
+    conn: &DbConn,
+    nt: &Notify,
+    ut: UpdateType,
+) -> EmptyResult {
+    if let Some(ref folder_id) = data.folder_id
+        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, conn).await.is_none()
+    {
+        err!("Invalid folder", "Folder does not exist or belongs to another user");
+    }
+
+    let state = apply_cipher_data(cipher, data, &headers.user.uuid, ut != UpdateType::None, None)?;
+
+    cipher
+        .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archived_at, conn)
+        .await?;
 
     if ut != UpdateType::None {
         // Only log events for organizational ciphers
         if let Some(org_id) = &cipher.organization_uuid {
-            let event_type = match (&ut, transfer_cipher) {
+            let event_type = match (&ut, state.transfer_cipher) {
                 (UpdateType::SyncCipherCreate, true) => EventType::CipherCreated,
                 (UpdateType::SyncCipherUpdate, true) => EventType::CipherShared,
                 (_, _) => EventType::CipherUpdated,
@@ -455,6 +495,100 @@ pub async fn update_cipher_from_data(
         }
         nt.send_cipher_update(ut, cipher, &cipher.user_uuids(), &headers.device, shared_to_collections, conn).await;
     }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportData {
+    ciphers: Vec<CipherData>,
+    folders: Vec<FolderData>,
+    folder_relationships: Vec<RelationsData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RelationsData {
+    // Cipher index
+    key: usize,
+    // Folder index
+    value: usize,
+}
+
+#[worker::send]
+async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+    // Personal ownership org policy is not ported yet.
+    let data: ImportData = data.into_inner();
+
+    // Validate the import before continuing
+    // Bitwarden does not process the import if there is one item invalid.
+    Cipher::validate_cipher_data(&data.ciphers)?;
+
+    let existing_folders: HashSet<FolderId> =
+        Folder::find_by_user(&headers.user.uuid, &conn).await?.into_iter().map(|f| f.uuid).collect();
+
+    let mut folders: Vec<FolderId> = Vec::with_capacity(data.folders.len());
+    let mut new_folders: Vec<Folder> = Vec::new();
+    let mut all_folder_ids = existing_folders.clone();
+    for folder in data.folders {
+        let folder_id = match folder.id {
+            Some(id) if existing_folders.contains(&id) => id,
+            _ => {
+                let new_folder = Folder::new(headers.user.uuid.clone(), folder.name);
+                let id = new_folder.uuid.clone();
+                all_folder_ids.insert(id.clone());
+                new_folders.push(new_folder);
+                id
+            }
+        };
+        folders.push(folder_id);
+    }
+
+    // Read the relations between folders and ciphers
+    // Ciphers can only be in one folder at the same time
+    let mut relations_map = HashMap::with_capacity(data.folder_relationships.len());
+    for relation in data.folder_relationships {
+        relations_map.insert(relation.key, relation.value);
+    }
+
+    let mut prepared: Vec<(Cipher, Option<FolderId>, bool, Option<NaiveDateTime>)> =
+        Vec::with_capacity(data.ciphers.len());
+    for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
+        let folder_id = relations_map.get(&index).and_then(|i| folders.get(*i).cloned());
+        cipher_data.folder_id = folder_id;
+        // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
+        cipher_data.organization_id = None;
+
+        let mut cipher = Cipher::new(cipher_data.r#type, cipher_data.name.clone());
+        let state = apply_cipher_data(&mut cipher, cipher_data, &headers.user.uuid, false, Some(&all_folder_ids))?;
+        prepared.push((cipher, state.folder_id, state.favorite.unwrap_or(false), state.archived_at));
+    }
+
+    let mut queries = Vec::new();
+    queries.extend(Folder::insert_many_queries(&new_folders, &conn));
+    queries.extend(Cipher::insert_many_queries(&prepared, &headers.user.uuid, &conn));
+    queries.push(User::update_revision_query(&headers.user.uuid, &conn));
+    conn.batch(queries).await.map_res("Error importing vault")?;
+
+    nt.send_user_update(UpdateType::SyncVault, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
+    Ok(())
+}
+
+#[worker::send]
+async fn purge_personal_vault(
+    data: Json<PasswordOrOtpData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    let data: PasswordOrOtpData = data.into_inner();
+    let user = headers.user;
+
+    data.validate(&user, true, &conn).await?;
+
+    Cipher::purge_personal_vault(&user.uuid, &conn).await?;
+    nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
+
     Ok(())
 }
 

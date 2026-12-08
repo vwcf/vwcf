@@ -19,6 +19,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Notify {
 }
 
 impl Notify {
+    pub async fn send_logout(&self, _user: &User, _acting_device: Option<&Device>, _conn: &DbConn) {}
+
     pub async fn send_user_update(&self, _ut: UpdateType, _user: &User, _push_uuid: Option<&PushId>, _conn: &DbConn) {}
 
     pub async fn send_folder_update(&self, _ut: UpdateType, _folder: &Folder, _device: &Device, _conn: &DbConn) {}

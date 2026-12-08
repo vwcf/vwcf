@@ -33,8 +33,11 @@ const KDF_ITERATIONS = 600_000;
 const email = `e2e-${randomUUID()}@example.com`;
 const password = `Password-${randomUUID()}`;
 
-async function api(path, { method, form, json, token, headers = {} } = {}) {
-  const init = { method: method ?? (form || json ? 'POST' : 'GET'), headers: { ...headers } };
+async function apiRaw(path, { method, form, json, token, headers = {} } = {}) {
+  const init = {
+    method: method ?? (form || json ? 'POST' : 'GET'),
+    headers: { connection: 'close', ...headers },
+  };
   if (token) init.headers.authorization = `Bearer ${token}`;
   if (form) {
     init.body = new URLSearchParams(form);
@@ -44,7 +47,12 @@ async function api(path, { method, form, json, token, headers = {} } = {}) {
   }
   const res = await fetch(`${BASE_URL}${path}`, init);
   const text = await res.text();
-  if (!res.ok) throw new Error(`${init.method} ${path}: HTTP ${res.status} ${text}`);
+  return { status: res.status, ok: res.ok, text };
+}
+
+async function api(path, opts = {}) {
+  const { status, ok, text } = await apiRaw(path, opts);
+  if (!ok) throw new Error(`${opts.method ?? (opts.form || opts.json ? 'POST' : 'GET')} ${path}: HTTP ${status} ${text}`);
   try {
     return JSON.parse(text);
   } catch {
@@ -101,7 +109,7 @@ async function register() {
 
   const prelogin = await api('/identity/accounts/prelogin', { json: { email } });
   assert.equal(prelogin.kdfIterations, KDF_ITERATIONS);
-  return masterPasswordHash;
+  return { masterPasswordHash, publicKey: publicKey.toString('base64') };
 }
 
 async function tokens(masterPasswordHash) {
@@ -296,20 +304,25 @@ async function testLocalWorker() {
         '--local-protocol', 'https', '--https-key-path', key, '--https-cert-path', cert],
       { cwd: ROOT, env: { ...process.env, CI: 'true' }, stdio: ['ignore', 'pipe', 'pipe'] },
     );
+    let workerOutput = '';
     await new Promise((resolve, reject) => {
-      let output = '';
       const onData = (data) => {
-        output += data;
-        if (output.includes('Ready on')) resolve();
+        workerOutput += data;
+        if (workerOutput.includes('Ready on')) resolve();
       };
       worker.stdout.on('data', onData);
       worker.stderr.on('data', onData);
       worker.on('exit', (code) => reject(new Error(`wrangler dev exited with ${code}:
-${output}`)));
+${workerOutput}`)));
     });
 
     const env = { ...process.env, VWCF_URL: `https://localhost:${LOCAL_PORT}`, NODE_EXTRA_CA_CERTS: cert };
-    execFileSync(process.execPath, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit' });
+    try {
+      execFileSync(process.execPath, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit' });
+    } catch (err) {
+      console.error('--- wrangler dev output ---\n' + workerOutput);
+      throw err;
+    }
   } finally {
     // wrangler runs workerd in a child process, stop both
     if (worker && process.platform === 'win32') execFileSync('taskkill', ['/pid', String(worker.pid), '/t', '/f'], { stdio: 'ignore' });
@@ -318,11 +331,226 @@ ${output}`)));
   }
 }
 
+async function accountManagement(initialPasswordHash, publicKey) {
+  const loginWith = async (pwdHash, deviceIdentifier = randomUUID()) => {
+    const res = await api('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: pwdHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier,
+        deviceName: 'e2e-acct',
+      },
+    });
+    return { token: res.access_token, deviceIdentifier };
+  };
+
+  step('account profile avatar, public key, verify-password, API key and devices');
+  let { token, deviceIdentifier } = await loginWith(initialPasswordHash);
+  const profile = await api('/api/accounts/profile', { token });
+
+  const badAvatar = await apiRaw('/api/accounts/avatar', { method: 'PUT', token, json: { avatarColor: '#123' } });
+  assert.equal(badAvatar.status, 400);
+  const avatarProfile = await api('/api/accounts/avatar', { method: 'PUT', token, json: { avatarColor: '#112233' } });
+  assert.equal(avatarProfile.avatarColor, '#112233');
+
+  const pubKeyRes = await api(`/api/users/${profile.id}/public-key`, { token });
+  assert.equal(pubKeyRes.publicKey, publicKey);
+
+  const badVerify = await apiRaw('/api/accounts/verify-password', { token, json: { masterPasswordHash: 'wrong' } });
+  assert.equal(badVerify.status, 400);
+  const verified = await api('/api/accounts/verify-password', { token, json: { masterPasswordHash: initialPasswordHash } });
+  assert.equal(verified.Object, 'masterPasswordPolicy');
+
+  const apiKey1 = await api('/api/accounts/api-key', { token, json: { masterPasswordHash: initialPasswordHash } });
+  assert.equal(apiKey1.apiKey.length, 30);
+  const apiKey1Again = await api('/api/accounts/api-key', { token, json: { masterPasswordHash: initialPasswordHash } });
+  assert.equal(apiKey1Again.apiKey, apiKey1.apiKey);
+  const apiKey2 = await api('/api/accounts/rotate-api-key', { token, json: { masterPasswordHash: initialPasswordHash } });
+  assert.equal(apiKey2.apiKey.length, 30);
+  assert.notEqual(apiKey2.apiKey, apiKey1.apiKey);
+
+  const devicesList = await api('/api/devices', { token });
+  assert.ok(devicesList.data.some((d) => d.identifier === deviceIdentifier));
+  const singleDevice = await api(`/api/devices/identifier/${deviceIdentifier}`, { token });
+  assert.equal(singleDevice.identifier, deviceIdentifier);
+  await api(`/api/devices/identifier/${deviceIdentifier}/token`, {
+    method: 'PUT',
+    token,
+    json: { pushToken: 'push-token-123' },
+  });
+  await api(`/api/devices/identifier/${deviceIdentifier}/clear-token`, { method: 'PUT' });
+
+  step('bulk import and vault purge');
+  await api('/api/ciphers/import', {
+    token,
+    json: {
+      folders: [{ name: '2.imp-folder-0' }, { name: '2.imp-folder-1' }],
+      ciphers: [
+        {
+          type: 2,
+          name: '2.imp-note-0',
+          notes: '2.note-0',
+          favorite: true,
+          encryptedFor: profile.id,
+          secureNote: { type: 0 },
+        },
+        {
+          type: 1,
+          name: '2.imp-login-1',
+          encryptedFor: profile.id,
+          login: { username: '2.u', password: '2.p' },
+        },
+      ],
+      folderRelationships: [
+        { key: 0, value: 0 },
+        { key: 1, value: 1 },
+      ],
+    },
+  });
+  const afterImport = await api('/api/sync', { token });
+  assert.equal(afterImport.folders.length, 2);
+  assert.equal(afterImport.ciphers.length, 2);
+  assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-note-0' && c.favorite && c.folderId));
+
+  const badPurge = await apiRaw('/api/ciphers/purge', { token, json: { masterPasswordHash: 'wrong' } });
+  assert.equal(badPurge.status, 400);
+  await api('/api/ciphers/purge', { token, json: { masterPasswordHash: initialPasswordHash } });
+  const afterPurge = await api('/api/sync', { token });
+  assert.equal(afterPurge.folders.length, 0);
+  assert.equal(afterPurge.ciphers.length, 0);
+
+  step('KDF change, password change, key rotation (stamp exception), security stamp and account deletion');
+  const newKdfIter = 650_000;
+  const kdfHash = Buffer.from(randomBytes(32)).toString('base64');
+  await api('/api/accounts/kdf', {
+    token,
+    json: {
+      masterPasswordHash: initialPasswordHash,
+      authenticationData: {
+        salt: email,
+        kdf: { kdfType: 0, iterations: newKdfIter },
+        masterPasswordAuthenticationHash: kdfHash,
+      },
+      unlockData: {
+        salt: email,
+        kdf: { kdfType: 0, iterations: newKdfIter },
+        masterKeyWrappedUserKey: '2.kdf-user-key',
+      },
+    },
+  });
+  const preloginAfterKdf = await api('/identity/accounts/prelogin', { json: { email } });
+  assert.equal(preloginAfterKdf.kdfIterations, newKdfIter);
+
+  ({ token } = await loginWith(kdfHash));
+  const rotFolder = await api('/api/folders', { token, json: { name: '2.rot-folder-old' } });
+  const rotCipher = await api('/api/ciphers', {
+    token,
+    json: {
+      type: 2,
+      name: '2.rot-cipher-old',
+      notes: '2.old-notes',
+      folderId: rotFolder.id,
+      encryptedFor: profile.id,
+      secureNote: { type: 0 },
+    },
+  });
+
+  const newPassHash = Buffer.from(randomBytes(32)).toString('base64');
+  await api('/api/accounts/password', {
+    token,
+    json: {
+      masterPasswordHash: kdfHash,
+      newMasterPasswordHash: newPassHash,
+      key: '2.new-pass-user-key',
+      masterPasswordHint: 'new hint',
+    },
+  });
+
+  // Immediately call rotate-user-account-keys with the SAME access token to verify stamp_exception works
+  const rotKeyHash = Buffer.from(randomBytes(32)).toString('base64');
+  await api('/api/accounts/key-management/rotate-user-account-keys', {
+    token,
+    json: {
+      oldMasterKeyAuthenticationHash: newPassHash,
+      accountUnlockData: {
+        emergencyAccessUnlockData: [],
+        organizationAccountRecoveryUnlockData: [],
+        masterPasswordUnlockData: {
+          kdfType: 0,
+          kdfIterations: newKdfIter,
+          email,
+          masterKeyAuthenticationHash: rotKeyHash,
+          masterKeyEncryptedUserKey: '2.rotated-user-key',
+        },
+      },
+      accountKeys: {
+        accountPublicKey: publicKey,
+        userKeyEncryptedAccountPrivateKey: '2.rotated-private-key',
+      },
+      accountData: {
+        folders: [{ id: rotFolder.id, name: '2.rot-folder-new' }],
+        ciphers: [
+          {
+            id: rotCipher.id,
+            type: 2,
+            name: '2.rot-cipher-new',
+            notes: '2.new-notes',
+            folderId: rotFolder.id,
+            encryptedFor: profile.id,
+            secureNote: { type: 0 },
+          },
+        ],
+        sends: [],
+      },
+    },
+  });
+
+  // Old JWT is now rejected after key rotation cleared stamp_exception
+  const staleProfile = await apiRaw('/api/accounts/profile', { token });
+  assert.equal(staleProfile.status, 401);
+
+  ({ token } = await loginWith(rotKeyHash));
+  const afterRotate = await api('/api/sync', { token });
+  assert.equal(afterRotate.profile.key, '2.rotated-user-key');
+  assert.equal(afterRotate.folders[0].name, '2.rot-folder-new');
+  assert.equal(afterRotate.ciphers[0].name, '2.rot-cipher-new');
+
+  // Security stamp deauthorizes sessions and deletes devices
+  await api('/api/accounts/security-stamp', { token, json: { masterPasswordHash: rotKeyHash } });
+  const afterStamp = await apiRaw('/api/accounts/profile', { token });
+  assert.equal(afterStamp.status, 401);
+
+  // Re-login and delete account
+  ({ token } = await loginWith(rotKeyHash));
+  const devicesAfterStamp = await api('/api/devices', { token });
+  assert.equal(devicesAfterStamp.data.length, 1);
+  await api('/api/accounts/delete', { token, json: { masterPasswordHash: rotKeyHash } });
+
+  const loginAfterDelete = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: rotKeyHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'e2e-deleted',
+    },
+  });
+  assert.equal(loginAfterDelete.status, 400);
+}
+
 if (BASE_URL) {
   console.log(`Testing ${BASE_URL}`);
-  const masterPasswordHash = await register();
+  const { masterPasswordHash, publicKey } = await register();
   await tokens(masterPasswordHash);
   cli();
+  await accountManagement(masterPasswordHash, publicKey);
   console.log('All checks passed');
 } else {
   await testLocalWorker();

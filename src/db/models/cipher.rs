@@ -5,9 +5,10 @@ use derive_more::{AsRef, Deref, Display, From};
 use serde_json::Value;
 
 use crate::{
+    CONFIG,
     api::{
         ApiResult, EmptyResult,
-        core::{CipherSyncData, CipherSyncType},
+        core::{CipherData, CipherSyncData, CipherSyncType},
     },
     db::{DbConn, MAX_IN_PARAMS, Query, first_row, id_to_sql, placeholders, rows, sqlite},
     error::MapResult,
@@ -386,6 +387,75 @@ impl Cipher {
         conn.batch(queries).await.map_res("Error saving cipher")
     }
 
+    pub fn validate_cipher_data(cipher_data: &[CipherData]) -> EmptyResult {
+        Self::validate_cipher_data_with_max_note_size(cipher_data, CONFIG._max_note_size())
+    }
+
+    fn validate_cipher_data_with_max_note_size(cipher_data: &[CipherData], max_note_size: usize) -> EmptyResult {
+        let mut validation_errors = serde_json::Map::new();
+        let max_note_size_msg =
+            format!("The field Notes exceeds the maximum encrypted value length of {max_note_size} characters.");
+        for (index, cipher) in cipher_data.iter().enumerate() {
+            // Validate the note size and if it is exceeded return a warning
+            if let Some(note) = &cipher.notes
+                && note.len() > max_note_size
+            {
+                validation_errors
+                    .insert(format!("Ciphers[{index}].Notes"), serde_json::to_value([&max_note_size_msg]).unwrap());
+            }
+
+            // Validate the password history if it contains `null` values and if so, return a warning
+            if let Some(Value::Array(password_history)) = &cipher.password_history {
+                for pwh in password_history {
+                    if let Value::Object(pwo) = pwh
+                        && pwo.get("password").is_some_and(|p| !p.is_string())
+                    {
+                        validation_errors.insert(
+                            format!("Ciphers[{index}].Notes"),
+                            serde_json::to_value([
+                                "The password history contains a `null` value. Only strings are allowed.",
+                            ])
+                            .unwrap(),
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !validation_errors.is_empty() {
+            let err_json = json!({
+                "message": "The model state is invalid.",
+                "validationErrors": validation_errors,
+                "object": "error"
+            });
+            err_json!(err_json, "Import validation errors")
+        }
+
+        Ok(())
+    }
+
+    pub fn save_with_user_state_queries<'a>(
+        &mut self,
+        user_uuid: &UserId,
+        folder_uuid: Option<&FolderId>,
+        favorite: Option<bool>,
+        archived_at: Option<NaiveDateTime>,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
+        let mut queries = Vec::with_capacity(5);
+        queries.push(self.save_query(conn));
+        queries.extend(self.move_to_folder_queries(folder_uuid, user_uuid, conn));
+        if let Some(status) = favorite {
+            queries.push(Favorite::set_favorite_query(status, &self.uuid, user_uuid, conn));
+        }
+        match archived_at {
+            Some(dt) => queries.push(Archive::save_query(user_uuid, &self.uuid, dt, conn)),
+            None => queries.push(Archive::delete_by_cipher_query(user_uuid, &self.uuid, conn)),
+        }
+        queries
+    }
+
     /// Saves the cipher along with its per-user folder, favorite, archive state, and a single
     /// user revision bump in one atomic D1 batch.
     pub async fn save_with_user_state(
@@ -398,16 +468,114 @@ impl Cipher {
     ) -> EmptyResult {
         let mut queries = Vec::with_capacity(6);
         queries.push(User::update_revision_query(user_uuid, conn));
-        queries.push(self.save_query(conn));
-        queries.extend(self.move_to_folder_queries(folder_uuid, user_uuid, conn));
-        if let Some(status) = favorite {
-            queries.push(Favorite::set_favorite_query(status, &self.uuid, user_uuid, conn));
-        }
-        match archived_at {
-            Some(dt) => queries.push(Archive::save_query(user_uuid, &self.uuid, dt, conn)),
-            None => queries.push(Archive::delete_by_cipher_query(user_uuid, &self.uuid, conn)),
-        }
+        queries.extend(self.save_with_user_state_queries(user_uuid, folder_uuid, favorite, archived_at, conn));
         conn.batch(queries).await.map_res("Error saving cipher")
+    }
+
+    /// Builds chunked multi-row INSERT queries for bulk cipher imports (staying under D1's 100-param limit).
+    pub fn insert_many_queries<'a>(
+        entries: &[(Self, Option<FolderId>, bool, Option<NaiveDateTime>)],
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
+        let mut queries = Vec::new();
+        // 14 params per cipher row -> 6 rows = 84 params <= 100
+        for chunk in entries.chunks(6) {
+            let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, key, atype, name,
+                    notes, fields, data, password_history, deleted_at, reprompt)
+                VALUES {values}"
+            ));
+            for (c, _, _, _) in chunk {
+                q = q
+                    .bind(&c.uuid)
+                    .bind(c.created_at)
+                    .bind(c.updated_at)
+                    .bind(&c.user_uuid)
+                    .bind(&c.organization_uuid)
+                    .bind(&c.key)
+                    .bind(c.atype)
+                    .bind(&c.name)
+                    .bind(&c.notes)
+                    .bind(&c.fields)
+                    .bind(&c.data)
+                    .bind(&c.password_history)
+                    .bind(c.deleted_at)
+                    .bind(c.reprompt);
+            }
+            queries.push(q);
+        }
+
+        // Folder mappings: 2 params/row -> 45 rows = 90 params
+        let folder_links: Vec<(&CipherId, &FolderId)> =
+            entries.iter().filter_map(|(c, f, _, _)| f.as_ref().map(|fid| (&c.uuid, fid))).collect();
+        for chunk in folder_links.chunks(45) {
+            let values = vec!["(?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES {values} ON CONFLICT DO NOTHING"
+            ));
+            for (cid, fid) in chunk {
+                q = q.bind(*cid).bind(*fid);
+            }
+            queries.push(q);
+        }
+
+        // Favorites: 2 params/row -> 45 rows = 90 params
+        let fav_ids: Vec<&CipherId> = entries.iter().filter_map(|(c, _, fav, _)| fav.then_some(&c.uuid)).collect();
+        for chunk in fav_ids.chunks(45) {
+            let values = vec!["(?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO favorites (user_uuid, cipher_uuid) VALUES {values} ON CONFLICT DO NOTHING"
+            ));
+            for cid in chunk {
+                q = q.bind(user_uuid).bind(*cid);
+            }
+            queries.push(q);
+        }
+
+        // Archives: 3 params/row -> 30 rows = 90 params
+        let archived: Vec<(&CipherId, NaiveDateTime)> =
+            entries.iter().filter_map(|(c, _, _, arch)| arch.map(|dt| (&c.uuid, dt))).collect();
+        for chunk in archived.chunks(30) {
+            let values = vec!["(?, ?, ?)"; chunk.len()].join(", ");
+            let mut q = conn.query(format!(
+                "INSERT INTO archives (user_uuid, cipher_uuid, archived_at) VALUES {values}
+                ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = excluded.archived_at"
+            ));
+            for (cid, dt) in chunk {
+                q = q.bind(user_uuid).bind(*cid).bind(*dt);
+            }
+            queries.push(q);
+        }
+
+        queries
+    }
+
+    /// Deletes all personal ciphers and folders for a user in a single atomic D1 batch.
+    pub async fn purge_personal_vault(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        conn.batch(vec![
+            conn.query(
+                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)",
+            )
+            .bind(user_uuid)
+            .bind(user_uuid),
+            conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(user_uuid),
+            conn.query("DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(user_uuid),
+            conn.query("DELETE FROM favorites WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(user_uuid)
+                .bind(user_uuid),
+            conn.query("DELETE FROM archives WHERE user_uuid = ? OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?)")
+                .bind(user_uuid)
+                .bind(user_uuid),
+            conn.query("DELETE FROM ciphers WHERE user_uuid = ?").bind(user_uuid),
+            conn.query("DELETE FROM folders WHERE user_uuid = ?").bind(user_uuid),
+            User::update_revision_query(user_uuid, conn),
+        ])
+        .await
+        .map_res("Error purging personal vault")
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
@@ -728,6 +896,10 @@ impl Cipher {
         Ok(ciphers)
     }
 
+    pub fn find_owned_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL").bind(user_uuid)
+    }
+
     pub fn find_by_user_visible_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("SELECT * FROM ciphers WHERE user_uuid = ?").bind(user_uuid)
     }
@@ -787,6 +959,22 @@ id_to_sql!(CipherId);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_cipher_data_rejects_null_password_history() {
+        let data: Vec<CipherData> = serde_json::from_value(json!([{
+            "type": 1,
+            "name": "2.login",
+            "encryptedFor": "user-1",
+            "login": {},
+            "passwordHistory": [{ "password": null, "lastUsedDate": "2026-01-01T00:00:00Z" }]
+        }]))
+        .unwrap();
+        let err = Cipher::validate_cipher_data_with_max_note_size(&data, 10_000).unwrap_err();
+        let body: Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(body["object"], "error");
+        assert!(body["validationErrors"]["Ciphers[0].Notes"].is_array());
+    }
 
     #[test]
     fn cipher_to_json_login_shape() {

@@ -4,7 +4,7 @@ mod ciphers;
 mod events;
 mod folders;
 
-pub use ciphers::{CipherSyncData, CipherSyncType};
+pub use ciphers::{CipherData, CipherSyncData, CipherSyncType};
 pub use events::{log_event, log_user_event};
 
 use std::sync::LazyLock;

@@ -56,23 +56,40 @@ impl Folder {
 
 /// Database methods
 impl Folder {
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = Utc::now().naive_utc();
+        conn.query(
+            "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4, name = ?5",
+        )
+        .bind(&self.uuid)
+        .bind(self.created_at)
+        .bind(self.updated_at)
+        .bind(&self.user_uuid)
+        .bind(&self.name)
+    }
 
-        conn.batch(vec![
-            User::update_revision_query(&self.user_uuid, conn),
-            conn.query(
-                "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)
-                ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4, name = ?5",
-            )
-            .bind(&self.uuid)
-            .bind(self.created_at)
-            .bind(self.updated_at)
-            .bind(&self.user_uuid)
-            .bind(&self.name),
-        ])
-        .await
-        .map_res("Error saving folder")
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        conn.batch(vec![User::update_revision_query(&self.user_uuid, conn), self.save_query(conn)])
+            .await
+            .map_res("Error saving folder")
+    }
+
+    /// Builds chunked multi-row INSERT queries for bulk folder creation (5 params/row, 18 rows/query <= 100 D1 limit).
+    pub fn insert_many_queries<'a>(folders: &[Self], conn: &'a DbConn) -> Vec<Query<'a>> {
+        folders
+            .chunks(18)
+            .map(|chunk| {
+                let values = vec!["(?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+                let mut q = conn.query(format!(
+                    "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES {values}"
+                ));
+                for f in chunk {
+                    q = q.bind(&f.uuid).bind(f.created_at).bind(f.updated_at).bind(&f.user_uuid).bind(&f.name);
+                }
+                q
+            })
+            .collect()
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
