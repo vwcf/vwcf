@@ -107,12 +107,14 @@ function syncToolchain() {
 async function pinWebVault(current) {
   const settings = readFileSync(join(CHECKOUT, 'docker', 'DockerSettings.yaml'), 'utf8');
   const version = settings.match(/^vault_version:\s*"([^"]+)"/m)[1];
-  if (current?.version === version) return current;
 
   const base = `https://github.com/${WEB_VAULT_REPO}/releases/download/${version}`;
   const archive = `vwcf_web_${version}.tar.gz`;
   const sums = (await download(`${base}/sha256sums.txt`)).toString('utf8');
   const listed = sums.match(new RegExp(`^([0-9a-f]{64})\\s+\\*?${archive.replace(/\./g, '\\.')}$`, 'm'))?.[1];
+  if (!listed) throw new Error(`${archive} is missing from sha256sums.txt`);
+  if (current?.version === version && current?.sha256 === listed) return current;
+
   const sha256 = createHash('sha256')
     .update(await download(`${base}/${archive}`))
     .digest('hex');

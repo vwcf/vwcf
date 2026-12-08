@@ -3,7 +3,7 @@
 // images under /vw_static and the security headers Vaultwarden sends.
 
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import Handlebars from 'handlebars';
 import * as sass from 'sass';
@@ -51,19 +51,21 @@ async function install() {
 
   // The archive contains a single `web-vault` folder. Extract with relative paths,
   // which both GNU tar and bsdtar (Windows) handle.
-  const extract = join(CACHE, 'web-vault-extract');
-  rmSync(extract, { recursive: true, force: true });
-  mkdirSync(extract);
-  run('tar', ['-xzf', join('..', name)], { cwd: extract });
+  rmSync(STAMP, { force: true });
+  const extract = mkdtempSync(join(CACHE, 'web-vault-extract-'));
+  try {
+    run('tar', ['-xzf', join('..', name)], { cwd: extract });
+    const extracted = join(extract, 'web-vault');
+    for (const file of walk(extracted)) {
+      // Source maps are not needed, and some are larger than an asset may be
+      if (file.endsWith('.map')) rmSync(file);
+      else if (statSync(file).size > MAX_ASSET_SIZE) throw new Error(`${file} is larger than 25 MiB`);
+    }
 
-  rmSync(TARGET, { recursive: true, force: true });
-  cpSync(join(extract, 'web-vault'), TARGET, { recursive: true });
-  rmSync(extract, { recursive: true, force: true });
-
-  for (const file of walk(TARGET)) {
-    // Source maps are not needed, and some are larger than an asset may be
-    if (file.endsWith('.map')) rmSync(file);
-    else if (statSync(file).size > MAX_ASSET_SIZE) throw new Error(`${file} is larger than 25 MiB`);
+    rmSync(TARGET, { recursive: true, force: true });
+    cpSync(extracted, TARGET, { recursive: true });
+  } finally {
+    rmSync(extract, { recursive: true, force: true });
   }
   writeFileSync(STAMP, JSON.stringify({ version, sha256: webVault.sha256 }));
 }
