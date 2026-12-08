@@ -24,20 +24,42 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
 
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
       - uses: knope-dev/action@19617851f9f13ab2f27a05989c55efb18aca3675 # v2.1.2
         with:
           version: 0.24.0
 
-      - name: Prepare release PR
+      - name: Prepare release
         run: knope prepare-release --verbose
-        env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
         continue-on-error: true
+
+      - name: Extract release metadata
+        id: meta
+        run: |
+          if git diff HEAD --quiet Cargo.toml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            echo "This PR was created by Knope. Merging it will create a new release."
+            awk '/^## /{if (n++) exit; next} n {print}' CHANGELOG.md
+          } > "$RUNNER_TEMP/release-body.md"
+
+      - name: Create release PR
+        if: steps.meta.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8
+        with:
+          # Pull requests opened with the default token don't run CI. A GitHub App
+          # token in this secret makes them run it (PATs can't bot-sign commits).
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+          branch: chore/release
+          sign-commits: true
+          commit-message: "chore: prepare release ${{ steps.meta.outputs.version }}"
+          title: "chore: prepare release ${{ steps.meta.outputs.version }}"
+          body-path: ${{ runner.temp }}/release-body.md
+          delete-branch: true
 
   release:
     if: >-
