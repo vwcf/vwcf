@@ -11,7 +11,7 @@
   "assets": {
     "directory": "web-vault",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/api/*", "/identity/*", "/icons/*", "/notifications/*", "/alive", "/app-id.json", "/.well-known/*"]
+    "run_worker_first": ["/", "/api/*", "/identity/*", "/icons/*", "/notifications/*", "/attachments/*", "/alive", "/app-id.json", "/.well-known/*"]
   },
   "d1_databases": [
     {
@@ -20,6 +20,14 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Optional: uncomment to enable file attachments and file Sends on Cloudflare R2
+  // (requires R2 enabled in the Cloudflare dashboard; text Sends work without R2).
+  // "r2_buckets": [
+  //   {
+  //     "binding": "STORAGE",
+  //     "bucket_name": "vwcf"
+  //   }
+  // ],
   "durable_objects": {
     "bindings": [
       {
@@ -34,6 +42,10 @@
       "new_sqlite_classes": ["NotificationHub"]
     }
   ],
+  "triggers": {
+    // Purge Sends past their deletion date every hour
+    "crons": ["0 * * * *"]
+  },
   "ratelimits": [
     // Same limits as Vaultwarden's defaults, per client IP
     { "name": "LOGIN_RATELIMIT", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Router,
@@ -14,6 +14,7 @@ use crate::{
     api::{
         ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData,
         core::{
+            SendData,
             ciphers::{CipherData, apply_cipher_data},
             log_user_event,
         },
@@ -24,12 +25,13 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Cipher, CipherId, Device, DeviceId, EventType, Folder, FolderId, Invitation, KeyId, User, UserId,
-            UserKdfType,
+            Attachment, Cipher, CipherId, Device, DeviceId, EventType, Folder, FolderId, Invitation, KeyId,
+            Send as DbSend, SendId, User, UserId, UserKdfType,
         },
         rows,
     },
     error::MapResult,
+    storage,
     util::{deser_opt_nonempty_str, format_date, get_uuid, header_str},
 };
 
@@ -621,13 +623,14 @@ struct RotateAccountData {
     ciphers: Vec<CipherData>,
     folders: Vec<UpdateFolderData>,
     #[serde(default)]
-    sends: Vec<Value>,
+    sends: Vec<SendData>,
 }
 
 fn validate_keydata(
     data: &KeyData,
     existing_ciphers: &[Cipher],
     existing_folders: &[Folder],
+    existing_sends: &[DbSend],
     user: &User,
 ) -> EmptyResult {
     let mp = &data.account_unlock_data.master_password_unlock_data;
@@ -689,15 +692,27 @@ fn validate_keydata(
         err!("All existing folders must be included in the rotation")
     }
 
-    // Emergency access, organizations, and sends are not ported yet, so none exist.
+    // Emergency access and organizations are not ported yet, so none exist.
     if !data.account_unlock_data.emergency_access_unlock_data.is_empty() {
         err!("Emergency access doesn't exist or is not owned by the user")
     }
     if !data.account_unlock_data.organization_account_recovery_unlock_data.is_empty() {
         err!("Reset password doesn't exist")
     }
-    if !data.account_data.sends.is_empty() {
-        err!("Send doesn't exist")
+
+    // Check that we're correctly rotating all the user's sends without duplicates
+    let existing_send_ids = existing_sends.iter().map(|s| &s.uuid).collect::<HashSet<&SendId>>();
+    let mut provided_send_ids = HashSet::new();
+    for send in &data.account_data.sends {
+        let Some(id) = send.id.as_ref() else {
+            err!("Send doesn't exist")
+        };
+        if !provided_send_ids.insert(id) {
+            err!("Duplicate send in key rotation")
+        }
+    }
+    if !provided_send_ids.is_superset(&existing_send_ids) {
+        err!("All existing sends must be included in the rotation")
     }
 
     Ok(())
@@ -718,13 +733,21 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         .batch_results(vec![
             Cipher::find_owned_by_user_query(user_id, &conn),
             Folder::find_by_user_query(user_id, &conn),
+            DbSend::find_by_user_query(user_id, &conn),
+            Attachment::find_all_by_user_query(user_id, &conn),
         ])
         .await
         .map_res("Error loading account data for key rotation")?;
     let mut existing_ciphers = rows::<Cipher>(&results[0])?;
     let mut existing_folders = rows::<Folder>(&results[1])?;
+    let mut existing_sends = rows::<DbSend>(&results[2])?;
+    let existing_attachments_vec = rows::<Attachment>(&results[3])?;
+    let existing_attachment_ids: HashSet<String> =
+        existing_attachments_vec.iter().map(|a| a.id.to_lowercase()).collect();
+    let mut existing_attachments: HashMap<(CipherId, String), Attachment> =
+        existing_attachments_vec.into_iter().map(|a| ((a.cipher_uuid.clone(), a.id.to_lowercase()), a)).collect();
 
-    validate_keydata(&data, &existing_ciphers, &existing_folders, &headers.user)?;
+    validate_keydata(&data, &existing_ciphers, &existing_folders, &existing_sends, &headers.user)?;
 
     let valid_folder_ids: HashSet<FolderId> = existing_folders.iter().map(|f| f.uuid.clone()).collect();
 
@@ -743,7 +766,19 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         }
     }
 
+    let mut updated_sends = Vec::with_capacity(data.account_data.sends.len());
+    for send_data in data.account_data.sends {
+        let Some(pos) = send_data.id.as_ref().and_then(|id| existing_sends.iter().position(|s| &s.uuid == id)) else {
+            err!("Send doesn't exist")
+        };
+        let mut saved_send = existing_sends.swap_remove(pos);
+        // Like upstream, only the key changes on rotation
+        saved_send.akey = send_data.key;
+        updated_sends.push(saved_send);
+    }
+
     let mut updated_ciphers = Vec::with_capacity(data.account_data.ciphers.len());
+    let mut updated_attachments = Vec::new();
     for cipher_data in data.account_data.ciphers {
         if cipher_data.organization_id.is_none() {
             let Some(pos) = cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter().position(|c| &c.uuid == id))
@@ -752,6 +787,24 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
             };
             let mut saved_cipher = existing_ciphers.swap_remove(pos);
             let state = apply_cipher_data(&mut saved_cipher, cipher_data, user_id, false, Some(&valid_folder_ids))?;
+            if let Some(attachments) = state.attachments2 {
+                for (id, att_data) in attachments {
+                    let lower_id = id.to_lowercase();
+                    let Some(mut saved_att) =
+                        existing_attachments.remove(&(saved_cipher.uuid.clone(), lower_id.clone()))
+                    else {
+                        if existing_attachment_ids.contains(&lower_id) {
+                            warn!("Attachment is not owned by the cipher");
+                            break;
+                        }
+                        warn!("Attachment {} doesn't exist", id.escape_debug());
+                        continue;
+                    };
+                    saved_att.akey = Some(att_data.key);
+                    saved_att.file_name = att_data.file_name;
+                    updated_attachments.push(saved_att);
+                }
+            }
             updated_ciphers.push((saved_cipher, state.folder_id, state.favorite, state.archive));
         }
     }
@@ -786,6 +839,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     let mut queries = Vec::new();
     queries.extend(Folder::upsert_many_queries(&mut updated_folders, &conn));
+    queries.extend(DbSend::rotate_keys_queries(&mut updated_sends, &conn));
+    queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &conn));
     queries.extend(Cipher::upsert_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
     queries.extend(Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?);
     queries.push(user.save_query(&conn)?);
@@ -891,19 +946,41 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 
     data.validate(&user, true, &conn).await?;
 
-    // Capture active push UUIDs atomically in the same batch right before deleting the user/devices.
-    let mut queries = Vec::with_capacity(21);
-    if CONFIG.push_enabled() {
+    // Capture active push UUIDs and stored R2 keys atomically in the same batch right before deleting rows.
+    let capture_push = CONFIG.push_enabled();
+    let capture_r2 = storage::is_configured();
+    let mut queries = Vec::with_capacity(23);
+    let push_idx = capture_push.then(|| {
         queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
-    }
+        queries.len() - 1
+    });
+    let r2_indices = capture_r2.then(|| {
+        let att_idx = queries.len();
+        queries.push(Attachment::find_keys_by_personal_user_query(&user.uuid, &conn));
+        let send_idx = queries.len();
+        queries.push(DbSend::find_file_sends_by_user_query(&user.uuid, &conn));
+        (att_idx, send_idx)
+    });
     queries.extend(user.delete_queries(&conn));
 
     let results = conn.batch_results(queries).await.map_res("Error deleting user")?;
-    let push_ids = if CONFIG.push_enabled() {
-        Device::push_uuids_from_result(&results[0])?
-    } else {
-        Vec::new()
+    let push_ids = match push_idx {
+        Some(idx) => Device::push_uuids_from_result(&results[idx])?,
+        None => Vec::new(),
     };
+    if let Some((att_idx, send_idx)) = r2_indices {
+        let mut r2_keys = Attachment::keys_from_result(&results[att_idx])?;
+        let (send_keys, send_prefixes) = DbSend::storage_cleanup_from_result(&results[send_idx])?;
+        r2_keys.extend(send_keys);
+        if let Err(e) = storage::delete_keys(&r2_keys).await {
+            warn!("Error deleting R2 files after account deletion: {e:?}");
+        }
+        for prefix in send_prefixes {
+            if let Err(e) = storage::delete_prefix(&prefix).await {
+                warn!("Error deleting R2 send prefix '{prefix}' after account deletion: {e:?}");
+            }
+        }
+    }
 
     nt.send_logout_and_unregister(&user, None, push_ids).await;
     Ok(())

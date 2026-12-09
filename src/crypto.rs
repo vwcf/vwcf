@@ -5,7 +5,7 @@
 // runtime limits to 100,000 iterations. Higher counts use a pure Rust implementation,
 // which needs far more CPU time than the Workers Free plan allows.
 //
-use data_encoding::Encoding;
+use data_encoding::{Encoding, HEXLOWER};
 
 use crate::error::Error;
 
@@ -74,6 +74,20 @@ pub fn get_random_string_alphanum(length: usize) -> String {
         }
     }
     out
+}
+
+pub fn generate_id<const N: usize>() -> String {
+    encode_random_bytes::<N>(&HEXLOWER)
+}
+
+pub fn generate_send_file_id() -> String {
+    // Send File IDs are globally scoped, so make them longer to avoid collisions.
+    generate_id::<32>() // 256 bits
+}
+
+pub fn generate_attachment_id() -> crate::db::models::AttachmentId {
+    // Attachment IDs are scoped to a cipher, so they can be smaller.
+    crate::db::models::AttachmentId::from(generate_id::<10>()) // 80 bits
 }
 
 pub fn generate_api_key() -> String {
@@ -162,14 +176,22 @@ mod tests {
         assert!(key.bytes().all(|b| b.is_ascii_alphanumeric()));
     }
 
+    #[test]
+    fn generate_attachment_and_send_file_ids_are_lowercase_hex() {
+        let att_id = generate_attachment_id();
+        assert_eq!(att_id.len(), 20);
+        assert!(att_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let send_file_id = generate_send_file_id();
+        assert_eq!(send_file_id.len(), 64);
+        assert!(send_file_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    }
+
     // RFC 7914, section 11
     #[test]
     fn pbkdf2_matches_known_vector() {
         let hash = pollster::block_on(hash_password(b"passwd", b"salt", 1)).unwrap();
-        assert_eq!(
-            data_encoding::HEXLOWER.encode(&hash),
-            "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
-        );
+        assert_eq!(HEXLOWER.encode(&hash), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
         assert!(pollster::block_on(verify_password_hash(b"passwd", b"salt", &hash, 1)));
         assert!(!pollster::block_on(verify_password_hash(b"wrong", b"salt", &hash, 1)));
     }

@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, execSync, spawn } from 'node:child_process';
 import {
   createCipheriv,
+  createHash,
   createHmac,
   generateKeyPairSync,
   pbkdf2Sync,
@@ -20,7 +21,7 @@ import {
   randomUUID,
 } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +29,10 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BASE_URL = process.env.VWCF_URL?.replace(/\/$/, '');
 const PUSH_MOCK_URL = process.env.VWCF_PUSH_MOCK_URL?.replace(/\/$/, '');
+const HAS_R2 = process.env.VWCF_HAS_R2 === '1';
+const TEST_SCHEDULED = process.env.VWCF_TEST_SCHEDULED === '1';
+const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
+const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
 const PUSH_INSTALL_ID = 'e2e-install-id';
 const PUSH_INSTALL_KEY = 'e2e-install-key';
 const LOCAL_PORT = 8788;
@@ -36,6 +41,61 @@ const KDF_ITERATIONS = 600_000;
 
 const email = `e2e-${randomUUID()}@example.com`;
 const password = `Password-${randomUUID()}`;
+
+function buildMultipart(parts) {
+  const boundary = `----vwcfE2e${randomBytes(12).toString('hex')}`;
+  const chunks = [];
+  for (const part of parts) {
+    let disp = `form-data; name="${part.name}"`;
+    if (part.filename !== undefined) disp += `; filename="${part.filename}"`;
+    let header = `--${boundary}\r\nContent-Disposition: ${disp}\r\n`;
+    if (part.contentType) header += `Content-Type: ${part.contentType}\r\n`;
+    header += '\r\n';
+    chunks.push(Buffer.from(header, 'utf8'));
+    chunks.push(Buffer.isBuffer(part.value) ? part.value : Buffer.from(String(part.value), 'utf8'));
+    chunks.push(Buffer.from('\r\n', 'utf8'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return {
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    body: Buffer.concat(chunks),
+  };
+}
+
+async function apiMultipartRaw(path, { parts, token, headers = {} }) {
+  const { contentType, body } = buildMultipart(parts);
+  const init = {
+    method: 'POST',
+    headers: { connection: 'close', 'content-type': contentType, ...headers },
+    body,
+  };
+  if (token) init.headers.authorization = `Bearer ${token}`;
+  const res = await fetch(`${BASE_URL}${path}`, init);
+  const text = await res.text();
+  return { status: res.status, ok: res.ok, text };
+}
+
+async function apiMultipart(path, opts) {
+  const { status, ok, text } = await apiMultipartRaw(path, opts);
+  if (!ok) throw new Error(`POST (multipart) ${path}: HTTP ${status} ${text}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+async function fetchBytes(url, method = 'GET') {
+  const res = await fetch(url, { method, headers: { connection: 'close' } });
+  const buf = Buffer.from(await res.arrayBuffer());
+  return {
+    status: res.status,
+    ok: res.ok,
+    buf,
+    contentType: res.headers.get('content-type'),
+    contentLength: res.headers.get('content-length'),
+  };
+}
 
 async function apiRaw(path, { method, form, json, token, headers = {} } = {}) {
   const init = {
@@ -211,9 +271,498 @@ async function tokens(masterPasswordHash) {
   assert.equal(afterBulk.ciphers.length, 0);
   assert.equal(afterBulk.folders.length, 0);
 
+  await attachmentsAndSends(refreshed.access_token, profile.id);
   await liveSync(refreshed.access_token, profile.id, deviceIdentifier);
   if (PUSH_MOCK_URL) {
     await pushRelay(masterPasswordHash, profile.id, refreshed.access_token, deviceIdentifier);
+  }
+}
+
+async function attachmentsAndSends(token, profileId) {
+  const futureIso = (ms) => new Date(Date.now() + ms).toISOString();
+
+  step('Text Sends: create, password auth, access limit, edit, remove-password and delete');
+  const farFuture = await apiRaw('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.too-far',
+      key: '2.send-key',
+      deletionDate: futureIso(40 * 86_400_000),
+      disabled: false,
+      text: { text: '2.secret', hidden: false },
+    },
+  });
+  assert.equal(farFuture.status, 400);
+
+  const fileOnTextEndpoint = await apiRaw('/api/sends', {
+    token,
+    json: {
+      type: 1,
+      name: '2.wrong-endpoint',
+      key: '2.send-key',
+      deletionDate: futureIso(86_400_000),
+      disabled: false,
+      file: { fileName: '2.file' },
+    },
+  });
+  assert.equal(fileOnTextEndpoint.status, 400);
+
+  const sendPasswordHash = Buffer.from(randomBytes(32)).toString('base64');
+  const textSend = await api('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.text-send-name',
+      notes: '2.text-send-notes',
+      key: '2.text-send-key',
+      password: sendPasswordHash,
+      maxAccessCount: 2,
+      deletionDate: futureIso(7 * 86_400_000),
+      disabled: false,
+      hideEmail: false,
+      text: { text: '2.secret-body', hidden: true, response: 'strip-me' },
+    },
+  });
+  assert.equal(textSend.object, 'send');
+  assert.equal(textSend.type, 0);
+  assert.equal(textSend.authType, 1);
+  assert.equal(textSend.hideEmail, false);
+  assert.equal(textSend.text.text, '2.secret-body');
+  assert.equal(textSend.text.response, undefined);
+  assert.ok(textSend.accessId);
+
+  const sendsList = await api('/api/sends', { token });
+  assert.ok(sendsList.data.some((s) => s.id === textSend.id));
+  const fetchedSend = await api(`/api/sends/${textSend.id}`, { token });
+  assert.equal(fetchedSend.id, textSend.id);
+  const syncWithSend = await api('/api/sync', { token });
+  assert.ok(syncWithSend.sends.some((s) => s.id === textSend.id));
+
+  // Missing password -> 400 password_hash_b64_required
+  const missingPw = await apiRaw('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: textSend.accessId },
+  });
+  assert.equal(missingPw.status, 400);
+  assert.equal(JSON.parse(missingPw.text).send_access_error_type, 'password_hash_b64_required');
+
+  // Wrong password -> 404 password_hash_b64_invalid
+  const wrongPw = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'send_access',
+      client_id: 'web',
+      send_id: textSend.accessId,
+      password_hash_b64: 'wrong-password-hash',
+    },
+  });
+  assert.equal(wrongPw.status, 404);
+  assert.equal(JSON.parse(wrongPw.text).send_access_error_type, 'password_hash_b64_invalid');
+
+  // Correct password -> access #1 succeeds and reveals creator email
+  const sendToken1 = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'send_access',
+      client_id: 'web',
+      send_id: textSend.accessId,
+      password_hash_b64: sendPasswordHash,
+    },
+  });
+  assert.equal(sendToken1.scope, 'api.send.access');
+  const access1 = await api('/api/sends/access', { method: 'POST', token: sendToken1.access_token });
+  assert.equal(access1.object, 'send-access');
+  assert.equal(access1.creatorIdentifier, email);
+  assert.equal(access1.text.text, '2.secret-body');
+
+  // Remove password and hide creator email
+  const noPwSend = await api(`/api/sends/${textSend.id}/remove-password`, { method: 'PUT', token });
+  assert.equal(noPwSend.authType, 2);
+  assert.equal(noPwSend.password, null);
+  assert.equal(noPwSend.accessCount, 1);
+
+  const editedSend = await api(`/api/sends/${textSend.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      type: 0,
+      name: '2.text-send-edited',
+      key: '2.text-send-key',
+      maxAccessCount: 2,
+      deletionDate: futureIso(7 * 86_400_000),
+      disabled: false,
+      hideEmail: true,
+      text: { text: '2.secret-body-2', hidden: false },
+    },
+  });
+  assert.equal(editedSend.name, '2.text-send-edited');
+  assert.equal(editedSend.hideEmail, true);
+
+  // Access #2 without password succeeds and hides creator email
+  const sendToken2 = await api('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: textSend.accessId },
+  });
+  const access2 = await api('/api/sends/access', { method: 'POST', token: sendToken2.access_token });
+  assert.equal(access2.creatorIdentifier, null);
+  assert.equal(access2.text.text, '2.secret-body-2');
+
+  // Access #3 exceeds maxAccessCount (2) -> 404 on both /sends/access and new token grant
+  const access3 = await apiRaw('/api/sends/access', { method: 'POST', token: sendToken2.access_token });
+  assert.equal(access3.status, 404);
+  const tokenAfterMax = await apiRaw('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: textSend.accessId },
+  });
+  assert.equal(tokenAfterMax.status, 404);
+  assert.equal(JSON.parse(tokenAfterMax.text).send_access_error_type, 'send_id_invalid');
+
+  await api(`/api/sends/${textSend.id}`, { method: 'DELETE', token });
+  assert.equal((await apiRaw(`/api/sends/${textSend.id}`, { token })).status, 400);
+
+  // Disabled and expired Sends are rejected by both send_access grant and /api/sends/access
+  const stateSend = await api('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.state-send',
+      key: '2.state-key',
+      deletionDate: futureIso(86_400_000),
+      disabled: false,
+      text: { text: '2.state-body', hidden: false },
+    },
+  });
+  const stateTok = await api('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: stateSend.accessId },
+  });
+  await api(`/api/sends/${stateSend.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      type: 0,
+      name: '2.state-send',
+      key: '2.state-key',
+      deletionDate: futureIso(86_400_000),
+      disabled: true,
+      text: { text: '2.state-body', hidden: false },
+    },
+  });
+  assert.equal((await apiRaw('/api/sends/access', { method: 'POST', token: stateTok.access_token })).status, 404);
+  assert.equal(
+    (await apiRaw('/identity/connect/token', {
+      form: { grant_type: 'send_access', client_id: 'web', send_id: stateSend.accessId },
+    })).status,
+    404,
+  );
+  await api(`/api/sends/${stateSend.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      type: 0,
+      name: '2.state-send',
+      key: '2.state-key',
+      expirationDate: futureIso(-60_000),
+      deletionDate: futureIso(86_400_000),
+      disabled: false,
+      text: { text: '2.state-body', hidden: false },
+    },
+  });
+  assert.equal((await apiRaw('/api/sends/access', { method: 'POST', token: stateTok.access_token })).status, 404);
+  await api(`/api/sends/${stateSend.id}`, { method: 'DELETE', token });
+
+  if (!HAS_R2) return;
+
+  step('Attachments (v2, legacy, download, size validation and R2 cleanup)');
+  const cipher = await api('/api/ciphers', {
+    token,
+    json: {
+      type: 2,
+      name: '2.att-cipher',
+      notes: '2.att-notes',
+      encryptedFor: profileId,
+      secureNote: { type: 0 },
+    },
+  });
+
+  // Include base64 `/` characters in the encrypted filename to verify multer preserves raw names
+  const attPayload = randomBytes(4096);
+  const rawAttName = '2.abc/def+ghi==|encrypted/name==';
+  const v2Init = await api(`/api/ciphers/${cipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.att-key-v2', fileName: rawAttName, fileSize: attPayload.length },
+  });
+  assert.equal(v2Init.object, 'attachment-fileUpload');
+  assert.equal(v2Init.fileUploadType, 0);
+  assert.ok(v2Init.attachmentId && v2Init.url === `/ciphers/${cipher.id}/attachment/${v2Init.attachmentId}`);
+
+  await apiMultipart(`/api${v2Init.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawAttName, contentType: 'application/octet-stream', value: attPayload }],
+  });
+
+  const attMeta = await api(`/api/ciphers/${cipher.id}/attachment/${v2Init.attachmentId}`, { token });
+  assert.equal(attMeta.id, v2Init.attachmentId);
+  assert.equal(attMeta.fileName, rawAttName);
+  assert.equal(attMeta.size, String(attPayload.length));
+  assert.equal(attMeta.key, '2.att-key-v2');
+  assert.ok(attMeta.url.includes(`/attachments/${cipher.id}/${v2Init.attachmentId}?token=`));
+
+  const downloadedAtt = await fetchBytes(attMeta.url);
+  assert.equal(downloadedAtt.status, 200);
+  assert.deepEqual(downloadedAtt.buf, attPayload);
+
+  // HEAD on attachment download returns headers with an empty body
+  const headAtt = await fetchBytes(attMeta.url, 'HEAD');
+  assert.equal(headAtt.status, 200);
+  assert.equal(headAtt.buf.length, 0);
+  assert.equal(headAtt.contentLength, String(attPayload.length));
+
+  // Missing or tampered download token is rejected with 404
+  assert.equal((await fetchBytes(`${BASE_URL}/attachments/${cipher.id}/${v2Init.attachmentId}`)).status, 404);
+  const badAttDownload = await fetchBytes(`${BASE_URL}/attachments/${cipher.id}/${v2Init.attachmentId}?token=invalid`);
+  assert.equal(badAttDownload.status, 404);
+
+  // Unauthenticated multipart route returns 401 even without Content-Type
+  assert.equal((await apiRaw(`/api/ciphers/${cipher.id}/attachment`, { method: 'POST' })).status, 401);
+
+  // Oversized "key" field (>32 KiB FORM_LIMIT) is rejected by multer constraints
+  const oversizedKey = await apiMultipartRaw(`/api/ciphers/${cipher.id}/attachment`, {
+    token,
+    parts: [
+      { name: 'key', value: 'k'.repeat(40 * 1024) },
+      { name: 'data', filename: '2.small', value: Buffer.from('x') },
+    ],
+  });
+  assert.equal(oversizedKey.status, 400);
+
+  // Sync and single cipher GET include the attachment
+  const cipherWithAtt = await api(`/api/ciphers/${cipher.id}`, { token });
+  assert.equal(cipherWithAtt.attachments.length, 1);
+  assert.equal(cipherWithAtt.attachments[0].id, v2Init.attachmentId);
+
+  // v2 size mismatch (>1 MiB over declared) fails with 400 and cleans up the DB record
+  const badInit = await api(`/api/ciphers/${cipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.att-key-bad', fileName: '2.mismatch', fileSize: 10 },
+  });
+  const mismatchRes = await apiMultipartRaw(`/api${badInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: '2.mismatch', value: randomBytes(1024 * 1024 + 64) }],
+  });
+  assert.equal(mismatchRes.status, 400);
+  assert.equal((await apiRaw(`/api/ciphers/${cipher.id}/attachment/${badInit.attachmentId}`, { token })).status, 400);
+
+  // Legacy attachment upload (POST /api/ciphers/{id}/attachment)
+  const legacyPayload = randomBytes(1024);
+  const legacyName = '2.legacy/slash+file==|mac';
+  const afterLegacy = await apiMultipart(`/api/ciphers/${cipher.id}/attachment`, {
+    token,
+    parts: [
+      { name: 'key', value: '2.legacy-key' },
+      { name: 'data', filename: legacyName, contentType: 'application/octet-stream', value: legacyPayload },
+    ],
+  });
+  const legacyAtt = afterLegacy.attachments.find((a) => a.fileName === legacyName);
+  assert.ok(legacyAtt);
+  const legacyDownload = await fetchBytes(legacyAtt.url);
+  assert.equal(legacyDownload.status, 200);
+  assert.deepEqual(legacyDownload.buf, legacyPayload);
+
+  // Deleting an attachment removes both DB record and R2 object
+  const delAttRes = await api(`/api/ciphers/${cipher.id}/attachment/${legacyAtt.id}`, { method: 'DELETE', token });
+  assert.equal(delAttRes.cipher.attachments.length, 1);
+  assert.equal((await fetchBytes(legacyAtt.url)).status, 404);
+
+  // >5 MiB attachment exercises the streaming R2 multipart upload and zero-copy streaming download paths
+  const largePayload = randomBytes(5 * 1024 * 1024 + 128 * 1024);
+  const largeSha256 = createHash('sha256').update(largePayload).digest('hex');
+  const largeInit = await api(`/api/ciphers/${cipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.large-key', fileName: '2.large/file.bin', fileSize: largePayload.length },
+  });
+  await apiMultipart(`/api${largeInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: '2.large/file.bin', contentType: 'application/octet-stream', value: largePayload }],
+  });
+  const largeMeta = await api(`/api/ciphers/${cipher.id}/attachment/${largeInit.attachmentId}`, { token });
+  const largeDl = await fetchBytes(largeMeta.url);
+  assert.equal(largeDl.status, 200);
+  assert.equal(largeDl.buf.length, largePayload.length);
+  assert.equal(createHash('sha256').update(largeDl.buf).digest('hex'), largeSha256);
+
+  if (TEST_LIMITS) {
+    // Local Worker sets USER_ATTACHMENT_LIMIT=6144 KiB; 5.125 MiB + 4 KiB used, so +2 MiB exceeds it
+    const overAttLimit = await apiRaw(`/api/ciphers/${cipher.id}/attachment/v2`, {
+      token,
+      json: { key: '2.over', fileName: '2.over', fileSize: 2 * 1024 * 1024 },
+    });
+    assert.equal(overAttLimit.status, 400);
+    assert.match(overAttLimit.text, /storage limit/i);
+  }
+
+  // Deleting the cipher removes remaining attachment blobs from R2
+  await api(`/api/ciphers/${cipher.id}`, { method: 'DELETE', token });
+  assert.equal((await fetchBytes(attMeta.url)).status, 404);
+  assert.equal((await fetchBytes(largeMeta.url)).status, 404);
+
+  // 0-byte attachment upload + bulk hard delete (DELETE /api/ciphers) R2 cleanup
+  const bulkCipher = await api('/api/ciphers', {
+    token,
+    json: { type: 2, name: '2.bulk-att-cipher', encryptedFor: profileId, secureNote: { type: 0 } },
+  });
+  const emptyInit = await api(`/api/ciphers/${bulkCipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.empty-key', fileName: '2.empty', fileSize: 0 },
+  });
+  await apiMultipart(`/api${emptyInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: '2.empty', value: Buffer.alloc(0) }],
+  });
+  const emptyMeta = await api(`/api/ciphers/${bulkCipher.id}/attachment/${emptyInit.attachmentId}`, { token });
+  const emptyDl = await fetchBytes(emptyMeta.url);
+  assert.equal(emptyDl.status, 200);
+  assert.equal(emptyDl.buf.length, 0);
+  await api('/api/ciphers', { method: 'DELETE', token, json: { ids: [bulkCipher.id] } });
+  assert.equal((await fetchBytes(emptyMeta.url)).status, 404);
+
+  step('File Sends (v2 upload, raw slash filename, signed R2 download, access limit and cleanup)');
+  const sendFilePayload = randomBytes(8192);
+  const rawSendFileName = '2.send/iv+slash==|ct/name==';
+  const fileSendInit = await api('/api/sends/file/v2', {
+    token,
+    json: {
+      type: 1,
+      name: '2.file-send',
+      key: '2.file-send-key',
+      maxAccessCount: 1,
+      deletionDate: futureIso(7 * 86_400_000),
+      disabled: false,
+      file: { fileName: rawSendFileName },
+      fileLength: sendFilePayload.length,
+    },
+  });
+  assert.equal(fileSendInit.object, 'send-fileUpload');
+  assert.equal(fileSendInit.fileUploadType, 0);
+  const fileSend = fileSendInit.sendResponse;
+  const fileId = fileSend.file.id;
+  assert.ok(fileId && fileSendInit.url === `/sends/${fileSend.id}/file/${fileId}`);
+
+  // Mismatched filename and mismatched size are rejected
+  const wrongNameUpload = await apiMultipartRaw(`/api${fileSendInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: '2.wrong-name', value: sendFilePayload }],
+  });
+  assert.equal(wrongNameUpload.status, 400);
+  const wrongSizeUpload = await apiMultipartRaw(`/api${fileSendInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawSendFileName, value: sendFilePayload.subarray(0, 100) }],
+  });
+  assert.equal(wrongSizeUpload.status, 400);
+
+  // Exact match upload succeeds, and a second upload cannot overwrite the write-once File Send blob
+  await apiMultipart(`/api${fileSendInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawSendFileName, contentType: 'application/octet-stream', value: sendFilePayload }],
+  });
+  const overwriteRes = await apiMultipartRaw(`/api${fileSendInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawSendFileName, value: randomBytes(sendFilePayload.length) }],
+  });
+  assert.equal(overwriteRes.status, 400);
+
+  if (TEST_LIMITS) {
+    // Local Worker sets USER_SEND_LIMIT=1024 KiB; declaring a 2 MiB File Send is rejected
+    const overSendLimit = await apiRaw('/api/sends/file/v2', {
+      token,
+      json: {
+        type: 1,
+        name: '2.over-send',
+        key: '2.over-send-key',
+        deletionDate: futureIso(86_400_000),
+        disabled: false,
+        file: { fileName: '2.over' },
+        fileLength: 2 * 1024 * 1024,
+      },
+    });
+    assert.equal(overSendLimit.status, 400);
+    assert.match(overSendLimit.text, /storage limit/i);
+  }
+
+  // Obtain send_access token -> /sends/access does NOT increment access count for file Sends
+  const fileSendTok = await api('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: fileSend.accessId },
+  });
+  const fileAccessInfo = await api('/api/sends/access', { method: 'POST', token: fileSendTok.access_token });
+  assert.equal(fileAccessInfo.file.id, fileId);
+  assert.equal((await api(`/api/sends/${fileSend.id}`, { token })).accessCount, 0);
+
+  // /sends/access/file/{fileId} increments access count to 1 and returns signed download URL
+  const dlInfo = await api(`/api/sends/access/file/${fileId}`, { method: 'POST', token: fileSendTok.access_token });
+  assert.equal(dlInfo.object, 'send-fileDownload');
+  assert.equal(dlInfo.id, fileId);
+  const dlResp = await fetchBytes(dlInfo.url);
+  assert.equal(dlResp.status, 200);
+  assert.deepEqual(dlResp.buf, sendFilePayload);
+
+  // HEAD on File Send download returns headers with an empty body
+  const headSend = await fetchBytes(dlInfo.url, 'HEAD');
+  assert.equal(headSend.status, 200);
+  assert.equal(headSend.buf.length, 0);
+  assert.equal(headSend.contentLength, String(sendFilePayload.length));
+
+  // File download JWT (`sub = send_id/file_id`) must not be accepted as a SendHeaders token
+  const dlJwt = new URL(dlInfo.url).searchParams.get('t');
+  assert.ok(dlJwt);
+  const misusedTok = await apiRaw('/api/sends/access', { method: 'POST', token: dlJwt });
+  assert.equal(misusedTok.status, 401);
+
+  // Missing or invalid download token returns 404
+  assert.equal((await fetchBytes(`${BASE_URL}/api/sends/${fileSend.id}/${fileId}`)).status, 404);
+  assert.equal((await fetchBytes(`${BASE_URL}/api/sends/${fileSend.id}/${fileId}?t=invalid`)).status, 404);
+
+  // Both /sends/access and /sends/access/file/{fileId} are blocked once maxAccessCount = 1 is reached
+  const accessAfterMax = await apiRaw('/api/sends/access', { method: 'POST', token: fileSendTok.access_token });
+  assert.equal(accessAfterMax.status, 404);
+  const dlSecond = await apiRaw(`/api/sends/access/file/${fileId}`, { method: 'POST', token: fileSendTok.access_token });
+  assert.equal(dlSecond.status, 404);
+
+  // Deleting the File Send removes the R2 file too
+  await api(`/api/sends/${fileSend.id}`, { method: 'DELETE', token });
+  assert.equal((await fetchBytes(dlInfo.url)).status, 404);
+
+  if (TEST_SCHEDULED) {
+    step('Scheduled cron purge removes expired Sends and their R2 blobs');
+    const expPayload = randomBytes(512);
+    const deleteAt = Date.now() + 5000;
+    const expInit = await api('/api/sends/file/v2', {
+      token,
+      json: {
+        type: 1,
+        name: '2.expiring-send',
+        key: '2.exp-key',
+        deletionDate: new Date(deleteAt).toISOString(),
+        disabled: false,
+        file: { fileName: '2.exp-file' },
+        fileLength: expPayload.length,
+      },
+    });
+    await apiMultipart(`/api${expInit.url}`, {
+      token,
+      parts: [{ name: 'data', filename: '2.exp-file', value: expPayload }],
+    });
+    const expTok = await api('/identity/connect/token', {
+      form: { grant_type: 'send_access', client_id: 'web', send_id: expInit.sendResponse.accessId },
+    });
+    const expDl = await api(`/api/sends/access/file/${expInit.sendResponse.file.id}`, {
+      method: 'POST',
+      token: expTok.access_token,
+    });
+    assert.equal((await fetchBytes(expDl.url)).status, 200);
+
+    const waitMs = Math.max(0, deleteAt - Date.now() + 250);
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const sched = await apiRaw('/__scheduled');
+    assert.equal(sched.status, 200);
+
+    const sendsAfterPurge = await api('/api/sends', { token });
+    assert.ok(!sendsAfterPurge.data.some((s) => s.id === expInit.sendResponse.id));
+    assert.equal((await fetchBytes(expDl.url)).status, 404);
   }
 }
 
@@ -402,6 +951,57 @@ async function pushRelay(masterPasswordHash, profileId, webToken, webDeviceId) {
   await waitForPushEvent(
     (e) => e.path === '/push/send' && e.body.type === 3 && e.body.payload?.id === folder.id,
     'SyncFolderDelete',
+  );
+
+  // Send mutations emit SyncSendCreate (12), SyncSendUpdate (13), and SyncSendDelete (14).
+  const pushSend = await api('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.push-send',
+      key: '2.push-send-key',
+      deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+      disabled: false,
+      text: { text: '2.body', hidden: false },
+    },
+  });
+  await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 12 && e.body.payload?.id === pushSend.id,
+    'SyncSendCreate',
+  );
+  await api(`/api/sends/${pushSend.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      type: 0,
+      name: '2.push-send-updated',
+      key: '2.push-send-key',
+      deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+      disabled: false,
+      text: { text: '2.body-2', hidden: false },
+    },
+  });
+  await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 13 && e.body.payload?.id === pushSend.id,
+    'SyncSendUpdate',
+  );
+  // Anonymous Send access triggers SyncSendUpdate via ANON_PUSH_DEVICE (zero UUID)
+  const anonSendTok = await api('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: pushSend.accessId },
+  });
+  await api('/api/sends/access', { method: 'POST', token: anonSendTok.access_token });
+  await waitForPushEvent(
+    (e) =>
+      e.path === '/push/send' &&
+      e.body.type === 13 &&
+      e.body.payload?.id === pushSend.id &&
+      e.body.deviceId === '00000000-0000-0000-0000-000000000000',
+    'SyncSendUpdate on anonymous access',
+  );
+  await api(`/api/sends/${pushSend.id}`, { method: 'DELETE', token });
+  await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 14 && e.body.payload?.id === pushSend.id,
+    'SyncSendDelete',
   );
 
   // Rotate the mock relay's expected token to verify HTTP 401 triggers token refresh + retry.
@@ -626,7 +1226,7 @@ async function liveSync(token, profileId, deviceIdentifier) {
     ws.send(ping);
     assert.deepEqual(Buffer.from(await nextFrame()), Buffer.from(ping));
 
-    const expectNotification = async (expectedType, expectedId) => {
+    const expectNotification = async (expectedType, expectedId, expectedContextId = deviceIdentifier) => {
       const msg = decodeSignalRMsgPack(await nextFrame());
       assert.equal(msg[0], 1);
       assert.equal(msg[3], 'ReceiveMessage');
@@ -634,7 +1234,7 @@ async function liveSync(token, profileId, deviceIdentifier) {
       assert.equal(arg.Type, expectedType);
       assert.equal(arg.Payload.Id, expectedId);
       assert.equal(arg.Payload.UserId, profileId);
-      assert.equal(arg.ContextId, deviceIdentifier);
+      assert.equal(arg.ContextId, expectedContextId);
       assert.equal(arg.Payload.RevisionDate.extType, -1);
     };
 
@@ -673,6 +1273,34 @@ async function liveSync(token, profileId, deviceIdentifier) {
 
     await api(`/api/folders/${folder.id}`, { method: 'DELETE', token });
     await expectNotification(3, folder.id); // SyncFolderDelete
+
+    const wsSend = await api('/api/sends', {
+      token,
+      json: {
+        type: 0,
+        name: '2.ws-send',
+        key: '2.ws-send-key',
+        deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        disabled: false,
+        text: { text: '2.ws-body', hidden: false },
+      },
+    });
+    await expectNotification(12, wsSend.id, null); // SyncSendCreate
+    await api(`/api/sends/${wsSend.id}`, {
+      method: 'PUT',
+      token,
+      json: {
+        type: 0,
+        name: '2.ws-send-updated',
+        key: '2.ws-send-key',
+        deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        disabled: false,
+        text: { text: '2.ws-body-2', hidden: false },
+      },
+    });
+    await expectNotification(13, wsSend.id, null); // SyncSendUpdate
+    await api(`/api/sends/${wsSend.id}`, { method: 'DELETE', token });
+    await expectNotification(14, wsSend.id, null); // SyncSendDelete
   } finally {
     const closed = new Promise((resolve) => ws.addEventListener('close', resolve, { once: true }));
     ws.close(1000, 'done');
@@ -743,6 +1371,71 @@ function cli() {
     step('Bitwarden CLI: edit, trash, restore and delete the item');
     bw(['edit', 'item', item.id, encode({ ...item, name: 'E2E item renamed' }), ...s]);
     assert.equal(JSON.parse(bw(['get', 'item', item.id, ...s])).name, 'E2E item renamed');
+
+    if (HAS_R2) {
+      step('Bitwarden CLI: upload, download and delete an attachment');
+      const attTmpDir = mkdtempSync(join(tmpdir(), 'vwcf-e2e-att-'));
+      try {
+        const srcFile = join(attTmpDir, 'secret.txt');
+        const dstFile = join(attTmpDir, 'downloaded.txt');
+        const secretContent = `vwcf-cli-attachment-${randomUUID()}`;
+        writeFileSync(srcFile, secretContent, 'utf8');
+        const itemWithAtt = JSON.parse(bw(['create', 'attachment', '--file', srcFile, '--itemid', item.id, ...s]));
+        assert.equal(itemWithAtt.attachments.length, 1);
+        const attId = itemWithAtt.attachments[0].id;
+        bw(['get', 'attachment', 'secret.txt', '--itemid', item.id, '--output', dstFile, ...s]);
+        assert.equal(readFileSync(dstFile, 'utf8'), secretContent);
+        bw(['delete', 'attachment', attId, '--itemid', item.id, ...s]);
+        bw(['sync', '--force', ...s]);
+        const itemAfterAttDel = JSON.parse(bw(['get', 'item', item.id, ...s]));
+        assert.equal(itemAfterAttDel.attachments?.length ?? 0, 0);
+      } finally {
+        rmSync(attTmpDir, { recursive: true, force: true });
+      }
+    }
+
+    step('Bitwarden CLI: create, receive, list and delete a Text Send');
+    const cliTextSend = JSON.parse(
+      bw([
+        'send',
+        'create',
+        encode({
+          type: 0,
+          name: 'CLI E2E Text Send',
+          text: { text: 'Hello from Bitwarden CLI', hidden: false },
+          deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        }),
+        ...s,
+      ]),
+    );
+    assert.equal(cliTextSend.name, 'CLI E2E Text Send');
+    assert.equal(cliTextSend.text.text, 'Hello from Bitwarden CLI');
+    assert.equal(bw(['send', 'receive', cliTextSend.accessUrl]), 'Hello from Bitwarden CLI');
+    const cliSends = JSON.parse(bw(['send', 'list', ...s]));
+    assert.ok(cliSends.some((x) => x.id === cliTextSend.id));
+    bw(['send', 'delete', cliTextSend.id, ...s]);
+
+    if (HAS_R2) {
+      step('Bitwarden CLI: create, receive and delete a File Send');
+      const sendTmpDir = mkdtempSync(join(tmpdir(), 'vwcf-e2e-send-'));
+      try {
+        const sendSrc = join(sendTmpDir, 'send-file.txt');
+        const sendDst = join(sendTmpDir, 'received-file.txt');
+        const sendContent = `vwcf-cli-send-${randomUUID()}`;
+        writeFileSync(sendSrc, sendContent, 'utf8');
+        const cliFileSend = JSON.parse(
+          bw(['send', '-f', '--name', 'CLI E2E File Send', '--fullObject', sendSrc, ...s]),
+        );
+        assert.equal(cliFileSend.name, 'CLI E2E File Send');
+        assert.ok(cliFileSend.file?.id);
+        bw(['send', 'receive', cliFileSend.accessUrl, '--output', sendDst]);
+        assert.equal(readFileSync(sendDst, 'utf8'), sendContent);
+        bw(['send', 'delete', cliFileSend.id, ...s]);
+      } finally {
+        rmSync(sendTmpDir, { recursive: true, force: true });
+      }
+    }
+
     bw(['delete', 'item', item.id, ...s]);
     bw(['restore', 'item', item.id, ...s]);
     bw(['delete', 'item', item.id, '--permanent', ...s]);
@@ -880,15 +1573,41 @@ function startMockPushRelay() {
   });
 }
 
+function writeR2WranglerConfig(dir) {
+  const raw = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
+  const json = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
+  const cfg = JSON.parse(json);
+  delete cfg.build;
+  cfg.main = join(ROOT, cfg.main);
+  if (cfg.assets?.directory) cfg.assets.directory = join(ROOT, cfg.assets.directory);
+  if (Array.isArray(cfg.d1_databases)) {
+    for (const db of cfg.d1_databases) {
+      if (db.migrations_dir) db.migrations_dir = join(ROOT, db.migrations_dir);
+    }
+  }
+  cfg.r2_buckets = [{ binding: 'STORAGE', bucket_name: 'vwcf' }];
+  const configPath = join(dir, 'wrangler.r2.json');
+  writeFileSync(configPath, JSON.stringify(cfg, null, 2));
+  return configPath;
+}
+
 // Runs the checks in a child process against a local Worker, which trusts its certificate.
 async function testLocalWorker() {
   const dir = mkdtempSync(join(tmpdir(), 'vwcf-e2e-'));
   const key = join(dir, 'key.pem');
   const cert = join(dir, 'cert.pem');
+  const stateNoR2 = join(dir, 'state-no-r2');
   const state = join(dir, 'state');
   const vars = join(dir, '.env');
   const wranglerJs = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
   const pushMock = await startMockPushRelay();
+
+  const stopWorker = (w) => {
+    if (!w) return;
+    if (process.platform === 'win32') execFileSync('taskkill', ['/pid', String(w.pid), '/t', '/f'], { stdio: 'ignore' });
+    else w.kill();
+  };
+
   let worker;
   try {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
@@ -907,6 +1626,8 @@ async function testLocalWorker() {
         `PUSH_INSTALLATION_KEY=${PUSH_INSTALL_KEY}`,
         `PUSH_RELAY_URI=${pushMock.url}`,
         `PUSH_IDENTITY_URI=${pushMock.url}`,
+        'USER_ATTACHMENT_LIMIT=6144',
+        'USER_SEND_LIMIT=1024',
       ].join('\n') + '\n',
     );
 
@@ -915,57 +1636,150 @@ async function testLocalWorker() {
       delete localEnv[name];
     }
 
-    console.log('Starting a local Worker');
-    execFileSync(process.execPath, [wranglerJs, 'd1', 'migrations', 'apply', 'DB', '--local', '--persist-to', state], {
-      cwd: ROOT,
-      env: localEnv,
-      stdio: 'ignore',
-    });
-    worker = spawn(
-      process.execPath,
-      [wranglerJs, 'dev', '--port', String(LOCAL_PORT), '--ip', '127.0.0.1', '--persist-to', state, '--env-file', vars,
-        '--local-protocol', 'https', '--https-key-path', key, '--https-cert-path', cert],
-      { cwd: ROOT, env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    let workerOutput = '';
-    await new Promise((resolve, reject) => {
-      const onData = (data) => {
-        workerOutput += data;
-        if (workerOutput.includes('Ready on')) resolve();
+    const startAndRun = async ({ label, persistTo, extraWranglerArgs = [], childEnv = {} }) => {
+      console.log(label);
+      execFileSync(process.execPath, [wranglerJs, 'd1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persistTo], {
+        cwd: ROOT,
+        env: localEnv,
+        stdio: 'ignore',
+      });
+      worker = spawn(
+        process.execPath,
+        [wranglerJs, 'dev', '--port', String(LOCAL_PORT), '--ip', '127.0.0.1', '--persist-to', persistTo, '--env-file', vars,
+          '--local-protocol', 'https', '--https-key-path', key, '--https-cert-path', cert, ...extraWranglerArgs],
+        { cwd: ROOT, env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      let workerOutput = '';
+      await new Promise((resolve, reject) => {
+        const onData = (data) => {
+          workerOutput += data;
+          if (workerOutput.includes('Ready on')) resolve();
+        };
+        worker.stdout.on('data', onData);
+        worker.stderr.on('data', onData);
+        worker.on('exit', (code) => reject(new Error(`wrangler dev exited with ${code}:\n${workerOutput}`)));
+      });
+
+      const env = {
+        ...process.env,
+        VWCF_URL: `https://localhost:${LOCAL_PORT}`,
+        NODE_EXTRA_CA_CERTS: cert,
+        NO_PROXY: '127.0.0.1,localhost',
+        no_proxy: '127.0.0.1,localhost',
+        ...childEnv,
       };
-      worker.stdout.on('data', onData);
-      worker.stderr.on('data', onData);
-      worker.on('exit', (code) => reject(new Error(`wrangler dev exited with ${code}:\n${workerOutput}`)));
+      try {
+        await new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit' });
+          child.on('error', reject);
+          child.on('exit', (code, signal) => {
+            if (code === 0) resolve();
+            else reject(new Error(`e2e child exited with ${code ?? signal}`));
+          });
+        });
+      } catch (err) {
+        console.error('--- wrangler dev output ---\n' + workerOutput);
+        throw err;
+      } finally {
+        stopWorker(worker);
+        worker = null;
+      }
+    };
+
+    // 1. Validate the default committed wrangler.jsonc (no R2 bound): builds the Worker once and
+    //    checks that text Sends work while file uploads fail gracefully without leaving DB orphans.
+    await startAndRun({
+      label: 'Starting local Worker with default wrangler.jsonc (opt-in R2 check)',
+      persistTo: stateNoR2,
+      childEnv: { VWCF_NO_R2_CHECK: '1' },
     });
 
-    const env = {
-      ...process.env,
-      VWCF_URL: `https://localhost:${LOCAL_PORT}`,
-      VWCF_PUSH_MOCK_URL: pushMock.url,
-      NODE_EXTRA_CA_CERTS: cert,
-      NO_PROXY: '127.0.0.1,localhost',
-      no_proxy: '127.0.0.1,localhost',
-    };
-    try {
-      await new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit' });
-        child.on('error', reject);
-        child.on('exit', (code, signal) => {
-          if (code === 0) resolve();
-          else reject(new Error(`e2e child exited with ${code ?? signal}`));
-        });
-      });
-    } catch (err) {
-      console.error('--- wrangler dev output ---\n' + workerOutput);
-      throw err;
-    }
+    // 2. Run the full suite against a local Worker with R2 bound and cron trigger testing enabled.
+    const r2Config = writeR2WranglerConfig(dir);
+    await startAndRun({
+      label: 'Starting local Worker with R2 storage and scheduled trigger enabled',
+      persistTo: state,
+      extraWranglerArgs: ['--config', r2Config, '--test-scheduled'],
+      childEnv: {
+        VWCF_PUSH_MOCK_URL: pushMock.url,
+        VWCF_HAS_R2: '1',
+        VWCF_TEST_SCHEDULED: '1',
+        VWCF_TEST_LIMITS: '1',
+      },
+    });
   } finally {
-    // wrangler runs workerd in a child process, stop both
-    if (worker && process.platform === 'win32') execFileSync('taskkill', ['/pid', String(worker.pid), '/t', '/f'], { stdio: 'ignore' });
-    else worker?.kill();
+    stopWorker(worker);
     await pushMock.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
+}
+
+async function verifyWithoutR2() {
+  const { masterPasswordHash } = await register();
+  step('without R2 binding: Text Send works, attachments and File Sends fail cleanly without DB orphans');
+  const login = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'e2e-no-r2',
+    },
+  });
+  const token = login.access_token;
+  const profile = await api('/api/accounts/profile', { token });
+  const cipher = await api('/api/ciphers', {
+    token,
+    json: { type: 2, name: '2.no-r2-cipher', encryptedFor: profile.id, secureNote: { type: 0 } },
+  });
+
+  // Text Send works purely on D1
+  const textSend = await api('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.no-r2-text-send',
+      key: '2.key',
+      deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+      disabled: false,
+      text: { text: '2.hello', hidden: false },
+    },
+  });
+  const sendTok = await api('/identity/connect/token', {
+    form: { grant_type: 'send_access', client_id: 'web', send_id: textSend.accessId },
+  });
+  const access = await api('/api/sends/access', { method: 'POST', token: sendTok.access_token });
+  assert.equal(access.text.text, '2.hello');
+
+  // Attachment & File Send return 400 with a clear error and leave zero orphan rows
+  const attRes = await apiRaw(`/api/ciphers/${cipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.k', fileName: '2.f', fileSize: 12 },
+  });
+  assert.equal(attRes.status, 400);
+  assert.match(attRes.text, /R2/i);
+
+  const fileSendRes = await apiRaw('/api/sends/file/v2', {
+    token,
+    json: {
+      type: 1,
+      name: '2.no-r2-file',
+      key: '2.k',
+      deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+      disabled: false,
+      file: { fileName: '2.f' },
+      fileLength: 12,
+    },
+  });
+  assert.equal(fileSendRes.status, 400);
+  assert.match(fileSendRes.text, /R2/i);
+
+  const sync = await api('/api/sync', { token });
+  assert.equal(sync.sends.length, 1);
+  assert.equal(sync.ciphers[0].attachments, null);
 }
 
 async function accountManagement(initialPasswordHash, publicKey) {
@@ -1060,8 +1874,24 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const impFolder0 = afterImport.folders.find((f) => f.name === '2.imp-folder-0');
   const impFolder1 = afterImport.folders.find((f) => f.name === '2.imp-folder-1');
   assert.ok(impFolder0 && impFolder1);
-  assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-note-0' && c.favorite && c.folderId === impFolder0.id));
+  const impCipher0 = afterImport.ciphers.find((c) => c.name === '2.imp-note-0');
+  assert.ok(impCipher0 && impCipher0.favorite && impCipher0.folderId === impFolder0.id);
   assert.ok(afterImport.ciphers.some((c) => c.name === '2.imp-login-1' && c.folderId === impFolder1.id));
+
+  let purgeAttUrl = null;
+  if (HAS_R2) {
+    const pData = randomBytes(256);
+    const pInit = await api(`/api/ciphers/${impCipher0.id}/attachment/v2`, {
+      token,
+      json: { key: '2.purge-att-key', fileName: '2.purge-att', fileSize: pData.length },
+    });
+    await apiMultipart(`/api${pInit.url}`, {
+      token,
+      parts: [{ name: 'data', filename: '2.purge-att', value: pData }],
+    });
+    purgeAttUrl = (await api(`/api/ciphers/${impCipher0.id}/attachment/${pInit.attachmentId}`, { token })).url;
+    assert.equal((await fetchBytes(purgeAttUrl)).status, 200);
+  }
 
   const orgPurge = await apiRaw('/api/ciphers/purge?organizationId=00000000-0000-0000-0000-000000000000', {
     token,
@@ -1077,6 +1907,9 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const afterPurge = await api('/api/sync', { token });
   assert.equal(afterPurge.folders.length, 0);
   assert.equal(afterPurge.ciphers.length, 0);
+  if (purgeAttUrl) {
+    assert.equal((await fetchBytes(purgeAttUrl)).status, 404, 'vault purge must delete R2 attachments');
+  }
 
   step('KDF change, password change, key rotation (stamp exception), security stamp and account deletion');
   const newKdfIter = 650_000;
@@ -1118,6 +1951,41 @@ async function accountManagement(initialPasswordHash, publicKey) {
       secureNote: { type: 0 },
     },
   });
+  // Second cipher used to verify stale cross-cipher attachments2 before rotCipher cannot drop rotCipher's attachment
+  const rotStaleCipher = await api('/api/ciphers', {
+    token,
+    json: {
+      type: 2,
+      name: '2.rot-stale-old',
+      encryptedFor: profile.id,
+      secureNote: { type: 0 },
+    },
+  });
+  const rotSend = await api('/api/sends', {
+    token,
+    json: {
+      type: 0,
+      name: '2.rot-send',
+      key: '2.rot-send-key-old',
+      deletionDate: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      disabled: false,
+      text: { text: '2.rot-send-body', hidden: false },
+    },
+  });
+  let rotAttId = null;
+  let rotAttPayload = null;
+  if (HAS_R2) {
+    rotAttPayload = randomBytes(512);
+    const rInit = await api(`/api/ciphers/${rotCipher.id}/attachment/v2`, {
+      token,
+      json: { key: '2.rot-att-key-old', fileName: '2.rot-att-name-old', fileSize: rotAttPayload.length },
+    });
+    await apiMultipart(`/api${rInit.url}`, {
+      token,
+      parts: [{ name: 'data', filename: '2.rot-att-name-old', value: rotAttPayload }],
+    });
+    rotAttId = rInit.attachmentId;
+  }
 
   // Register push token on the acting iOS device and verify password change emits a LogOut push
   // carrying that acting device's push_uuid and identifier.
@@ -1156,42 +2024,71 @@ async function accountManagement(initialPasswordHash, publicKey) {
 
   // Immediately call rotate-user-account-keys with the SAME access token to verify stamp_exception works
   const rotKeyHash = Buffer.from(randomBytes(32)).toString('base64');
-  await api('/api/accounts/key-management/rotate-user-account-keys', {
-    token,
-    json: {
-      oldMasterKeyAuthenticationHash: newPassHash,
-      accountUnlockData: {
-        emergencyAccessUnlockData: [],
-        organizationAccountRecoveryUnlockData: [],
-        masterPasswordUnlockData: {
-          kdfType: 0,
-          kdfIterations: newKdfIter,
-          email,
-          masterKeyAuthenticationHash: rotKeyHash,
-          masterKeyEncryptedUserKey: '2.rotated-user-key',
-        },
-      },
-      accountKeys: {
-        accountPublicKey: publicKey,
-        userKeyEncryptedAccountPrivateKey: '2.rotated-private-key',
-      },
-      accountData: {
-        folders: [{ id: rotFolder.id, name: '2.rot-folder-new' }],
-        ciphers: [
-          {
-            id: rotCipher.id,
-            type: 2,
-            name: '2.rot-cipher-new',
-            notes: '2.new-notes',
-            folderId: rotFolder.id,
-            encryptedFor: profile.id,
-            secureNote: { type: 0 },
-          },
-        ],
-        sends: [],
+  const rotPayload = {
+    oldMasterKeyAuthenticationHash: newPassHash,
+    accountUnlockData: {
+      emergencyAccessUnlockData: [],
+      organizationAccountRecoveryUnlockData: [],
+      masterPasswordUnlockData: {
+        kdfType: 0,
+        kdfIterations: newKdfIter,
+        email,
+        masterKeyAuthenticationHash: rotKeyHash,
+        masterKeyEncryptedUserKey: '2.rotated-user-key',
       },
     },
+    accountKeys: {
+      accountPublicKey: publicKey,
+      userKeyEncryptedAccountPrivateKey: '2.rotated-private-key',
+    },
+    accountData: {
+      folders: [{ id: rotFolder.id, name: '2.rot-folder-new' }],
+      ciphers: [
+        {
+          id: rotStaleCipher.id,
+          type: 2,
+          name: '2.rot-stale-new',
+          encryptedFor: profile.id,
+          secureNote: { type: 0 },
+          ...(rotAttId
+            ? { attachments2: { [rotAttId.toUpperCase()]: { fileName: '2.wrong-name', key: '2.wrong-key' } } }
+            : {}),
+        },
+        {
+          id: rotCipher.id,
+          type: 2,
+          name: '2.rot-cipher-new',
+          notes: '2.new-notes',
+          folderId: rotFolder.id,
+          encryptedFor: profile.id,
+          secureNote: { type: 0 },
+          ...(rotAttId
+            ? { attachments2: { [rotAttId.toUpperCase()]: { fileName: '2.rot-att-name-new', key: '2.rot-att-key-new' } } }
+            : {}),
+        },
+      ],
+      sends: [],
+    },
+  };
+  // Omitting existing sends must be rejected
+  const missingSendRot = await apiRaw('/api/accounts/key-management/rotate-user-account-keys', {
+    token,
+    json: rotPayload,
   });
+  assert.equal(missingSendRot.status, 400);
+
+  rotPayload.accountData.sends = [
+    {
+      id: rotSend.id,
+      type: 0,
+      name: '2.rot-send',
+      key: '2.rot-send-key-new',
+      deletionDate: rotSend.deletionDate,
+      disabled: false,
+      text: { text: '2.rot-send-body', hidden: false },
+    },
+  ];
+  await api('/api/accounts/key-management/rotate-user-account-keys', { token, json: rotPayload });
 
   // Old JWT is now rejected after key rotation cleared stamp_exception
   const staleProfile = await apiRaw('/api/accounts/profile', { token });
@@ -1202,7 +2099,20 @@ async function accountManagement(initialPasswordHash, publicKey) {
   assert.equal(afterRotate.profile.key, '2.rotated-user-key');
   assert.equal(afterRotate.userDecryption.userKeyId, null);
   assert.equal(afterRotate.folders[0].name, '2.rot-folder-new');
-  assert.equal(afterRotate.ciphers[0].name, '2.rot-cipher-new');
+  const rotatedCipher = afterRotate.ciphers.find((c) => c.id === rotCipher.id);
+  assert.ok(rotatedCipher);
+  assert.equal(rotatedCipher.name, '2.rot-cipher-new');
+  assert.equal(afterRotate.sends.length, 1);
+  assert.equal(afterRotate.sends[0].key, '2.rot-send-key-new');
+  if (rotAttId) {
+    const rotAtt = rotatedCipher.attachments.find((a) => a.id === rotAttId);
+    assert.ok(rotAtt);
+    assert.equal(rotAtt.fileName, '2.rot-att-name-new');
+    assert.equal(rotAtt.key, '2.rot-att-key-new');
+    const rotDl = await fetchBytes(rotAtt.url);
+    assert.equal(rotDl.status, 200);
+    assert.deepEqual(rotDl.buf, rotAttPayload);
+  }
 
   // Adding a cipher with a new key id after rotation succeeds (regression test for stale user.key_id)
   const newUserKeyId = randomUUID();
@@ -1253,10 +2163,47 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const revokedWs = await apiRaw(`/notifications/hub?access_token=${encodeURIComponent(token)}`);
   assert.equal(revokedWs.status, 401);
 
-  // Re-login and delete account (sends LogOut push then unregisters push devices)
+  // Re-login and delete account (sends LogOut push then unregisters push devices, and cleans R2)
   ({ token, deviceIdentifier } = await loginWith(rotKeyHash, iosOpts));
   const devicesAfterStamp = await api('/api/devices', { token });
   assert.equal(devicesAfterStamp.data.length, 1);
+
+  let deleteAttUrl = null;
+  let deleteSendUrl = null;
+  if (HAS_R2) {
+    if (rotAttId) {
+      deleteAttUrl = (await api(`/api/ciphers/${rotCipher.id}/attachment/${rotAttId}`, { token })).url;
+      assert.equal((await fetchBytes(deleteAttUrl)).status, 200);
+    }
+    const delSendBytes = randomBytes(128);
+    const delSendInit = await api('/api/sends/file/v2', {
+      token,
+      json: {
+        type: 1,
+        name: '2.del-acct-file-send',
+        key: '2.del-acct-key',
+        deletionDate: new Date(Date.now() + 86_400_000).toISOString(),
+        disabled: false,
+        file: { fileName: '2.del-acct-file' },
+        fileLength: delSendBytes.length,
+      },
+    });
+    await apiMultipart(`/api${delSendInit.url}`, {
+      token,
+      parts: [{ name: 'data', filename: '2.del-acct-file', value: delSendBytes }],
+    });
+    const delSendTok = await api('/identity/connect/token', {
+      form: { grant_type: 'send_access', client_id: 'web', send_id: delSendInit.sendResponse.accessId },
+    });
+    deleteSendUrl = (
+      await api(`/api/sends/access/file/${delSendInit.sendResponse.file.id}`, {
+        method: 'POST',
+        token: delSendTok.access_token,
+      })
+    ).url;
+    assert.equal((await fetchBytes(deleteSendUrl)).status, 200);
+  }
+
   let deletePushUuid = null;
   if (PUSH_MOCK_URL) {
     await mockPush('/__mock/reset', { method: 'POST' });
@@ -1271,6 +2218,12 @@ async function accountManagement(initialPasswordHash, publicKey) {
     await mockPush('/__mock/reset', { method: 'POST' });
   }
   await api('/api/accounts/delete', { token, json: { masterPasswordHash: rotKeyHash } });
+  if (deleteAttUrl) {
+    assert.equal((await fetchBytes(deleteAttUrl)).status, 404, 'account delete must remove R2 attachments');
+  }
+  if (deleteSendUrl) {
+    assert.equal((await fetchBytes(deleteSendUrl)).status, 404, 'account delete must remove R2 file Sends');
+  }
   if (PUSH_MOCK_URL) {
     const { match: deleteLogout } = await waitForPushEvent(
       (e) => e.path === '/push/send' && e.body.type === 11 && e.body.userId === profile.id,
@@ -1304,11 +2257,16 @@ async function accountManagement(initialPasswordHash, publicKey) {
 
 if (BASE_URL) {
   console.log(`Testing ${BASE_URL}`);
-  const { masterPasswordHash, publicKey } = await register();
-  await tokens(masterPasswordHash);
-  cli();
-  await accountManagement(masterPasswordHash, publicKey);
-  console.log('All checks passed');
+  if (NO_R2_CHECK_ONLY) {
+    await verifyWithoutR2();
+    console.log('Opt-in R2 check passed');
+  } else {
+    const { masterPasswordHash, publicKey } = await register();
+    await tokens(masterPasswordHash);
+    cli();
+    await accountManagement(masterPasswordHash, publicKey);
+    console.log('All checks passed');
+  }
 } else {
   await testLocalWorker();
 }

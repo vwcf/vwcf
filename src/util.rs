@@ -35,6 +35,10 @@ impl RequestInfo {
         }
     }
 
+    pub fn is_head(&self) -> bool {
+        self.method == Method::HEAD
+    }
+
     // Check a request's `Origin` header against the list of allowed origins.
     // If a match exists, return it. Otherwise, return None.
     fn allowed_origin(&self) -> Option<&str> {
@@ -189,6 +193,58 @@ pub fn init_logging() {
 
 pub fn get_uuid() -> String {
     uuid::Builder::from_random_bytes(crate::crypto::get_random_bytes::<16>()).into_uuid().to_string()
+}
+
+pub fn get_display_size(size: i64) -> String {
+    const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
+
+    #[expect(clippy::cast_precision_loss, reason = "Human-readable file size display only needs two decimals")]
+    let mut size = size as f64;
+    let mut unit_counter = 0;
+
+    while size > 1024.0 && unit_counter < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit_counter += 1;
+    }
+
+    format!("{size:.2} {}", UNITS[unit_counter])
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum NumberOrString {
+    Number(i64),
+    String(String),
+}
+
+impl NumberOrString {
+    #[expect(clippy::wrong_self_convention, reason = "Same method name as upstream")]
+    pub fn into_i32(&self) -> Result<i32, crate::Error> {
+        use std::num::ParseIntError as PIE;
+        match self {
+            NumberOrString::Number(n) => {
+                if let Ok(n) = i32::try_from(*n) {
+                    Ok(n)
+                } else {
+                    err!("Number does not fit in i32")
+                }
+            }
+            NumberOrString::String(s) => {
+                s.parse().map_err(|e: PIE| crate::Error::new("Can't convert to number", e.to_string()))
+            }
+        }
+    }
+
+    #[expect(clippy::wrong_self_convention, reason = "Same method name as upstream")]
+    pub fn into_i64(&self) -> Result<i64, crate::Error> {
+        use std::num::ParseIntError as PIE;
+        match self {
+            NumberOrString::Number(n) => Ok(*n),
+            NumberOrString::String(s) => {
+                s.parse().map_err(|e: PIE| crate::Error::new("Can't convert to number", e.to_string()))
+            }
+        }
+    }
 }
 
 //
@@ -399,4 +455,35 @@ pub fn parse_experimental_client_feature_flags(
         })
         .map(|flag| (flag.to_owned(), true))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_size_formats_units() {
+        assert_eq!(get_display_size(0), "0.00 bytes");
+        assert_eq!(get_display_size(512), "512.00 bytes");
+        assert_eq!(get_display_size(1024), "1024.00 bytes");
+        assert_eq!(get_display_size(1536), "1.50 KB");
+        assert_eq!(get_display_size(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn number_or_string_parses_both_variants() {
+        let num: NumberOrString = serde_json::from_str("42").unwrap();
+        let str_num: NumberOrString = serde_json::from_str("\"42\"").unwrap();
+        let bad: NumberOrString = serde_json::from_str("\"abc\"").unwrap();
+        let huge: NumberOrString = serde_json::from_str("5000000000").unwrap();
+
+        assert_eq!(num.into_i32().unwrap(), 42);
+        assert_eq!(num.into_i64().unwrap(), 42);
+        assert_eq!(str_num.into_i32().unwrap(), 42);
+        assert_eq!(str_num.into_i64().unwrap(), 42);
+        assert!(bad.into_i32().is_err());
+        assert!(bad.into_i64().is_err());
+        assert!(huge.into_i32().is_err());
+        assert_eq!(huge.into_i64().unwrap(), 5_000_000_000);
+    }
 }

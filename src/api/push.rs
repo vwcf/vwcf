@@ -16,7 +16,7 @@ use crate::{
     api::{ApiResult, EmptyResult, UpdateType},
     db::{
         DbConn,
-        models::{Cipher, Device, Folder, PushId, User, UserId},
+        models::{Cipher, Device, Folder, PushId, Send as DbSend, User, UserId},
     },
     util::format_date,
 };
@@ -286,6 +286,24 @@ fn folder_update_payload(ut: UpdateType, folder: &Folder, device: &Device) -> Va
     })
 }
 
+fn send_update_payload(ut: UpdateType, send: &DbSend, device: &Device) -> Option<Value> {
+    let user_id = send.user_uuid.as_ref()?;
+    Some(json!({
+        "userId": user_id,
+        "organizationId": null,
+        "deviceId": device.push_uuid, // Unique UUID per user/device
+        "identifier": device.uuid,    // Acting device id (uuid per device/app)
+        "type": ut as i32,
+        "payload": {
+            "id": send.uuid,
+            "userId": user_id,
+            "revisionDate": format_date(&send.revision_date)
+        },
+        "clientType": null,
+        "installationId": null
+    }))
+}
+
 pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyResult {
     if !CONFIG.push_enabled() || !device.is_push_device() {
         return Ok(());
@@ -491,8 +509,23 @@ pub async fn push_folder_update(
     .await;
 }
 
-// Sends (`push_send_update`) and login-with-device (`push_auth_request`, `push_auth_response`)
-// will be added when those features are ported.
+pub async fn push_send_update(
+    ut: UpdateType,
+    send: &DbSend,
+    device: &Device,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    let Some(user_id) = &send.user_uuid else {
+        return;
+    };
+    let Some(data) = send_update_payload(ut, send, device) else {
+        return;
+    };
+    schedule_push_if_user_has_device(user_id.clone(), device.has_registered_push_for(user_id), data, conn, ctx).await;
+}
+
+// Login-with-device (`push_auth_request`, `push_auth_response`) will be added when that feature is ported.
 
 async fn send_to_push_relay(notification_data: Value) {
     if !CONFIG.push_enabled() {
@@ -651,5 +684,22 @@ mod tests {
         assert_eq!(logout_all["type"], 11);
         assert_eq!(logout_all["deviceId"], Value::Null);
         assert_eq!(logout_all["identifier"], Value::Null);
+
+        let mut send = DbSend::new(
+            0,
+            "2.send".to_owned(),
+            r#"{"text":"2.body"}"#.to_owned(),
+            "2.key".to_owned(),
+            user.updated_at + TimeDelta::days(1),
+        );
+        send.user_uuid = Some(user.uuid.clone());
+        let send_msg = send_update_payload(UpdateType::SyncSendCreate, &send, &device).unwrap();
+        assert_eq!(send_msg["userId"], user.uuid.to_string());
+        assert_eq!(send_msg["deviceId"], "push-1");
+        assert_eq!(send_msg["identifier"], "dev-1");
+        assert_eq!(send_msg["type"], 12);
+        assert_eq!(send_msg["payload"]["id"], send.uuid.to_string());
+        assert_eq!(send_msg["payload"]["userId"], user.uuid.to_string());
+        assert_eq!(send_msg["payload"]["revisionDate"], format_date(&send.revision_date));
     }
 }

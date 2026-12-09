@@ -4,7 +4,8 @@
 use axum::{
     Router,
     body::Body,
-    http::{HeaderValue, header},
+    extract::Query,
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -13,12 +14,18 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{ApiResult, Json, core::now},
-    db::DbConn,
+    auth::decode_file_download,
+    db::{
+        DbConn,
+        models::{AttachmentId, CipherId},
+    },
+    storage,
 };
 
 pub fn routes() -> Router {
     Router::new()
         .route("/", get(web_index))
+        .route("/attachments/{cipher_id}/{attachment_id}", get(attachments))
         .route("/alive", get(alive).head(alive_head))
         .route("/app-id.json", get(app_id))
         .route("/.well-known/apple-app-site-association", get(apple_app_site_association))
@@ -81,6 +88,33 @@ async fn apple_app_site_association() -> Response {
             }
         })),
     )
+}
+
+#[derive(Deserialize)]
+struct AttachmentTokenQuery {
+    token: String,
+}
+
+#[worker::send]
+async fn attachments(
+    method: Method,
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    query: Result<Query<AttachmentTokenQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(claims) = decode_file_download(&query.token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if claims.sub != cipher_id || claims.file_id != attachment_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    storage::get_download_response(&storage::attachment_key(&cipher_id, &attachment_id), method == Method::HEAD)
+        .await
+        .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
 // We use DbConn here to let the alive healthcheck also verify the database connection.

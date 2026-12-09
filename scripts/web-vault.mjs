@@ -102,7 +102,7 @@ function renderCss() {
     load_user_scss: true,
     mail_2fa_enabled: false,
     mail_enabled: false,
-    sends_allowed: false,
+    sends_allowed: envBool(vars, 'SENDS_ALLOWED', true),
     remember_2fa_disabled: false,
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
     // Invitations are not ported yet, so signup is disabled when neither signups nor a whitelist is enabled

@@ -8,7 +8,9 @@ mod web;
 use std::{
     future::Future,
     ops::Deref,
+    pin::Pin,
     sync::{Arc, LazyLock, Mutex},
+    task::{Context, Poll},
 };
 
 use axum::{
@@ -18,6 +20,7 @@ use axum::{
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
+use http_body::Body as _;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
@@ -25,11 +28,14 @@ use worker::send::{SendFuture, SendWrapper};
 pub use crate::api::{
     notifications::{NotificationHub, Notify, UpdateType},
     push::{
-        push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_user_update,
-        register_push_device, unregister_push_device,
+        push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_send_update,
+        push_user_update, register_push_device, unregister_push_device,
     },
 };
-use crate::db::{DbConn, models::User};
+use crate::{
+    db::{DbConn, models::User},
+    util::header_str,
+};
 
 // Type aliases for API methods results
 pub type ApiResult<T> = Result<T, crate::error::Error>;
@@ -82,15 +88,168 @@ async fn not_found(parts: Parts) -> Response {
 #[derive(Clone)]
 struct RequestBody(Arc<Mutex<Option<SendWrapper<worker::Body>>>>);
 
-/// Reads the request body, at most `limit` bytes.
-async fn take_body(parts: &Parts, limit: usize) -> ApiResult<axum::body::Bytes> {
+/// Takes the raw streaming `worker::Body` out of request extensions.
+fn take_raw_body(parts: &Parts) -> ApiResult<worker::Body> {
     let body = parts.extensions.get::<RequestBody>().and_then(|b| b.0.lock().ok()?.take());
     let Some(SendWrapper(body)) = body else {
         err!("Request body already read")
     };
+    Ok(body)
+}
+
+/// Reads the request body, at most `limit` bytes.
+async fn take_body(parts: &Parts, limit: usize) -> ApiResult<axum::body::Bytes> {
+    let body = take_raw_body(parts)?;
     match axum::body::to_bytes(Body::new(body), limit).await {
         Ok(bytes) => Ok(bytes),
         Err(e) => err_code!("Unable to read the request body", e.to_string(), StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+    }
+}
+
+/// Maximum bytes pulled while searching for the next multipart boundary or field headers.
+/// Checked before pulling another chunk so a single legitimate chunk carrying headers + data
+/// still succeeds, while a boundary-less/header-less malicious body cannot OOM the isolate.
+const MULTIPART_HEADER_LIMIT: u64 = 128 * 1024;
+/// Extra headroom above a handler's `max_data_bytes` so `StagedUpload` catches normal file
+/// overflows with Bitwarden's exact error messages before `multer`'s hard stream cap trips.
+const MULTIPART_DATA_HEADROOM: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct HeaderBudget {
+    active: std::sync::atomic::AtomicBool,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl HeaderBudget {
+    fn reset_active(&self) {
+        self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.active.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deactivate(&self) {
+        self.active.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn record(&self, len: usize) {
+        self.bytes.fetch_add(u64::try_from(len).unwrap_or(u64::MAX), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn exceeded(&self) -> bool {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed) > MULTIPART_HEADER_LIMIT
+    }
+}
+
+struct BodyDataStream {
+    body: worker::Body,
+    header_budget: Arc<HeaderBudget>,
+    yielded_in_header: bool,
+}
+
+impl futures_util::Stream for BodyDataStream {
+    type Item = Result<axum::body::Bytes, String>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let in_header = self.header_budget.is_active();
+        if in_header {
+            if self.yielded_in_header {
+                self.yielded_in_header = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.header_budget.exceeded() {
+                return Poll::Ready(Some(Err("Multipart preamble or headers too large".to_owned())));
+            }
+        } else {
+            self.yielded_in_header = false;
+        }
+
+        loop {
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        if in_header {
+                            self.header_budget.record(data.len());
+                            self.yielded_in_header = true;
+                        }
+                        return Poll::Ready(Some(Ok(data)));
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.to_string()))),
+            }
+        }
+    }
+}
+
+/// Extracted `multipart/form-data` request body + boundary. Call [`Multipart::into_stream`] with
+/// endpoint-specific field allowlist and data size cap before reading fields.
+pub struct Multipart {
+    body: SendWrapper<worker::Body>,
+    boundary: String,
+}
+
+impl Multipart {
+    pub fn into_stream(self, allowed_fields: &[&str], max_data_bytes: u64) -> MultipartStream {
+        let data_limit = max_data_bytes.saturating_add(MULTIPART_DATA_HEADROOM);
+        let stream_limit = data_limit.saturating_add(MULTIPART_DATA_HEADROOM);
+        let constraints = multer::Constraints::new()
+            .allowed_fields(allowed_fields.iter().copied().map(str::to_owned).collect())
+            .size_limit(
+                multer::SizeLimit::new()
+                    .whole_stream(stream_limit)
+                    .per_field(FORM_LIMIT as u64)
+                    .for_field("data", data_limit),
+            );
+        let header_budget = Arc::new(HeaderBudget::default());
+        let stream = BodyDataStream {
+            body: self.body.0,
+            header_budget: Arc::clone(&header_budget),
+            yielded_in_header: false,
+        };
+        MultipartStream {
+            inner: SendWrapper::new(multer::Multipart::with_constraints(stream, self.boundary, constraints)),
+            header_budget,
+        }
+    }
+}
+
+/// Bounded streaming `multipart/form-data` reader backed by `multer`, preserving raw unsanitized
+/// filenames (Bitwarden's encrypted filenames contain base64 `/` characters).
+pub struct MultipartStream {
+    inner: SendWrapper<multer::Multipart<'static>>,
+    header_budget: Arc<HeaderBudget>,
+}
+
+impl MultipartStream {
+    pub async fn next_field(&mut self) -> ApiResult<Option<multer::Field<'static>>> {
+        self.header_budget.reset_active();
+        let inner = &mut self.inner.0;
+        let res = SendFuture::new(inner.next_field()).await;
+        self.header_budget.deactivate();
+        res.map_err(|e| crate::Error::new("Error reading multipart form", e.to_string()))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Multipart {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let Some(content_type) = header_str(&parts.headers, header::CONTENT_TYPE.as_str()) else {
+            err!("Missing Content-Type header")
+        };
+        let Ok(boundary) = multer::parse_boundary(content_type) else {
+            err!("Invalid multipart/form-data Content-Type header")
+        };
+        let body = take_raw_body(parts)?;
+        Ok(Self {
+            body: SendWrapper::new(body),
+            boundary,
+        })
     }
 }
 
@@ -203,6 +362,7 @@ macro_rules! uuid_from_param {
 uuid_from_param! {
     crate::db::models::CipherId => "cipher_id",
     crate::db::models::FolderId => "folder_id",
+    crate::db::models::SendId => "send_id",
     crate::db::models::UserId => "user_id",
 }
 
@@ -235,7 +395,9 @@ macro_rules! id_from_param {
 }
 
 id_from_param! {
+    crate::db::models::AttachmentId => "attachment_id",
     crate::db::models::DeviceId => "device_id",
+    crate::db::models::SendFileId => "file_id",
 }
 
 #[derive(Deserialize)]

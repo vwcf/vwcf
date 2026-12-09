@@ -20,12 +20,13 @@ use worker::{Method, RequestInit, send::SendFuture};
 use crate::{
     CONFIG, Error,
     api::{
-        ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_user_update,
+        ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_send_update,
+        push_user_update,
     },
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn, first_row,
-        models::{Cipher, CollectionId, Device, DeviceId, Folder, PushId, User, UserId},
+        models::{Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
     },
     util::header_str,
 };
@@ -495,6 +496,37 @@ impl Notify {
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
             push_cipher_update(ut, cipher, device, conn, self.ctx()).await;
+        }
+    }
+
+    pub async fn send_send_update(
+        &self,
+        ut: UpdateType,
+        send: &DbSend,
+        user_ids: &[UserId],
+        device: &Device,
+        conn: &DbConn,
+    ) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
+            return;
+        }
+        if CONFIG.enable_websocket() {
+            let user_id = convert_option(send.user_uuid.as_deref());
+            let data = create_update(
+                vec![
+                    ("Id".into(), send.uuid.to_string().into()),
+                    ("UserId".into(), user_id),
+                    ("RevisionDate".into(), serialize_date(send.revision_date)),
+                ],
+                ut,
+                None,
+            );
+            for uuid in user_ids {
+                self.send_update(uuid, &data).await;
+            }
+        }
+        if CONFIG.push_enabled() && user_ids.len() == 1 {
+            push_send_update(ut, send, device, conn, self.ctx()).await;
         }
     }
 }

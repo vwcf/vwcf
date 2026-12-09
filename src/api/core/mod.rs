@@ -3,9 +3,12 @@ pub mod accounts;
 mod ciphers;
 mod events;
 mod folders;
+mod sends;
 
 pub use ciphers::{CipherData, CipherSyncData, CipherSyncType};
 pub use events::{log_event, log_user_event};
+pub(crate) use sends::SIZE_525_MB;
+pub use sends::SendData;
 
 use std::sync::LazyLock;
 
@@ -37,6 +40,7 @@ pub fn routes() -> Router {
         .merge(accounts::routes())
         .merge(ciphers::routes())
         .merge(folders::routes())
+        .merge(sends::routes())
         .merge(eq_domains_routes)
         .merge(meta_routes)
 }

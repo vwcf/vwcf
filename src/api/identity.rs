@@ -25,7 +25,7 @@ use crate::{
     util,
 };
 
-// SSO, API keys, login with device, two-step login and Send access are not ported yet.
+// SSO, API keys, login with device and two-step login are not ported yet.
 pub fn routes() -> Router {
     Router::new()
         .route("/connect/token", post(login))
@@ -60,6 +60,20 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             password_login(data, &mut user_id, &conn, &client_header.ip).await
         }
         "authorization_code" => err!("SSO sign-in is not available"),
+        "send_access" => {
+            crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip).await?;
+            check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
+            check_is_some(data.send_id.as_ref(), "send_id cannot be blank")?;
+
+            let tokens = auth::SendTokens::generate_tokens(
+                data.send_id.as_ref().unwrap(),
+                data.password_hash_b64,
+                &client_header.ip,
+                &conn,
+            )
+            .await?;
+            Ok(Json(tokens.to_json().await))
+        }
         t => err!("Invalid type", t.escape_debug().to_string()),
     };
 
@@ -407,6 +421,12 @@ struct ConnectData {
 
     #[serde(alias = "authrequest")]
     auth_request: Option<String>,
+
+    // Needed for grant_type = "send_access"
+    #[serde(alias = "sendid")]
+    send_id: Option<String>,
+    #[serde(alias = "passwordhashb64")]
+    password_hash_b64: Option<String>,
 }
 
 fn check_is_some<T>(value: Option<&T>, msg: &str) -> EmptyResult {

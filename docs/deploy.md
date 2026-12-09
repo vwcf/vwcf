@@ -66,9 +66,19 @@ replace the secret. This logs out the devices that logged in with the previous k
 pnpm exec wrangler secret put RSA_KEY < data/rsa_key.pem
 ```
 
+## Optional: file attachments and file Sends (R2)
+
+Text Sends work out of the box in D1. To enable cipher attachments and file Sends:
+
+1. Activate **R2 Object Storage** in the Cloudflare dashboard.
+2. Uncomment `r2_buckets` in `wrangler.jsonc` and run `pnpm run deploy`. Wrangler creates the
+   `vwcf` R2 bucket automatically.
+
 ## Removing vwcf
 
 ```sh
 pnpm exec wrangler delete
 pnpm exec wrangler d1 delete vwcf
+# If you enabled R2 storage:
+pnpm exec wrangler r2 bucket delete vwcf
 ```

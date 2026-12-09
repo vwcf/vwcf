@@ -88,7 +88,17 @@ macro_rules! number_config_value {
         }
     )+};
 }
-number_config_value!(i32, u16, u32);
+number_config_value!(i32, i64, u16, u32);
+
+impl<T: ConfigValue> ConfigValue for Option<T> {
+    fn parse(value: &str) -> Option<Self> {
+        if value.trim().is_empty() {
+            Some(None)
+        } else {
+            T::parse(value).map(Some)
+        }
+    }
+}
 
 macro_rules! make_config {
     ( $( $(#[doc = $doc:literal])+ $name:ident : $ty:ty = $default:expr; )+ ) => {
@@ -155,6 +165,12 @@ make_config! {
     password_iterations:    i32 = 100_000;
     /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
     password_hints_allowed: bool = true;
+    /// Allow Sends |> Controls whether users are allowed to create Bitwarden Sends.
+    sends_allowed:          bool = true;
+    /// Per-user attachment storage limit (KB) |> Max kilobytes of attachment storage allowed per user. Set to 0 to disable attachments.
+    user_attachment_limit:  Option<i64> = None;
+    /// Per-user Send storage limit (KB) |> Max kilobytes of Send file storage allowed per user. Set to 0 to disable file Sends.
+    user_send_limit:        Option<i64> = None;
     /// Enable WebSocket notifications |> Controls whether clients can connect to `/notifications/hub` for live sync.
     enable_websocket:       bool = true;
     /// Enable push notifications |> Enable mobile push notifications through Bitwarden's push relay service.
@@ -361,6 +377,21 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
 
         validate_push_uri("PUSH_RELAY_URI", &cfg.push_relay_uri)?;
         validate_push_uri("PUSH_IDENTITY_URI", &cfg.push_identity_uri)?;
+    }
+
+    #[expect(clippy::items_after_statements, reason = "Keep this close to where it is used")]
+    const MAX_FILESIZE_KB: i64 = i64::MAX >> 10;
+
+    if let Some(limit) = cfg.user_attachment_limit
+        && !(0i64..=MAX_FILESIZE_KB).contains(&limit)
+    {
+        err!("`USER_ATTACHMENT_LIMIT` is out of bounds");
+    }
+
+    if let Some(limit) = cfg.user_send_limit
+        && !(0i64..=MAX_FILESIZE_KB).contains(&limit)
+    {
+        err!("`USER_SEND_LIMIT` is out of bounds");
     }
 
     Ok(())
@@ -570,6 +601,38 @@ mod tests {
         let mut key = "  secret-key/\n".to_owned();
         trim_in_place(&mut key, false);
         assert_eq!(key, "secret-key/");
+
+        assert_eq!(Option::<i64>::parse(""), Some(None));
+        assert_eq!(Option::<i64>::parse("  "), Some(None));
+        assert_eq!(Option::<i64>::parse("1024"), Some(Some(1024)));
+        assert_eq!(Option::<i64>::parse("not-a-num"), None);
+
+        let mut limits_ok = default_items();
+        limits_ok.user_attachment_limit = Some(0);
+        limits_ok.user_send_limit = Some(51_200);
+        assert!(validate_config(&limits_ok).is_ok());
+
+        for mut bad_limits in [
+            ConfigItems {
+                user_attachment_limit: Some(-1),
+                ..default_items()
+            },
+            ConfigItems {
+                user_send_limit: Some(-1),
+                ..default_items()
+            },
+            ConfigItems {
+                user_attachment_limit: Some((i64::MAX >> 10) + 1),
+                ..default_items()
+            },
+            ConfigItems {
+                user_send_limit: Some((i64::MAX >> 10) + 1),
+                ..default_items()
+            },
+        ] {
+            bad_limits.domain = "https://vault.example.com".to_owned();
+            assert!(validate_config(&bad_limits).is_err());
+        }
     }
 
     #[test]

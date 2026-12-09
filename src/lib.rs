@@ -18,12 +18,13 @@ mod config;
 mod crypto;
 mod db;
 mod ratelimit;
+mod storage;
 mod util;
 
 use std::sync::OnceLock;
 
 use axum::response::IntoResponse;
-use worker::{Context, Env, HttpRequest, event};
+use worker::{Context, Env, HttpRequest, ScheduleContext, ScheduledEvent, event};
 
 pub use api::NotificationHub;
 pub use config::CONFIG;
@@ -40,7 +41,7 @@ pub fn env() -> &'static Env {
 }
 
 #[event(fetch)]
-async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> worker::Result<axum::http::Response<axum::body::Body>> {
+async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> worker::Result<worker::Response> {
     ENV.get_or_init(|| {
         util::init_logging();
         env
@@ -48,7 +49,7 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> worker::Result<axum:
 
     if let Err(e) = config::init(req.uri()).and_then(|()| auth::initialize_keys()) {
         error!("{e:?}");
-        return Ok(e.into_response());
+        return Ok(worker::response_to_wasm(e.into_response())?.into());
     }
 
     let request = util::RequestInfo::new(&req);
@@ -57,5 +58,34 @@ async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> worker::Result<axum:
         None => api::handle(req, ctx).await,
     };
     request.finalize(&mut response);
-    Ok(response)
+
+    // Zero-copy streaming fast path for R2 object downloads (attachments and file Sends).
+    if let Some(stream) = response.extensions_mut().remove::<storage::RawStreamBody>()
+        && !request.is_head()
+    {
+        let headers = worker::Headers::new();
+        for (name, value) in response.headers() {
+            if let Ok(v) = value.to_str() {
+                headers.append(name.as_str(), v)?;
+            }
+        }
+        return Ok(worker::Response::from_body(worker::ResponseBody::Stream(stream.into_inner()))?
+            .with_status(response.status().as_u16())
+            .with_headers(headers));
+    }
+
+    Ok(worker::response_to_wasm(response)?.into())
+}
+
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    ENV.get_or_init(|| {
+        util::init_logging();
+        env
+    });
+
+    match db::DbConn::get() {
+        Ok(conn) => db::models::Send::purge(&conn).await,
+        Err(e) => error!("Error getting DB for scheduled send purge: {e:?}"),
+    }
 }
