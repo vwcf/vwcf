@@ -183,25 +183,21 @@ impl Device {
         Self::find_by_uuid_and_user_query(uuid, user_uuid, conn).first().await.ok().flatten()
     }
 
-    /// Finds a device matching `(uuid, atype)` owned by an enabled user with `email` in a single D1 query.
-    pub async fn find_by_uuid_type_and_enabled_mail(
+    /// Builds a query finding a device matching `(uuid, atype)` owned by an enabled user with `lower_email`.
+    pub fn find_by_uuid_type_and_enabled_mail_query<'a>(
         uuid: &DeviceId,
         atype: i32,
-        email: &str,
-        conn: &DbConn,
-    ) -> Option<Self> {
+        lower_email: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
         conn.query(
             "SELECT d.* FROM devices d
             INNER JOIN users u ON u.uuid = d.user_uuid
             WHERE u.email = ?1 AND u.enabled = 1 AND d.uuid = ?2 AND d.atype = ?3",
         )
-        .bind(email.to_lowercase())
+        .bind(lower_email)
         .bind(uuid)
         .bind(atype)
-        .first()
-        .await
-        .ok()
-        .flatten()
     }
 
     pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {

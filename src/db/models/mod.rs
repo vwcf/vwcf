@@ -14,7 +14,7 @@ mod user;
 pub use self::archive::{Archive, ArchiveRow};
 pub use self::attachment::{Attachment, AttachmentId};
 pub use self::auth_request::{
-    AuthRequest, AuthRequestId, MAX_AUTH_REQUEST_ACCESS_CODE_LEN, MAX_AUTH_REQUEST_KEY_LEN,
+    AuthRequest, AuthRequestId, CreateAuthRequestResult, MAX_AUTH_REQUEST_ACCESS_CODE_LEN, MAX_AUTH_REQUEST_KEY_LEN,
     MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN,
 };
 pub use self::cipher::{ArchiveUpdate, Cipher, CipherId, RepromptType};

@@ -25,9 +25,10 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceWithAuthRequest,
-            EventType, Folder, FolderId, Invitation, KeyId, MAX_AUTH_REQUEST_ACCESS_CODE_LEN, MAX_AUTH_REQUEST_KEY_LEN,
-            MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN, Send as DbSend, SendId, User, UserId, UserKdfType,
+            Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, CreateAuthRequestResult, Device, DeviceId,
+            DeviceWithAuthRequest, EventType, Folder, FolderId, Invitation, KeyId, MAX_AUTH_REQUEST_ACCESS_CODE_LEN,
+            MAX_AUTH_REQUEST_KEY_LEN, MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN, Send as DbSend, SendId, User, UserId,
+            UserKdfType,
         },
         rows,
     },
@@ -1357,40 +1358,45 @@ async fn post_auth_request(
         err!("AuthRequest doesn't exist", "Invalid access code or public key")
     }
 
-    // Verify enabled user + device uuid + device type in a single D1 query.
-    let Some(device) = Device::find_by_uuid_type_and_enabled_mail(
+    // Atomically verify enabled user + device, deduplicate retries, check pending cap, and insert.
+    let request_ip = client_headers.ip.ip.to_string();
+    let auth_request = match AuthRequest::create_for_enabled_device(
+        &data.email,
         &data.device_identifier,
         client_headers.device_type,
-        &data.email,
+        &request_ip,
+        &data.access_code,
+        &data.public_key,
         &conn,
     )
-    .await
-    else {
-        err!("AuthRequest doesn't exist", "User or device verification failed")
+    .await?
+    {
+        CreateAuthRequestResult::Created {
+            auth_request,
+            device,
+        } => {
+            nt.send_auth_request(&device.user_uuid, &auth_request.uuid, &device, &conn).await;
+
+            log_user_event(
+                EventType::UserRequestedDeviceApproval,
+                &device.user_uuid,
+                client_headers.device_type,
+                &client_headers.ip.ip,
+                &conn,
+            )
+            .await;
+
+            auth_request
+        }
+        CreateAuthRequestResult::ExistingPending(auth_request) => auth_request,
+        CreateAuthRequestResult::DuplicateAnswered => {
+            err!("AuthRequest doesn't exist", "Duplicate auth request already answered")
+        }
+        CreateAuthRequestResult::DeviceNotFound => {
+            err!("AuthRequest doesn't exist", "User or device verification failed")
+        }
+        CreateAuthRequestResult::TooManyPending => err!("Too many pending authentication requests"),
     };
-
-    let auth_request = AuthRequest::new(
-        device.user_uuid.clone(),
-        data.device_identifier,
-        client_headers.device_type,
-        client_headers.ip.ip.to_string(),
-        data.access_code,
-        data.public_key,
-    );
-    if !auth_request.insert(&conn).await? {
-        err!("Too many pending authentication requests")
-    }
-
-    nt.send_auth_request(&device.user_uuid, &auth_request.uuid, &device, &conn).await;
-
-    log_user_event(
-        EventType::UserRequestedDeviceApproval,
-        &device.user_uuid,
-        client_headers.device_type,
-        &client_headers.ip.ip,
-        &conn,
-    )
-    .await;
 
     let mut json = auth_request.to_json();
     json["requestApproved"] = Value::Bool(false);
@@ -1399,7 +1405,7 @@ async fn post_auth_request(
 
 #[worker::send]
 async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
-    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await?
     else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
@@ -1430,7 +1436,8 @@ async fn put_auth_request(
     nt: Notify,
 ) -> JsonResult {
     let data = data.into_inner();
-    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(mut auth_request) =
+        AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await?
     else {
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
@@ -1461,7 +1468,7 @@ async fn put_auth_request(
             err!("An authentication request with the same device already exists")
         }
 
-        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
+        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, auth_request.expiry_timestamp()).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
         log_user_event(
@@ -1507,7 +1514,7 @@ async fn get_auth_request_response(
         err!("AuthRequest doesn't exist", "Missing access code")
     };
 
-    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
+    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await? else {
         err!("AuthRequest doesn't exist", "Record not found")
     };
 

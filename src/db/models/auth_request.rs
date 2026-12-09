@@ -6,12 +6,12 @@ use crate::{
     CONFIG,
     api::ApiResult,
     crypto::ct_eq,
-    db::{DbConn, Query, id_to_sql, sqlite},
+    db::{DbConn, Query, first_row, id_to_sql, sqlite},
     error::MapResult,
-    util::format_date,
+    util::{format_date, get_uuid},
 };
 
-use super::{DeviceId, DeviceType, UserId};
+use super::{Device, DeviceId, DeviceType, UserId};
 
 /// Lifetime of a pending auth request before expiry/cleanup (matches upstream's 15-minute purge window).
 pub const AUTH_REQUEST_EXPIRY_MINUTES: i64 = 15;
@@ -23,13 +23,25 @@ pub const MAX_AUTH_REQUEST_ACCESS_CODE_LEN: usize = 256;
 pub const MAX_AUTH_REQUEST_KEY_LEN: usize = 4096;
 /// Maximum byte length accepted for an auth request `masterPasswordHash` (raw or RSA-encrypted).
 pub const MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN: usize = 2048;
-/// Maximum active (unexpired) auth requests allowed per user within the expiry window.
-pub const MAX_ACTIVE_AUTH_REQUESTS_PER_USER: i64 = 20;
+/// Maximum concurrent unexpired pending auth requests allowed per user.
+pub const MAX_PENDING_AUTH_REQUESTS_PER_USER: i64 = 20;
+
+pub enum CreateAuthRequestResult {
+    Created {
+        auth_request: AuthRequest,
+        device: Device,
+    },
+    ExistingPending(AuthRequest),
+    DuplicateAnswered,
+    DeviceNotFound,
+    TooManyPending,
+}
 
 #[derive(Deserialize)]
 pub struct AuthRequest {
     pub uuid: AuthRequestId,
     pub user_uuid: UserId,
+    #[allow(dead_code, reason = "Ported upstream column; organizations are not ported yet")]
     pub organization_uuid: Option<String>,
 
     pub request_device_identifier: DeviceId,
@@ -56,6 +68,7 @@ pub struct AuthRequest {
 }
 
 impl AuthRequest {
+    #[cfg(test)]
     pub fn new(
         user_uuid: UserId,
         request_device_identifier: DeviceId,
@@ -67,7 +80,7 @@ impl AuthRequest {
         let now = Utc::now().naive_utc();
 
         Self {
-            uuid: AuthRequestId(crate::util::get_uuid()),
+            uuid: AuthRequestId(get_uuid()),
             user_uuid,
             organization_uuid: None,
 
@@ -154,49 +167,108 @@ impl AuthRequest {
 
 /// Database methods
 impl AuthRequest {
-    /// Atomically inserts a new auth request if the user has fewer than
-    /// `MAX_ACTIVE_AUTH_REQUESTS_PER_USER` unexpired requests. Returns `Ok(false)` when at the cap.
-    pub async fn insert(&self, conn: &DbConn) -> ApiResult<bool> {
-        #[derive(Deserialize)]
-        struct IdRow {
-            #[allow(dead_code, reason = "Only row presence is checked")]
-            uuid: AuthRequestId,
-        }
+    /// Atomically verifies `(email, device_identifier, device_type)` for an enabled user,
+    /// deduplicates identical retries within the expiry window, enforces the per-user cap on
+    /// active pending requests, and inserts the new auth request in a single D1 transaction.
+    pub async fn create_for_enabled_device(
+        email: &str,
+        device_identifier: &DeviceId,
+        device_type: i32,
+        request_ip: &str,
+        access_code: &str,
+        public_key: &str,
+        conn: &DbConn,
+    ) -> ApiResult<CreateAuthRequestResult> {
+        let lower_email = email.to_lowercase();
+        let now = Utc::now().naive_utc();
+        let min_creation_date = now - TimeDelta::minutes(AUTH_REQUEST_EXPIRY_MINUTES);
+        let new_uuid = AuthRequestId(get_uuid());
 
-        let min_creation_date = self.creation_date - TimeDelta::minutes(AUTH_REQUEST_EXPIRY_MINUTES);
-        let inserted: Option<IdRow> = conn
-            .query(
-                "INSERT INTO auth_requests (uuid, user_uuid, organization_uuid, request_device_identifier, device_type,
-                    request_ip, response_device_id, access_code, public_key, enc_key, master_password_hash, approved,
-                    creation_date, response_date, authentication_date)
-                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-                WHERE (
-                    SELECT COUNT(*) FROM auth_requests
-                    WHERE user_uuid = ?2 AND creation_date > ?16
-                ) < ?17
-                RETURNING uuid",
-            )
-            .bind(&self.uuid)
-            .bind(&self.user_uuid)
-            .bind(&self.organization_uuid)
-            .bind(&self.request_device_identifier)
-            .bind(self.device_type)
-            .bind(&self.request_ip)
-            .bind(&self.response_device_id)
-            .bind(&self.access_code)
-            .bind(&self.public_key)
-            .bind(&self.enc_key)
-            .bind(&self.master_password_hash)
-            .bind(self.approved)
-            .bind(self.creation_date)
-            .bind(self.response_date)
-            .bind(self.authentication_date)
-            .bind(min_creation_date)
-            .bind(MAX_ACTIVE_AUTH_REQUESTS_PER_USER)
-            .first()
+        let results = conn
+            .batch_results(vec![
+                Device::find_by_uuid_type_and_enabled_mail_query(device_identifier, device_type, &lower_email, conn),
+                conn.query(
+                    "SELECT ar.* FROM auth_requests ar
+                    INNER JOIN users u ON u.uuid = ar.user_uuid
+                    WHERE u.email = ?1
+                        AND u.enabled = 1
+                        AND ar.request_device_identifier = ?2
+                        AND ar.device_type = ?3
+                        AND ar.request_ip = ?4
+                        AND ar.access_code = ?5
+                        AND ar.public_key = ?6
+                        AND ar.creation_date > ?7
+                    ORDER BY ar.creation_date DESC
+                    LIMIT 1",
+                )
+                .bind(&lower_email)
+                .bind(device_identifier)
+                .bind(device_type)
+                .bind(request_ip)
+                .bind(access_code)
+                .bind(public_key)
+                .bind(min_creation_date),
+                conn.query(
+                    "INSERT INTO auth_requests (uuid, user_uuid, organization_uuid, request_device_identifier, device_type,
+                        request_ip, response_device_id, access_code, public_key, enc_key, master_password_hash, approved,
+                        creation_date, response_date, authentication_date)
+                    SELECT ?1, d.user_uuid, NULL, d.uuid, d.atype, ?2, NULL, ?3, ?4, NULL, NULL, NULL, ?5, NULL, NULL
+                    FROM devices d
+                    INNER JOIN users u ON u.uuid = d.user_uuid
+                    WHERE u.email = ?6
+                        AND u.enabled = 1
+                        AND d.uuid = ?7
+                        AND d.atype = ?8
+                        AND NOT EXISTS (
+                            SELECT 1 FROM auth_requests ar
+                            WHERE ar.user_uuid = d.user_uuid
+                                AND ar.request_device_identifier = d.uuid
+                                AND ar.device_type = d.atype
+                                AND ar.request_ip = ?2
+                                AND ar.access_code = ?3
+                                AND ar.public_key = ?4
+                                AND ar.creation_date > ?9
+                        )
+                        AND (
+                            SELECT COUNT(*) FROM auth_requests ar
+                            WHERE ar.user_uuid = d.user_uuid
+                                AND ar.approved IS NULL
+                                AND ar.creation_date > ?9
+                        ) < ?10
+                    RETURNING *",
+                )
+                .bind(&new_uuid)
+                .bind(request_ip)
+                .bind(access_code)
+                .bind(public_key)
+                .bind(now)
+                .bind(&lower_email)
+                .bind(device_identifier)
+                .bind(device_type)
+                .bind(min_creation_date)
+                .bind(MAX_PENDING_AUTH_REQUESTS_PER_USER),
+            ])
             .await
             .map_res("Error saving auth_request")?;
-        Ok(inserted.is_some())
+
+        let Some(device) = first_row::<Device>(&results[0]).map_res("Error loading device")? else {
+            return Ok(CreateAuthRequestResult::DeviceNotFound);
+        };
+
+        if let Some(existing) = first_row::<Self>(&results[1]).map_res("Error loading auth_request")? {
+            if existing.approved.is_none() && !existing.is_expired() {
+                return Ok(CreateAuthRequestResult::ExistingPending(existing));
+            }
+            return Ok(CreateAuthRequestResult::DuplicateAnswered);
+        }
+
+        match first_row::<Self>(&results[2]).map_res("Error saving auth_request")? {
+            Some(auth_request) => Ok(CreateAuthRequestResult::Created {
+                auth_request,
+                device,
+            }),
+            None => Ok(CreateAuthRequestResult::TooManyPending),
+        }
     }
 
     /// Atomically approves a pending, non-expired auth request. Returns `Ok(false)` if it was
@@ -265,18 +337,25 @@ impl AuthRequest {
         Ok(deleted.is_some())
     }
 
-    pub async fn find_by_uuid(uuid: &AuthRequestId, conn: &DbConn) -> Option<Self> {
-        conn.query("SELECT * FROM auth_requests WHERE uuid = ?").bind(uuid).first().await.ok().flatten()
+    pub async fn find_by_uuid(uuid: &AuthRequestId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.query("SELECT * FROM auth_requests WHERE uuid = ?")
+            .bind(uuid)
+            .first()
+            .await
+            .map_res("Error loading auth_request")
     }
 
-    pub async fn find_by_uuid_and_user(uuid: &AuthRequestId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+    pub async fn find_by_uuid_and_user(
+        uuid: &AuthRequestId,
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
         conn.query("SELECT * FROM auth_requests WHERE uuid = ? AND user_uuid = ?")
             .bind(uuid)
             .bind(user_uuid)
             .first()
             .await
-            .ok()
-            .flatten()
+            .map_res("Error loading auth_request")
     }
 
     pub fn find_pending_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -298,37 +377,44 @@ impl AuthRequest {
         conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(user_uuid)
     }
 
-    /// Atomically marks an approved, unexpired auth request as used to log in and scrubs its wrapped
-    /// key material. Returns `false` if it was already used, unapproved, expired, or deleted, so it works only once.
-    pub async fn set_authentication_date(uuid: &AuthRequestId, user_uuid: &UserId, conn: &DbConn) -> ApiResult<bool> {
+    /// Builds a query that atomically marks an approved, unexpired auth request as used to log in
+    /// (requiring the requesting device to still exist) and scrubs its wrapped key material.
+    pub fn set_authentication_date_query<'a>(
+        uuid: &AuthRequestId,
+        user_uuid: &UserId,
+        device_uuid: &DeviceId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        let now = Utc::now().naive_utc();
+        let min_response_date = now - TimeDelta::minutes(AUTH_REQUEST_LOGIN_MINUTES);
+        conn.query(
+            "UPDATE auth_requests
+            SET authentication_date = ?1, enc_key = NULL, master_password_hash = NULL
+            WHERE uuid = ?2
+                AND user_uuid = ?3
+                AND request_device_identifier = ?4
+                AND approved = 1
+                AND authentication_date IS NULL
+                AND response_date IS NOT NULL
+                AND response_date > ?5
+                AND EXISTS (SELECT 1 FROM devices WHERE uuid = ?4 AND user_uuid = ?3)
+            RETURNING uuid",
+        )
+        .bind(now)
+        .bind(uuid)
+        .bind(user_uuid)
+        .bind(device_uuid)
+        .bind(min_response_date)
+    }
+
+    pub fn was_consumed(result: &worker::D1Result) -> ApiResult<bool> {
         #[derive(Deserialize)]
         struct IdRow {
             #[allow(dead_code, reason = "Only row presence is checked")]
             uuid: AuthRequestId,
         }
 
-        let now = Utc::now().naive_utc();
-        let min_response_date = now - TimeDelta::minutes(AUTH_REQUEST_LOGIN_MINUTES);
-        let updated: Option<IdRow> = conn
-            .query(
-                "UPDATE auth_requests
-                SET authentication_date = ?1, enc_key = NULL, master_password_hash = NULL
-                WHERE uuid = ?2
-                    AND user_uuid = ?3
-                    AND approved = 1
-                    AND authentication_date IS NULL
-                    AND response_date IS NOT NULL
-                    AND response_date > ?4
-                RETURNING uuid",
-            )
-            .bind(now)
-            .bind(uuid)
-            .bind(user_uuid)
-            .bind(min_response_date)
-            .first()
-            .await
-            .map_res("Error updating auth request")?;
-        Ok(updated.is_some())
+        Ok(first_row::<IdRow>(result).map_res("Error updating auth request")?.is_some())
     }
 
     pub async fn purge_expired_auth_requests(conn: &DbConn) {

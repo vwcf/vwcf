@@ -1580,6 +1580,13 @@ async function loginWithDevice(masterPasswordHash, token, profileId, deviceIdent
     assert.equal(reqNotice[4][0].Payload.Id, created.id);
     assert.equal(reqNotice[4][0].Payload.UserId, profileId);
 
+    // Retrying the identical create payload is idempotent and returns the same pending request
+    const retriedCreate = await api('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode, publicKey },
+    });
+    assert.equal(retriedCreate.id, created.id);
+
     // Cross-user GET and PUT on another user's auth request are rejected
     assert.equal((await apiRaw(`/api/auth-requests/${created.id}`, { token: otherToken })).status, 400);
     assert.equal(
@@ -1713,13 +1720,18 @@ async function loginWithDevice(masterPasswordHash, token, profileId, deviceIdent
     assert.equal(authRespMsg[4][0].ContextId, approverDeviceId);
     assert.equal(authRespMsg[4][0].Payload.Id, created.id);
 
-    // Re-approving an already answered request fails
+    // Re-approving an already answered request fails, and retrying create with the same accessCode is rejected
     const doubleApprove = await apiRaw(`/api/auth-requests/${created.id}`, {
       method: 'PUT',
       token: approverToken,
       json: { deviceIdentifier: approverDeviceId, key: '2.other', requestApproved: true },
     });
     assert.equal(doubleApprove.status, 400);
+    const lateRetryCreate = await apiRaw('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode, publicKey },
+    });
+    assert.equal(lateRetryCreate.status, 400);
 
     // Fast-approve race: connecting to anonymous-hub AFTER approval still delivers AuthRequestResponseRecieved
     fastAnonWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/anonymous-hub?Token=${created.id}`);
@@ -2781,7 +2793,9 @@ async function accountManagement(initialPasswordHash, publicKey) {
     assert.ok(deletePushUuid);
     await mockPush('/__mock/reset', { method: 'POST' });
   }
+  const authReqBeforeDelete = await createPendingAuthReq(deviceIdentifier, activeDevType);
   await api('/api/accounts/delete', { token, json: { masterPasswordHash: rotKeyHash } });
+  await assertAuthReqDeleted(authReqBeforeDelete, 'account deletion');
   if (deleteAttUrl) {
     assert.equal((await fetchBytes(deleteAttUrl)).status, 404, 'account delete must remove R2 attachments');
   }
