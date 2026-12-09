@@ -856,17 +856,23 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
     data.validate(&user, true, &conn).await?;
 
-    // The devices are deleted in the batch below, so load their push UUIDs beforehand
+    user.security_stamp = get_uuid();
+    user.reset_stamp_exception();
+
+    // Capture active push UUIDs atomically in the same batch right before deleting devices.
+    let mut queries = Vec::with_capacity(3);
+    if CONFIG.push_enabled() {
+        queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
+    }
+    queries.push(user.save_query(&conn)?);
+    queries.push(Device::delete_all_by_user_query(&user.uuid, &conn));
+
+    let results = conn.batch_results(queries).await.map_res("Error deauthorizing sessions")?;
     let push_ids = if CONFIG.push_enabled() {
-        Device::find_push_uuids_by_user(&user.uuid, &conn).await
+        Device::push_uuids_from_result(&results[0])?
     } else {
         Vec::new()
     };
-    user.security_stamp = get_uuid();
-    user.reset_stamp_exception();
-    conn.batch(vec![user.save_query(&conn)?, Device::delete_all_by_user_query(&user.uuid, &conn)])
-        .await
-        .map_res("Error deauthorizing sessions")?;
 
     nt.send_logout_and_unregister(&user, None, push_ids).await;
 
@@ -885,13 +891,20 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 
     data.validate(&user, true, &conn).await?;
 
-    // The devices are deleted together with the user, so load their push UUIDs beforehand
+    // Capture active push UUIDs atomically in the same batch right before deleting the user/devices.
+    let mut queries = Vec::with_capacity(21);
+    if CONFIG.push_enabled() {
+        queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
+    }
+    queries.extend(user.delete_queries(&conn));
+
+    let results = conn.batch_results(queries).await.map_res("Error deleting user")?;
     let push_ids = if CONFIG.push_enabled() {
-        Device::find_push_uuids_by_user(&user.uuid, &conn).await
+        Device::push_uuids_from_result(&results[0])?
     } else {
         Vec::new()
     };
-    user.delete(&conn).await?;
+
     nt.send_logout_and_unregister(&user, None, push_ids).await;
     Ok(())
 }
@@ -1117,14 +1130,24 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         return Ok(());
     }
 
-    // Commit `(push_token, push_uuid)` to D1 before calling the relay so concurrent `clear-token`
-    // requests can observe and clear it, and `register_push_device` can detect and compensate if
-    // the row was cleared or superseded while `/push/register` was in flight.
-    let previous_token = device.push_token.clone();
-    let (_push_uuid, committed_at) = device.set_push_registration(token.clone(), &conn).await?;
+    // Skip the D1 write when `(push_token, push_uuid)` already match, while still re-registering
+    // with the relay so tokens saved while push was disabled or migrated from SQLite self-heal.
+    let already_stored = device.push_token.as_ref() == Some(&token) && device.push_uuid.is_some();
+    let rollback = if already_stored {
+        None
+    } else {
+        // Commit `(push_token, push_uuid)` to D1 before calling the relay so concurrent
+        // `clear-token` requests can observe and clear it, and `register_push_device` can detect
+        // and compensate if the row was cleared or superseded while `/push/register` was in flight.
+        let previous_token = device.push_token.clone();
+        let (_push_uuid, committed_at) = device.set_push_registration(token.clone(), &conn).await?;
+        Some((committed_at, previous_token))
+    };
 
     if let Err(e) = register_push_device(&mut device, &conn).await {
-        device.rollback_push_token(committed_at, &token, previous_token.as_deref(), &conn).await;
+        if let Some((committed_at, previous_token)) = rollback {
+            device.rollback_push_token(committed_at, &token, previous_token.as_deref(), &conn).await;
+        }
         return Err(e);
     }
 
@@ -1135,25 +1158,24 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
 async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
-    let devices = if CONFIG.push_enabled() {
-        let devices = Device::find_all_by_uuid(&device_id, &conn).await?;
-        if devices.is_empty() {
-            return Ok(());
-        }
-        devices
-    } else {
-        Vec::new()
-    };
+    if !CONFIG.push_enabled() {
+        return Device::clear_push_token_by_uuid(&device_id, &conn).await;
+    }
 
-    // Clear the stored push token before contacting the relay (matching upstream) so relay
-    // outages never leave a logged-out device's push token stuck in D1.
-    Device::clear_push_token_by_uuid(&device_id, &conn).await?;
+    // Atomically read active mobile push UUIDs and clear stored push tokens/UUIDs in one D1 batch
+    // so relay outages never leave tokens in D1 and there is no race window between read and clear.
+    let results = conn
+        .batch_results(vec![
+            Device::find_push_uuids_by_uuid_query(&device_id, &conn),
+            Device::clear_push_token_by_uuid_query(&device_id, &conn),
+        ])
+        .await
+        .map_res("Error clearing device push token")?;
+    let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
-    for device in &devices {
-        if device.is_push_device()
-            && device.push_token.is_some()
-            && let Err(e) = unregister_push_device(device.push_uuid.as_ref()).await
+    for push_id in &push_ids {
+        if let Err(e) = unregister_push_device(Some(push_id)).await
             && first_err.is_none()
         {
             first_err = Some(e);

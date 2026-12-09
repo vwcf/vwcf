@@ -16,7 +16,7 @@ use crate::{
     api::{ApiResult, EmptyResult, UpdateType},
     db::{
         DbConn,
-        models::{Cipher, Device, Folder, PushId, User},
+        models::{Cipher, Device, Folder, PushId, User, UserId},
     },
     util::format_date,
 };
@@ -383,6 +383,34 @@ async fn schedule_push(ctx: Option<&worker::Context>, notification_data: Value) 
     }
 }
 
+/// Dispatches a push notification without blocking the HTTP response on D1 or relay I/O.
+/// Skips D1 altogether when `known_has_push_device` is true (e.g. acting mobile device).
+async fn schedule_push_if_user_has_device(
+    user_id: UserId,
+    known_has_push_device: bool,
+    notification_data: Value,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    if known_has_push_device {
+        schedule_push(ctx, notification_data).await;
+        return;
+    }
+    if let Some(ctx) = ctx {
+        ctx.wait_until(async move {
+            let Ok(conn) = DbConn::get() else {
+                error!("Error getting DB while checking push devices for user {user_id}");
+                return;
+            };
+            if Device::check_user_has_push_device(&user_id, &conn).await {
+                send_to_push_relay(notification_data).await;
+            }
+        });
+    } else if Device::check_user_has_push_device(&user_id, conn).await {
+        send_to_push_relay(notification_data).await;
+    }
+}
+
 pub async fn push_cipher_update(
     ut: UpdateType,
     cipher: &Cipher,
@@ -390,33 +418,26 @@ pub async fn push_cipher_update(
     conn: &DbConn,
     ctx: Option<&worker::Context>,
 ) {
-    // We shouldn't send a push notification on cipher update if the cipher belongs to an organization,
-    // this isn't implemented in the upstream server too.
-    if cipher.organization_uuid.is_some() {
+    let Some(data) = cipher_update_payload(ut, cipher, device) else {
         return;
-    }
+    };
     let Some(user_id) = &cipher.user_uuid else {
-        debug!("Cipher has no uuid");
         return;
     };
 
-    if Device::check_user_has_push_device(user_id, conn).await
-        && let Some(data) = cipher_update_payload(ut, cipher, device)
-    {
-        schedule_push(ctx, data).await;
-    }
+    schedule_push_if_user_has_device(user_id.clone(), device.has_registered_push_for(user_id), data, conn, ctx).await;
 }
 
 pub async fn push_logout(user: &User, acting_device: Option<&Device>, conn: &DbConn, ctx: Option<&worker::Context>) {
-    if Device::check_user_has_push_device(&user.uuid, conn).await {
-        push_logout_to_relay(user, acting_device, ctx).await;
-    }
-}
-
-// Sends the logout without checking for push devices first.
-// Needed after deleting a user or its devices, when the devices are already gone from the database.
-pub async fn push_logout_to_relay(user: &User, acting_device: Option<&Device>, ctx: Option<&worker::Context>) {
-    schedule_push(ctx, logout_payload(user, acting_device)).await;
+    let known_has_push_device = acting_device.is_some_and(|d| d.has_registered_push_for(&user.uuid));
+    schedule_push_if_user_has_device(
+        user.uuid.clone(),
+        known_has_push_device,
+        logout_payload(user, acting_device),
+        conn,
+        ctx,
+    )
+    .await;
 }
 
 /// Sends a logout notification while devices are still registered at the relay, then best-effort
@@ -450,9 +471,8 @@ pub async fn push_user_update(
     conn: &DbConn,
     ctx: Option<&worker::Context>,
 ) {
-    if Device::check_user_has_push_device(&user.uuid, conn).await {
-        schedule_push(ctx, user_update_payload(ut, user, push_uuid)).await;
-    }
+    schedule_push_if_user_has_device(user.uuid.clone(), false, user_update_payload(ut, user, push_uuid), conn, ctx)
+        .await;
 }
 
 pub async fn push_folder_update(
@@ -462,9 +482,14 @@ pub async fn push_folder_update(
     conn: &DbConn,
     ctx: Option<&worker::Context>,
 ) {
-    if Device::check_user_has_push_device(&folder.user_uuid, conn).await {
-        schedule_push(ctx, folder_update_payload(ut, folder, device)).await;
-    }
+    schedule_push_if_user_has_device(
+        folder.user_uuid.clone(),
+        device.has_registered_push_for(&folder.user_uuid),
+        folder_update_payload(ut, folder, device),
+        conn,
+        ctx,
+    )
+    .await;
 }
 
 // Sends (`push_send_update`) and login-with-device (`push_auth_request`, `push_auth_response`)

@@ -405,11 +405,11 @@ impl User {
         self.save_query(conn)?.execute().await.map_res("Error saving user")
     }
 
-    /// Deletes the user and all owned rows in one atomic D1 batch, in foreign-key-safe order.
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+    /// Builds the queries that delete the user and all owned rows in foreign-key-safe order.
+    pub fn delete_queries<'a>(&self, conn: &'a DbConn) -> Vec<Query<'a>> {
         // Organization last-owner check will be added when organizations are ported.
         let lower_email = self.email.to_lowercase();
-        conn.batch(vec![
+        vec![
             conn.query("DELETE FROM sends WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM emergency_access WHERE grantor_uuid = ? OR grantee_uuid = ? OR email = ?")
                 .bind(&self.uuid)
@@ -455,9 +455,7 @@ impl User {
             conn.query("DELETE FROM sso_users WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM invitations WHERE email = ?").bind(&lower_email),
             conn.query("DELETE FROM users WHERE uuid = ?").bind(&self.uuid),
-        ])
-        .await
-        .map_res("Error deleting user")
+        ]
     }
 
     pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {

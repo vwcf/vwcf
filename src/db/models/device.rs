@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, Query, id_to_sql, sqlite},
+    db::{DbConn, Query, id_to_sql, rows, sqlite},
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -78,6 +78,10 @@ impl Device {
 
     pub fn is_push_device(&self) -> bool {
         matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
+    }
+
+    pub fn has_registered_push_for(&self, user_uuid: &UserId) -> bool {
+        self.user_uuid == *user_uuid && self.is_push_device() && self.push_token.is_some()
     }
 
     pub fn is_mobile(&self) -> bool {
@@ -282,28 +286,28 @@ impl Device {
         Ok(row.push_uuid)
     }
 
-    pub async fn find_all_by_uuid(uuid: &DeviceId, conn: &DbConn) -> ApiResult<Vec<Self>> {
-        conn.query("SELECT * FROM devices WHERE uuid = ?").bind(uuid).all().await.map_res("Error loading devices")
+    pub fn find_push_uuids_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
+        )
+        .bind(uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
     }
 
-    pub async fn find_push_uuids_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<PushId> {
-        match conn
-            .query(
-                "SELECT push_uuid FROM devices \
-                 WHERE user_uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
-            )
-            .bind(user_uuid)
-            .bind(DeviceType::Android as i32)
-            .bind(DeviceType::Ios as i32)
-            .all::<PushUuidRow>()
-            .await
-        {
-            Ok(rows) => rows.into_iter().map(|r| r.push_uuid).collect(),
-            Err(e) => {
-                error!("Error loading push devices for user {user_uuid}: {e:?}");
-                Vec::new()
-            }
-        }
+    pub fn find_push_uuids_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE user_uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
+        )
+        .bind(user_uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+    }
+
+    pub fn push_uuids_from_result(result: &worker::D1Result) -> ApiResult<Vec<PushId>> {
+        Ok(rows::<PushUuidRow>(result)?.into_iter().map(|r| r.push_uuid).collect())
     }
 
     pub async fn check_user_has_push_device(user_uuid: &UserId, conn: &DbConn) -> bool {
@@ -329,15 +333,20 @@ impl Device {
         conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(user_uuid)
     }
 
-    pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
-        // Clear both `push_token` and `push_uuid` so any subsequent registration gets a fresh,
+    pub fn clear_push_token_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
+        // Clear both `push_token` and `push_uuid` only when a token is stored, so repeated or
+        // non-push clear-token calls write 0 rows and subsequent registrations get a fresh,
         // disjoint `push_uuid` that an in-flight `/push/delete` for the old ID cannot remove.
-        conn.query("UPDATE devices SET push_token = NULL, push_uuid = NULL, updated_at = ? WHERE uuid = ?")
-            .bind(Utc::now().naive_utc())
-            .bind(uuid)
-            .execute()
-            .await
-            .map_res("Error removing push token")
+        conn.query(
+            "UPDATE devices SET push_token = NULL, push_uuid = NULL, updated_at = ? \
+             WHERE uuid = ? AND push_token IS NOT NULL",
+        )
+        .bind(Utc::now().naive_utc())
+        .bind(uuid)
+    }
+
+    pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
+        Self::clear_push_token_by_uuid_query(uuid, conn).execute().await.map_res("Error removing push token")
     }
 
     /// Generates chunked multi-row refresh-token updates (3 params/device -> 30 devices/query <= 100 D1 limit).
@@ -525,7 +534,14 @@ mod tests {
         assert!(!ios.is_new());
         assert!(ios.updated_at > ios.created_at);
 
-        let web = Device::new(DeviceId("dev-w".to_owned()), UserId::from("u1"), "Firefox".to_owned(), 10);
+        let mut web = Device::new(DeviceId("dev-w".to_owned()), UserId::from("u1"), "Firefox".to_owned(), 10);
         assert!(!web.is_push_device());
+        web.push_token = Some("tok".to_owned());
+        assert!(!web.has_registered_push_for(&UserId::from("u1")));
+
+        assert!(!ios.has_registered_push_for(&UserId::from("u1")));
+        ios.push_token = Some("apns-tok".to_owned());
+        assert!(ios.has_registered_push_for(&UserId::from("u1")));
+        assert!(!ios.has_registered_push_for(&UserId::from("u2")));
     }
 }
