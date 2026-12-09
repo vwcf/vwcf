@@ -286,7 +286,7 @@ pub struct CipherData {
     // 'Attachments' is unused, contains map of {id: filename}
     #[allow(dead_code, reason = "Part of upstream CipherData schema")]
     attachments: Option<Value>,
-    attachments2: Option<HashMap<AttachmentId, Attachments2Data>>,
+    pub attachments2: Option<HashMap<AttachmentId, Attachments2Data>>,
 
     // The revision datetime (in ISO 8601 format) of the client's local copy
     // of the cipher. This is used to prevent a client from updating a cipher
@@ -931,8 +931,8 @@ async fn post_attachment_v2(
     }
 
     let max_bytes = attachment_max_bytes(&cipher)?;
-    if let Some(size_limit) = attachment_size_limit(&cipher, 0, &conn).await?
-        && file_size > size_limit
+    if let Some(limit) = max_bytes
+        && file_size > limit
     {
         err!("Attachment storage limit exceeded with this file");
     }
@@ -941,7 +941,12 @@ async fn post_attachment_v2(
     let attachment =
         Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
     if !attachment.insert_for_user(&headers.user.uuid, max_bytes, None, &conn).await? {
-        err!("Attachment storage limit exceeded with this file");
+        if max_bytes.is_some() {
+            // Re-check remaining space to distinguish a completely full quota from a file too large.
+            attachment_size_limit(&cipher, 0, &conn).await?;
+            err!("Attachment storage limit exceeded with this file");
+        }
+        err!("Cipher doesn't exist");
     }
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 

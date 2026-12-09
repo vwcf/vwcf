@@ -631,6 +631,7 @@ fn validate_keydata(
     existing_ciphers: &[Cipher],
     existing_folders: &[Folder],
     existing_sends: &[DbSend],
+    existing_attachments: &HashMap<(CipherId, String), Attachment>,
     user: &User,
 ) -> EmptyResult {
     let mp = &data.account_unlock_data.master_password_unlock_data;
@@ -715,6 +716,31 @@ fn validate_keydata(
         err!("All existing sends must be included in the rotation")
     }
 
+    // Check that all existing personal cipher attachments are included with valid rotated metadata
+    let mut provided_attachments = HashSet::new();
+    for cipher in data.account_data.ciphers.iter().filter(|c| c.organization_id.is_none()) {
+        let Some(cipher_id) = cipher.id.as_ref() else {
+            continue;
+        };
+        if let Some(attachments) = &cipher.attachments2 {
+            for (att_id, att_data) in attachments {
+                let key = (cipher_id.clone(), att_id.to_lowercase());
+                if !existing_attachments.contains_key(&key) {
+                    continue;
+                }
+                if att_data.key.trim().is_empty() || att_data.file_name.trim().is_empty() {
+                    err!("Attachment key and fileName are required during key rotation")
+                }
+                if !provided_attachments.insert(key) {
+                    err!("Duplicate attachment in key rotation")
+                }
+            }
+        }
+    }
+    if provided_attachments.len() != existing_attachments.len() {
+        err!("All existing attachments must be included in the rotation")
+    }
+
     Ok(())
 }
 
@@ -741,13 +767,22 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     let mut existing_ciphers = rows::<Cipher>(&results[0])?;
     let mut existing_folders = rows::<Folder>(&results[1])?;
     let mut existing_sends = rows::<DbSend>(&results[2])?;
-    let existing_attachments_vec = rows::<Attachment>(&results[3])?;
+    let personal_cipher_ids: HashSet<CipherId> = existing_ciphers.iter().map(|c| c.uuid.clone()).collect();
+    let existing_attachments_vec: Vec<Attachment> =
+        rows::<Attachment>(&results[3])?.into_iter().filter(|a| personal_cipher_ids.contains(&a.cipher_uuid)).collect();
     let existing_attachment_ids: HashSet<String> =
         existing_attachments_vec.iter().map(|a| a.id.to_lowercase()).collect();
     let mut existing_attachments: HashMap<(CipherId, String), Attachment> =
         existing_attachments_vec.into_iter().map(|a| ((a.cipher_uuid.clone(), a.id.to_lowercase()), a)).collect();
 
-    validate_keydata(&data, &existing_ciphers, &existing_folders, &existing_sends, &headers.user)?;
+    validate_keydata(
+        &data,
+        &existing_ciphers,
+        &existing_folders,
+        &existing_sends,
+        &existing_attachments,
+        &headers.user,
+    )?;
 
     let valid_folder_ids: HashSet<FolderId> = existing_folders.iter().map(|f| f.uuid.clone()).collect();
 

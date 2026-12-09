@@ -198,16 +198,7 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
             let Some(limit_bytes) = limit_kb.checked_mul(1024) else {
                 err!("Send size overflow");
             };
-            let Some(already_used) = Send::size_by_user(&headers.user.uuid, &conn).await? else {
-                err!("Existing sends overflow")
-            };
-            let Some(left) = limit_bytes.checked_sub(already_used) else {
-                err!("Send size overflow");
-            };
-            if left <= 0 {
-                err!("Send storage limit reached! Delete some sends to free up space")
-            }
-            if file_length > i64::clamp(left, 0, SIZE_525_MB) {
+            if file_length > limit_bytes.min(SIZE_525_MB) {
                 err!("Send storage limit exceeded with this file");
             }
             Some(limit_bytes)
@@ -234,6 +225,14 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
     o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
     send.data = serde_json::to_string(&data_value)?;
     if !send.insert_file_send(&user_uuid, file_length, max_bytes, &conn).await? {
+        if let Some(limit_bytes) = max_bytes {
+            let Some(already_used) = Send::size_by_user(&user_uuid, &conn).await? else {
+                err!("Existing sends overflow")
+            };
+            if limit_bytes.saturating_sub(already_used) <= 0 {
+                err!("Send storage limit reached! Delete some sends to free up space")
+            }
+        }
         err!("Send storage limit exceeded with this file");
     }
 

@@ -308,7 +308,18 @@ impl Send {
             uuid: SendId,
         }
 
-        let max_existing = max_bytes.map(|limit| limit.saturating_sub(file_length));
+        let max_existing = match max_bytes {
+            Some(limit) => {
+                let Some(rem) = limit.checked_sub(file_length) else {
+                    return Ok(false);
+                };
+                if rem < 0 {
+                    return Ok(false);
+                }
+                Some(rem)
+            }
+            None => None,
+        };
         let now = Utc::now().naive_utc();
         self.revision_date = now;
 

@@ -112,6 +112,7 @@ impl Attachment {
                 "INSERT INTO attachments (id, cipher_uuid, file_name, file_size, akey)
                 SELECT ?1, ?2, ?3, ?4, ?5
                 WHERE EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?2 AND user_uuid = ?6)
+                  AND (?8 IS NULL OR EXISTS (SELECT 1 FROM attachments WHERE id = ?8 AND cipher_uuid = ?2))
                   AND (?7 IS NULL OR (
                       SELECT COALESCE(SUM(attachments.file_size), 0)
                       FROM attachments
