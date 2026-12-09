@@ -135,6 +135,8 @@ make_config! {
     password_iterations:    i32 = 100_000;
     /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
     password_hints_allowed: bool = true;
+    /// Enable WebSocket notifications |> Controls whether clients can connect to `/notifications/hub` for live sync.
+    enable_websocket:       bool = true;
     /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
     client_suppress_onboarding: bool = true;
     /// Fill Assist Rules URL |> HTTPS URL for the server-wide Fill Assist rules feed base directory.
@@ -416,6 +418,7 @@ mod tests {
     fn validate_config_accepts_defaults_and_rejects_invalid() {
         let defaults = default_items();
         assert!(defaults.client_suppress_onboarding);
+        assert!(defaults.enable_websocket);
         assert!(validate_config(&defaults).is_ok());
 
         let mut bad = default_items();

@@ -16,8 +16,8 @@ database schema and setting names, and it serves the same web vault. It currentl
 **Vaultwarden 1.37.5** with web vault **2026.10.1**.
 
 > [!NOTE]
-> vwcf is new. Personal vaults work. Organizations, two-step login, Sends, attachments and
-> live sync are not available yet, see [Features](#features).
+> vwcf is new. Personal vaults work. Organizations, two-step login, Sends and attachments
+> are not available yet, see [Features](#features).
 
 ## Features
 
@@ -28,7 +28,7 @@ database schema and setting names, and it serves the same web vault. It currentl
 | Items and folders: create, edit, move, favorite, archive, trash and restore | ✅ |
 | Equivalent domains | ✅ |
 | Website icons, through an icon service | ✅ |
-| Live sync between devices | Not yet. Clients sync when they open and on demand |
+| Live sync between devices | ✅ |
 | Change password or KDF, rotate key, devices, import, delete account | ✅ |
 | Two-step login | Not yet. Accounts that use it can't log in |
 | Attachments and Sends | Not yet |

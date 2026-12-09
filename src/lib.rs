@@ -25,6 +25,7 @@ use std::sync::OnceLock;
 use axum::response::IntoResponse;
 use worker::{Context, Env, HttpRequest, event};
 
+pub use api::NotificationHub;
 pub use config::CONFIG;
 pub use error::{Error, MapResult};
 
