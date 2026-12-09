@@ -122,13 +122,6 @@ struct PushUuidRow {
     push_uuid: PushId,
 }
 
-#[derive(Deserialize)]
-struct PushRegistrationRow {
-    push_uuid: PushId,
-    #[serde(deserialize_with = "sqlite::datetime")]
-    updated_at: NaiveDateTime,
-}
-
 /// Database methods
 impl Device {
     pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
@@ -179,16 +172,18 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
-    /// Updates only `updated_at` so login never overwrites concurrent `push_token` or `refresh_token` changes.
-    pub async fn touch(&mut self, conn: &DbConn) -> EmptyResult {
+    /// Builds a query updating only `updated_at` so login/refresh never overwrites concurrent
+    /// `push_token`, `push_uuid`, or `refresh_token` changes (or resurrects a deleted device).
+    pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = self.next_updated_at();
         conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
             .bind(self.updated_at)
             .bind(&self.uuid)
             .bind(&self.user_uuid)
-            .execute()
-            .await
-            .map_res("Error updating device timestamp")
+    }
+
+    pub async fn touch(&mut self, conn: &DbConn) -> EmptyResult {
+        self.touch_query(conn).execute().await.map_res("Error updating device timestamp")
     }
 
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.
@@ -211,10 +206,10 @@ impl Device {
     pub async fn set_push_registration(&mut self, token: String, conn: &DbConn) -> ApiResult<(PushId, NaiveDateTime)> {
         let candidate = PushId(get_uuid());
         let next_ts = self.next_updated_at();
-        let row: Option<PushRegistrationRow> = conn
+        let row: Option<PushUuidRow> = conn
             .query(
                 "UPDATE devices SET push_token = ?, push_uuid = COALESCE(push_uuid, ?), updated_at = ? \
-                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid, updated_at",
+                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid",
             )
             .bind(&token)
             .bind(&candidate)
@@ -229,14 +224,15 @@ impl Device {
         };
         self.push_token = Some(token);
         self.push_uuid = Some(row.push_uuid.clone());
-        self.updated_at = row.updated_at;
-        Ok((row.push_uuid, row.updated_at))
+        self.updated_at = next_ts;
+        Ok((row.push_uuid, next_ts))
     }
 
     /// Best-effort rollback of `push_token` after a failed `/push/register`, guarded by the
-    /// committed `(updated_at, push_token)` so a newer concurrent write is never clobbered.
+    /// committed `(push_uuid, updated_at, push_token)` so a newer concurrent write is never clobbered.
     pub async fn rollback_push_token(
         &self,
+        expected_push_uuid: &PushId,
         expected_updated_at: NaiveDateTime,
         token: &str,
         previous_token: Option<&str>,
@@ -245,11 +241,12 @@ impl Device {
         if let Err(e) = conn
             .query(
                 "UPDATE devices SET push_token = ? \
-                 WHERE uuid = ? AND user_uuid = ? AND updated_at = ? AND push_token = ?",
+                 WHERE uuid = ? AND user_uuid = ? AND push_uuid = ? AND updated_at = ? AND push_token = ?",
             )
             .bind(previous_token)
             .bind(&self.uuid)
             .bind(&self.user_uuid)
+            .bind(expected_push_uuid)
             .bind(expected_updated_at)
             .bind(token)
             .execute()
@@ -334,15 +331,12 @@ impl Device {
     }
 
     pub fn clear_push_token_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
-        // Clear both `push_token` and `push_uuid` only when a token is stored, so repeated or
-        // non-push clear-token calls write 0 rows and subsequent registrations get a fresh,
-        // disjoint `push_uuid` that an in-flight `/push/delete` for the old ID cannot remove.
-        conn.query(
-            "UPDATE devices SET push_token = NULL, push_uuid = NULL, updated_at = ? \
-             WHERE uuid = ? AND push_token IS NOT NULL",
-        )
-        .bind(Utc::now().naive_utc())
-        .bind(uuid)
+        // Clear both `push_token` and `push_uuid` only when a token is stored (without touching
+        // `updated_at`, matching upstream so `is_new()` cannot regress), so repeated or non-push
+        // clear-token calls write 0 rows and subsequent registrations get a fresh, disjoint
+        // `push_uuid` that an in-flight `/push/delete` for the old ID cannot remove.
+        conn.query("UPDATE devices SET push_token = NULL, push_uuid = NULL WHERE uuid = ? AND push_token IS NOT NULL")
+            .bind(uuid)
     }
 
     pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {

@@ -1140,13 +1140,13 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         // `clear-token` requests can observe and clear it, and `register_push_device` can detect
         // and compensate if the row was cleared or superseded while `/push/register` was in flight.
         let previous_token = device.push_token.clone();
-        let (_push_uuid, committed_at) = device.set_push_registration(token.clone(), &conn).await?;
-        Some((committed_at, previous_token))
+        let (push_uuid, committed_at) = device.set_push_registration(token.clone(), &conn).await?;
+        Some((push_uuid, committed_at, previous_token))
     };
 
     if let Err(e) = register_push_device(&mut device, &conn).await {
-        if let Some((committed_at, previous_token)) = rollback {
-            device.rollback_push_token(committed_at, &token, previous_token.as_deref(), &conn).await;
+        if let Some((push_uuid, committed_at, previous_token)) = rollback {
+            device.rollback_push_token(&push_uuid, committed_at, &token, previous_token.as_deref(), &conn).await;
         }
         return Err(e);
     }

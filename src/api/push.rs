@@ -61,7 +61,7 @@ fn invalidate_cached_token(cache: &mut LocalAuthPushToken, failed_token: &str) {
 }
 
 fn store_cached_token(cache: &mut LocalAuthPushToken, access_token: String, valid_until: DateTime<Utc>) {
-    if cache.access_token.is_empty() || valid_until >= cache.valid_until {
+    if cache.access_token.is_empty() || valid_until > cache.valid_until {
         cache.valid_until = valid_until;
         cache.access_token = access_token;
     }
@@ -291,11 +291,11 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         return Ok(());
     }
 
-    if device.push_token.is_none() {
+    let Some(registered_token) = device.push_token.clone() else {
         warn!("Skipping the registration of the device {:?} because the push_token field is empty.", device.uuid);
         warn!("To get rid of this message you need to logout, clear the app data and login again on the device.");
         return Ok(());
-    }
+    };
 
     // Atomically establish a persistent push_uuid in D1 before calling the relay, so concurrent
     // registrations converge on one ID and relay calls cannot be orphaned by a DB failure.
@@ -306,7 +306,6 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
             format!("{e:?}")
         ),
     };
-    let registered_token = device.push_token.clone().unwrap_or_default();
 
     debug!("Registering Device {registered_push_uuid:?}");
 
@@ -550,8 +549,10 @@ mod tests {
         assert_eq!(cache.access_token, "tok-new");
         assert_eq!(cache.valid_until, valid_until);
 
-        // Storing an older token does not clobber a newer cached token
+        // Storing an older or same-expiry token does not clobber a newer cached token
         store_cached_token(&mut cache, "tok-stale".to_owned(), valid_until - TimeDelta::seconds(10));
+        assert_eq!(cache.access_token, "tok-new");
+        store_cached_token(&mut cache, "tok-same-ts".to_owned(), valid_until);
         assert_eq!(cache.access_token, "tok-new");
         store_cached_token(&mut cache, "tok-newer".to_owned(), valid_until + TimeDelta::seconds(10));
         assert_eq!(cache.access_token, "tok-newer");

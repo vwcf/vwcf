@@ -213,7 +213,7 @@ async function tokens(masterPasswordHash) {
 
   await liveSync(refreshed.access_token, profile.id, deviceIdentifier);
   if (PUSH_MOCK_URL) {
-    await pushRelay(masterPasswordHash, profile.id);
+    await pushRelay(masterPasswordHash, profile.id, refreshed.access_token, deviceIdentifier);
   }
 }
 
@@ -239,7 +239,7 @@ async function waitForPushEvent(predicate, desc, timeoutMs = 5000) {
   throw new Error(`Timed out waiting for push event (${desc}); seen=${JSON.stringify(state.events)}`);
 }
 
-async function pushRelay(masterPasswordHash, profileId) {
+async function pushRelay(masterPasswordHash, profileId, webToken, webDeviceId) {
   step('mobile push relay registration, sync notifications, token refresh and unregistration');
 
   // Non-push devices (web) must not trigger token fetches or relay requests.
@@ -263,13 +263,13 @@ async function pushRelay(masterPasswordHash, profileId) {
     });
 
   // First login creates the device (is_new == true, no push_token yet) -> no relay call.
-  // `Device::save_query` advances `updated_at` past `created_at` even within the same millisecond.
+  // `Device::touch` advances `updated_at` past `created_at` even within the same millisecond.
   const firstLogin = await mobileLogin();
   const afterFirstLogin = await mockPush('/__mock/state');
   assert.equal(afterFirstLogin.events.length, 0);
 
-  // A transient relay failure during token registration must not persist the token in D1,
-  // so retrying with the exact same token still calls /push/register.
+  // A transient relay failure during token registration must roll back push_token in D1
+  // (proven by clear-token emitting 0 /push/delete calls afterward).
   await mockPush('/__mock/fail-next', { json: { path: '/push/register', status: 503 } });
   const failedReg = await apiRaw(`/api/devices/identifier/${mobileDeviceId}/token`, {
     method: 'PUT',
@@ -277,6 +277,8 @@ async function pushRelay(masterPasswordHash, profileId) {
     json: { pushToken: 'fcm-token-1' },
   });
   assert.equal(failedReg.status, 400);
+  await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
+  assert.equal((await mockPush('/__mock/state')).events.length, 0, 'failed registration must roll back D1 push_token');
 
   // Retrying registration with the same token succeeds and calls /push/register.
   await api(`/api/devices/identifier/${mobileDeviceId}/token`, {
@@ -415,6 +417,19 @@ async function pushRelay(masterPasswordHash, profileId) {
   assert.equal(settingsPush.body.deviceId, pushUuid);
   assert.equal(afterRetry.tokenRequests.length, 2, '401 should refresh the push auth token once');
 
+  // Web-device mutation exercises the `known_has_push_device = false` background D1 check in wait_until.
+  const webFolder = await api('/api/folders', { token: webToken, json: { name: '2.web-to-mobile-folder' } });
+  const { match: webFolderCreate } = await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 7 && e.body.payload?.id === webFolder.id,
+    'SyncFolderCreate from web device',
+  );
+  assert.equal(webFolderCreate.body.identifier, webDeviceId);
+  await api(`/api/folders/${webFolder.id}`, { method: 'DELETE', token: webToken });
+  await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 3 && e.body.payload?.id === webFolder.id,
+    'SyncFolderDelete from web device',
+  );
+
   // Clearing the token unregisters from the push relay once and stops further push sends.
   await mockPush('/__mock/reset', { method: 'POST' });
   await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
@@ -427,16 +442,27 @@ async function pushRelay(masterPasswordHash, profileId) {
   await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
   assert.equal((await mockPush('/__mock/state')).events.length, 1);
 
-  // Even when /push/delete fails at the relay, clear-token must still clear push_token in D1
-  // so subsequent mutations do not keep sending pushes for a logged-out device.
+  // Even when /push/delete fails at the relay, clear-token must still clear push_token and
+  // push_uuid in D1 (proven by a subsequent clear-token emitting 0 /push/delete calls and the
+  // next registration receiving a fresh push_uuid).
+  await mockPush('/__mock/reset', { method: 'POST' });
   await api(`/api/devices/identifier/${mobileDeviceId}/token`, {
     method: 'PUT',
     token,
     json: { pushToken: 'fcm-token-clear-fail' },
   });
+  const clearFailPushUuid = (await mockPush('/__mock/state')).events.find(
+    (e) => e.path === '/push/register' && e.body.pushToken === 'fcm-token-clear-fail',
+  )?.body?.deviceId;
+  assert.ok(clearFailPushUuid);
+  assert.notEqual(clearFailPushUuid, pushUuid, 'clear-token rotates push_uuid');
+
+  await mockPush('/__mock/reset', { method: 'POST' });
   await mockPush('/__mock/fail-next', { json: { path: '/push/delete', status: 503 } });
   const failedClear = await apiRaw(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
   assert.equal(failedClear.status, 400);
+  await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
+  assert.equal((await mockPush('/__mock/state')).events.length, 0, 'failed /push/delete must still clear D1 push_token');
 
   // Concurrent race test: hold /push/register open while clear-token runs; when /push/register
   // completes after clear-token, reconciliation must compensate with /push/delete so the cleared
@@ -456,7 +482,11 @@ async function pushRelay(masterPasswordHash, profileId) {
     );
     assert.equal(raceHeld.heldCount, 1);
     racePushUuid = heldReg.body.deviceId;
-    assert.notEqual(racePushUuid, pushUuid, 'clear-token rotates push_uuid so old deletes cannot hit new registrations');
+    assert.notEqual(
+      racePushUuid,
+      clearFailPushUuid,
+      'failed clear-token must still clear push_uuid so the next registration gets a fresh ID',
+    );
 
     // Run clear-token while PUT /token is still waiting on the relay.
     await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
