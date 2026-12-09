@@ -114,6 +114,7 @@ async function register() {
 
 async function tokens(masterPasswordHash) {
   step('log in and refresh the token');
+  const deviceIdentifier = randomUUID();
   const login = await api('/identity/connect/token', {
     form: {
       grant_type: 'password',
@@ -122,7 +123,7 @@ async function tokens(masterPasswordHash) {
       scope: 'api offline_access',
       client_id: 'web',
       deviceType: '10',
-      deviceIdentifier: randomUUID(),
+      deviceIdentifier,
       deviceName: 'e2e',
     },
   });
@@ -206,7 +207,7 @@ async function tokens(masterPasswordHash) {
   assert.equal(afterBulk.ciphers.length, 0);
   assert.equal(afterBulk.folders.length, 0);
 
-  await liveSync(refreshed.access_token, profile.id);
+  await liveSync(refreshed.access_token, profile.id, deviceIdentifier);
 }
 
 // Minimal decoder for SignalR length-prefixed MessagePack frames sent by /notifications/hub.
@@ -267,7 +268,7 @@ function decodeSignalRMsgPack(buf) {
   return read();
 }
 
-async function liveSync(token, profileId) {
+async function liveSync(token, profileId, deviceIdentifier) {
   step('live sync over WebSockets (/notifications/hub)');
 
   const noToken = await apiRaw('/notifications/hub');
@@ -335,7 +336,7 @@ async function liveSync(token, profileId) {
       assert.equal(arg.Type, expectedType);
       assert.equal(arg.Payload.Id, expectedId);
       assert.equal(arg.Payload.UserId, profileId);
-      assert.ok(arg.ContextId);
+      assert.equal(arg.ContextId, deviceIdentifier);
       assert.equal(arg.Payload.RevisionDate.extType, -1);
     };
 
@@ -744,6 +745,8 @@ async function accountManagement(initialPasswordHash, publicKey) {
   await api('/api/accounts/security-stamp', { token, json: { masterPasswordHash: rotKeyHash } });
   const afterStamp = await apiRaw('/api/accounts/profile', { token });
   assert.equal(afterStamp.status, 401);
+  const revokedWs = await apiRaw(`/notifications/hub?access_token=${encodeURIComponent(token)}`);
+  assert.equal(revokedWs.status, 401);
 
   // Re-login and delete account
   ({ token } = await loginWith(rotKeyHash));

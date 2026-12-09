@@ -516,7 +516,7 @@ struct RelationsData {
 }
 
 #[worker::send]
-async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn post_ciphers_import(data: Json<ImportData>, mut headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     // Personal ownership org policy is not ported yet.
     let data: ImportData = data.into_inner();
 
@@ -572,6 +572,7 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     queries.push(User::update_revision_query(&headers.user.uuid, &conn));
     conn.batch(queries).await.map_res("Error importing vault")?;
 
+    headers.user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncVault, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
     Ok(())
 }
@@ -597,11 +598,12 @@ async fn purge_personal_vault(
     }
 
     let data: PasswordOrOtpData = data.into_inner();
-    let user = headers.user;
+    let mut user = headers.user;
 
     data.validate(&user, true, &conn).await?;
 
     Cipher::purge_personal_vault(&user.uuid, &conn).await?;
+    user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
@@ -798,8 +800,13 @@ async fn restore_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn,
 }
 
 #[worker::send]
-async fn restore_cipher_selected(data: Json<CipherIdsData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
-    restore_multiple_ciphers(data, &headers, &conn, &nt).await
+async fn restore_cipher_selected(
+    data: Json<CipherIdsData>,
+    mut headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    restore_multiple_ciphers(data, &mut headers, &conn, &nt).await
 }
 
 #[derive(Deserialize)]
@@ -811,12 +818,16 @@ struct MoveCipherData {
 }
 
 #[worker::send]
-async fn move_cipher_selected(data: Json<MoveCipherData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn move_cipher_selected(
+    data: Json<MoveCipherData>,
+    mut headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
     let data = data.into_inner();
-    let user_id = &headers.user.uuid;
 
     if let Some(ref folder_id) = data.folder_id
-        && Folder::find_by_uuid_and_user(folder_id, user_id, &conn).await.is_none()
+        && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, &conn).await.is_none()
     {
         err!("Invalid folder", "Folder does not exist or belongs to another user");
     }
@@ -824,18 +835,20 @@ async fn move_cipher_selected(data: Json<MoveCipherData>, headers: Headers, conn
     let cipher_count = data.ids.len();
 
     // Find all ciphers a user has access to, all others will be ignored
-    let accessible_ciphers = Cipher::find_by_user_and_ciphers(user_id, &data.ids, &conn).await?;
+    let accessible_ciphers = Cipher::find_by_user_and_ciphers(&headers.user.uuid, &data.ids, &conn).await?;
     let accessible_ciphers_count = accessible_ciphers.len();
     let accessible_ids: Vec<CipherId> = accessible_ciphers.iter().map(|c| c.uuid.clone()).collect();
-    Cipher::move_many_to_folder(&accessible_ids, data.folder_id.as_ref(), user_id, &conn).await?;
+    Cipher::move_many_to_folder(&accessible_ids, data.folder_id.as_ref(), &headers.user.uuid, &conn).await?;
 
+    let now = Utc::now().naive_utc();
     let single_cipher = (cipher_count == 1).then(|| accessible_ciphers.into_iter().next()).flatten();
 
-    if let Some(cipher) = single_cipher {
+    if let Some(mut cipher) = single_cipher {
+        cipher.updated_at = now;
         nt.send_cipher_update(
             UpdateType::SyncCipherUpdate,
             &cipher,
-            std::slice::from_ref(user_id),
+            std::slice::from_ref(&headers.user.uuid),
             &headers.device,
             None,
             &conn,
@@ -843,6 +856,7 @@ async fn move_cipher_selected(data: Json<MoveCipherData>, headers: Headers, conn
         .await;
     } else {
         // Multi move actions do not send out a push for each cipher, we need to send a general sync here
+        headers.user.updated_at = now;
         nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
     }
 
@@ -871,8 +885,13 @@ async fn archive_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbConn,
 }
 
 #[worker::send]
-async fn archive_cipher_selected(data: Json<CipherIdsData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
-    archive_multiple_ciphers(data, &headers, &conn, &nt).await
+async fn archive_cipher_selected(
+    data: Json<CipherIdsData>,
+    mut headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    archive_multiple_ciphers(data, &mut headers, &conn, &nt).await
 }
 
 #[worker::send]
@@ -883,11 +902,11 @@ async fn unarchive_cipher_put(cipher_id: CipherId, headers: Headers, conn: DbCon
 #[worker::send]
 async fn unarchive_cipher_selected(
     data: Json<CipherIdsData>,
-    headers: Headers,
+    mut headers: Headers,
     conn: DbConn,
     nt: Notify,
 ) -> JsonResult {
-    unarchive_multiple_ciphers(data, &headers, &conn, &nt).await
+    unarchive_multiple_ciphers(data, &mut headers, &conn, &nt).await
 }
 
 #[derive(PartialEq)]
@@ -966,7 +985,7 @@ struct CipherIdsData {
 
 async fn delete_multiple_ciphers(
     data: Json<CipherIdsData>,
-    headers: Headers,
+    mut headers: Headers,
     conn: DbConn,
     delete_options: CipherDeleteOptions,
     nt: Notify,
@@ -1013,6 +1032,7 @@ async fn delete_multiple_ciphers(
     }
 
     // Multi delete actions do not send out a push for each cipher, we need to send a general sync here
+    headers.user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
@@ -1059,7 +1079,7 @@ async fn restore_cipher_by_uuid(
 
 async fn restore_multiple_ciphers(
     data: Json<CipherIdsData>,
-    headers: &Headers,
+    headers: &mut Headers,
     conn: &DbConn,
     nt: &Notify,
 ) -> JsonResult {
@@ -1105,6 +1125,7 @@ async fn restore_multiple_ciphers(
     }
 
     // Multi move actions do not send out a push for each cipher, we need to send a general sync here
+    headers.user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
 
     Ok(Json(json!({
@@ -1121,7 +1142,7 @@ async fn archive_cipher(
     conn: &DbConn,
     nt: &Notify,
 ) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
         err!("Cipher doesn't exist")
     };
 
@@ -1129,7 +1150,9 @@ async fn archive_cipher(
         err!("Cipher is not accessible for the current user")
     }
 
-    cipher.set_archived_at(Utc::now().naive_utc(), &headers.user.uuid, conn).await?;
+    let now = Utc::now().naive_utc();
+    cipher.set_archived_at(now, &headers.user.uuid, conn).await?;
+    cipher.updated_at = now;
 
     if !multi_archive {
         nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
@@ -1146,7 +1169,7 @@ async fn unarchive_cipher(
     conn: &DbConn,
     nt: &Notify,
 ) -> JsonResult {
-    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+    let Some(mut cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
         err!("Cipher doesn't exist")
     };
 
@@ -1155,6 +1178,7 @@ async fn unarchive_cipher(
     }
 
     cipher.unarchive(&headers.user.uuid, conn).await?;
+    cipher.updated_at = Utc::now().naive_utc();
 
     if !multi_unarchive {
         nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
@@ -1166,7 +1190,7 @@ async fn unarchive_cipher(
 
 async fn archive_multiple_ciphers(
     data: Json<CipherIdsData>,
-    headers: &Headers,
+    headers: &mut Headers,
     conn: &DbConn,
     nt: &Notify,
 ) -> JsonResult {
@@ -1196,6 +1220,7 @@ async fn archive_multiple_ciphers(
     }
 
     // Multi archive does not send out a push for each cipher, we need to send a general sync here
+    headers.user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
 
     Ok(Json(json!({
@@ -1207,7 +1232,7 @@ async fn archive_multiple_ciphers(
 
 async fn unarchive_multiple_ciphers(
     data: Json<CipherIdsData>,
-    headers: &Headers,
+    headers: &mut Headers,
     conn: &DbConn,
     nt: &Notify,
 ) -> JsonResult {
@@ -1237,6 +1262,7 @@ async fn unarchive_multiple_ciphers(
     }
 
     // Multi unarchive does not send out a push for each cipher, we need to send a general sync here
+    headers.user.updated_at = Utc::now().naive_utc();
     nt.send_user_update(UpdateType::SyncCiphers, &headers.user, headers.device.push_uuid.as_ref(), conn).await;
 
     Ok(Json(json!({
