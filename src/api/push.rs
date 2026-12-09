@@ -18,7 +18,7 @@ use crate::{
         DbConn,
         models::{Cipher, Device, Folder, PushId, User},
     },
-    util::{format_date, get_uuid},
+    util::format_date,
 };
 
 const USER_AGENT: &str = "vwcf";
@@ -297,10 +297,13 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         return Ok(());
     }
 
-    // Generate a random push_uuid if the device doesn't already have one
-    let generated_uuid = device.push_uuid.is_none();
-    if generated_uuid {
-        device.push_uuid = Some(PushId(get_uuid()));
+    // Atomically establish a persistent push_uuid in D1 before calling the relay, so concurrent
+    // registrations converge on one ID and relay calls cannot be orphaned by a DB failure.
+    if let Err(e) = device.ensure_push_uuid(conn).await {
+        err!(
+            format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()),
+            format!("{e:?}")
+        );
     }
 
     debug!("Registering Device {:?}", device.push_uuid);
@@ -308,17 +311,7 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
     let data = register_device_payload(device, &CONFIG.push_installation_id());
 
     if let Err(e) = post_push_relay("/push/register", &data).await {
-        if generated_uuid {
-            device.push_uuid = None;
-        }
         err!(format!("An error occurred while proceeding registration of a device: {}", e.message()), format!("{e:?}"));
-    }
-
-    if generated_uuid && let Err(e) = device.update_push_uuid(conn).await {
-        err!(
-            format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()),
-            format!("{e:?}")
-        );
     }
 
     Ok(())
@@ -383,6 +376,30 @@ pub async fn push_logout(user: &User, acting_device: Option<&Device>, conn: &DbC
 // Needed after deleting a user or its devices, when the devices are already gone from the database.
 pub async fn push_logout_to_relay(user: &User, acting_device: Option<&Device>, ctx: Option<&worker::Context>) {
     schedule_push(ctx, logout_payload(user, acting_device)).await;
+}
+
+/// Sends a logout notification while devices are still registered at the relay, then best-effort
+/// unregisters each device so revoked/deleted accounts do not leave stale relay registrations.
+pub async fn push_logout_and_unregister(
+    user: &User,
+    acting_device: Option<&Device>,
+    push_ids: Vec<PushId>,
+    ctx: Option<&worker::Context>,
+) {
+    let payload = logout_payload(user, acting_device);
+    let task = async move {
+        send_to_push_relay(payload).await;
+        for push_id in push_ids {
+            if let Err(e) = unregister_push_device(Some(&push_id)).await {
+                error!("Unable to unregister device from push relay: {e:?}");
+            }
+        }
+    };
+    if let Some(ctx) = ctx {
+        ctx.wait_until(task);
+    } else {
+        task.await;
+    }
 }
 
 pub async fn push_user_update(

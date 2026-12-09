@@ -188,13 +188,16 @@ async fn authenticated_response(
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
-    // register push device
-    if !device.is_new() {
-        register_push_device(device, conn).await?;
+    // Register push device (best-effort so a push relay outage never blocks login)
+    if !device.is_new()
+        && let Err(e) = register_push_device(device, conn).await
+    {
+        warn!("Unable to register push device on login: {e:?}");
     }
 
-    // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
+    // Update only `updated_at` to track usage and toggle new status without clobbering
+    // concurrent changes to `push_token` or `refresh_token`.
+    device.touch(conn).await?;
 
     let master_password_policy = identity_master_password_policy(user, conn);
 

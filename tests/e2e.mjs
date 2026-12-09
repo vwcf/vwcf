@@ -302,34 +302,48 @@ async function pushRelay(masterPasswordHash, profileId) {
   const pushUuid = afterReg.events[0].body.deviceId;
   assert.ok(pushUuid);
 
-  // Sending the same token again is a no-op.
+  // Sending the same token again still re-registers with the relay (using the cached OAuth token)
+  // so tokens stored while push was disabled or migrated from SQLite self-heal.
   await api(`/api/devices/identifier/${mobileDeviceId}/token`, {
     method: 'PUT',
     token: firstLogin.access_token,
     json: { pushToken: 'fcm-token-1' },
   });
-  assert.equal((await mockPush('/__mock/state')).events.length, 1);
+  const afterSameToken = await mockPush('/__mock/state');
+  assert.equal(afterSameToken.tokenRequests.length, 1, 'cached OAuth token should be reused');
+  assert.equal(afterSameToken.events.length, 2);
+  assert.equal(afterSameToken.events[1].path, '/push/register');
+  assert.equal(afterSameToken.events[1].body.deviceId, pushUuid);
 
-  // Re-logging in on the existing mobile device re-registers with the cached OAuth token.
+  // Re-logging in on an existing mobile device attempts /push/register (best-effort) and must still
+  // succeed even when the push relay is experiencing an outage.
+  await mockPush('/__mock/fail-next', { json: { path: '/push/register', status: 503 } });
   const secondLogin = await mobileLogin();
+  assert.ok(secondLogin.access_token);
   const afterReLogin = await mockPush('/__mock/state');
-  assert.equal(afterReLogin.tokenRequests.length, 1, 'cached OAuth token should be reused');
-  assert.equal(afterReLogin.events.length, 2);
-  assert.equal(afterReLogin.events[1].path, '/push/register');
-  assert.equal(afterReLogin.events[1].body.deviceId, pushUuid);
+  assert.equal(afterReLogin.tokenRequests.length, 1, 'cached OAuth token should still be reused');
+  assert.equal(afterReLogin.pendingFailure, null, 're-login must have attempted /push/register');
 
   await mockPush('/__mock/reset', { method: 'POST' });
 
-  // Folder, cipher, and settings updates emit push notifications via ctx.wait_until.
+  // Hold the /push/send response open on the mock relay while creating a folder: the API call must
+  // return HTTP 200 before the relay responds, proving non-blocking ctx.wait_until delivery.
   const token = secondLogin.access_token;
-  const folder = await api('/api/folders', { token, json: { name: '2.push-folder' } });
-  const { match: folderCreate } = await waitForPushEvent(
-    (e) => e.path === '/push/send' && e.body.type === 7 && e.body.payload?.id === folder.id,
-    'SyncFolderCreate',
-  );
-  assert.equal(folderCreate.body.userId, profileId);
-  assert.equal(folderCreate.body.deviceId, pushUuid);
-  assert.equal(folderCreate.body.identifier, mobileDeviceId);
+  await mockPush('/__mock/hold-next', { json: { path: '/push/send' } });
+  let folder;
+  try {
+    folder = await api('/api/folders', { token, json: { name: '2.push-folder' } });
+    const { match: folderCreate, state: heldState } = await waitForPushEvent(
+      (e) => e.path === '/push/send' && e.body.type === 7 && e.body.payload?.id === folder.id,
+      'SyncFolderCreate (non-blocking wait_until)',
+    );
+    assert.equal(heldState.heldCount, 1, 'API returned before push relay responded');
+    assert.equal(folderCreate.body.userId, profileId);
+    assert.equal(folderCreate.body.deviceId, pushUuid);
+    assert.equal(folderCreate.body.identifier, mobileDeviceId);
+  } finally {
+    await mockPush('/__mock/release-held', { method: 'POST' });
+  }
 
   const cipher = await api('/api/ciphers', {
     token,
@@ -683,8 +697,18 @@ function startMockPushRelay() {
   let tokenSeq = 0;
   let activeToken = null;
   let nextFailure = null;
+  let holdNextPath = null;
+  const heldResponses = [];
   const tokenRequests = [];
   const events = [];
+
+  const releaseAllHeld = () => {
+    const count = heldResponses.length;
+    while (heldResponses.length > 0) {
+      heldResponses.shift()();
+    }
+    return count;
+  };
 
   const readBody = (req) =>
     new Promise((resolve, reject) => {
@@ -703,11 +727,18 @@ function startMockPushRelay() {
       };
 
       if (req.method === 'GET' && req.url === '/__mock/state') {
-        return sendJson(200, { tokenRequests, events });
+        return sendJson(200, {
+          tokenRequests,
+          events,
+          pendingFailure: nextFailure,
+          heldCount: heldResponses.length,
+        });
       }
       if (req.method === 'POST' && req.url === '/__mock/reset') {
         events.length = 0;
         nextFailure = null;
+        holdNextPath = null;
+        releaseAllHeld();
         return sendJson(200, { ok: true });
       }
       if (req.method === 'POST' && req.url === '/__mock/rotate-token') {
@@ -717,6 +748,13 @@ function startMockPushRelay() {
       if (req.method === 'POST' && req.url === '/__mock/fail-next') {
         nextFailure = JSON.parse(raw);
         return sendJson(200, { ok: true });
+      }
+      if (req.method === 'POST' && req.url === '/__mock/hold-next') {
+        holdNextPath = JSON.parse(raw).path;
+        return sendJson(200, { ok: true });
+      }
+      if (req.method === 'POST' && req.url === '/__mock/release-held') {
+        return sendJson(200, { released: releaseAllHeld() });
       }
       if (req.method === 'POST' && req.url === '/connect/token') {
         const form = Object.fromEntries(new URLSearchParams(raw));
@@ -742,6 +780,16 @@ function startMockPushRelay() {
           return sendJson(status, { error: 'injected_failure' });
         }
         events.push({ path: req.url, body: JSON.parse(raw) });
+        if (holdNextPath === req.url) {
+          holdNextPath = null;
+          heldResponses.push(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200);
+              res.end();
+            }
+          });
+          return;
+        }
         res.writeHead(200);
         res.end();
         return;
@@ -761,6 +809,7 @@ function startMockPushRelay() {
       resolve({
         url: `http://127.0.0.1:${port}`,
         close: () => {
+          releaseAllHeld();
           server.closeAllConnections?.();
           return new Promise((r) => server.close(r));
         },
@@ -1107,13 +1156,18 @@ async function accountManagement(initialPasswordHash, publicKey) {
     },
   });
 
-  // Security stamp deauthorizes sessions and deletes devices (and still sends LogOut push)
+  // Security stamp deauthorizes sessions, deletes devices, sends LogOut push, and unregisters push devices
+  let stampPushUuid = null;
   if (PUSH_MOCK_URL) {
+    await mockPush('/__mock/reset', { method: 'POST' });
     await api(`/api/devices/identifier/${deviceIdentifier}/token`, {
       method: 'PUT',
       token,
       json: { pushToken: 'apns-token-stamp' },
     });
+    const regState = await mockPush('/__mock/state');
+    stampPushUuid = regState.events.find((e) => e.path === '/push/register')?.body?.deviceId;
+    assert.ok(stampPushUuid);
     await mockPush('/__mock/reset', { method: 'POST' });
   }
   await api('/api/accounts/security-stamp', { token, json: { masterPasswordHash: rotKeyHash } });
@@ -1124,22 +1178,34 @@ async function accountManagement(initialPasswordHash, publicKey) {
     );
     assert.equal(stampLogout.body.deviceId, null);
     assert.equal(stampLogout.body.identifier, null);
+    const { state: afterStampUnreg } = await waitForPushEvent(
+      (e) => e.path === '/push/delete' && e.body.id === stampPushUuid,
+      'push unregister after security-stamp',
+    );
+    const logoutIdx = afterStampUnreg.events.findIndex((e) => e.path === '/push/send' && e.body.type === 11);
+    const deleteIdx = afterStampUnreg.events.findIndex((e) => e.path === '/push/delete' && e.body.id === stampPushUuid);
+    assert.ok(logoutIdx < deleteIdx, 'LogOut push must be sent before unregistering device');
   }
   const afterStamp = await apiRaw('/api/accounts/profile', { token });
   assert.equal(afterStamp.status, 401);
   const revokedWs = await apiRaw(`/notifications/hub?access_token=${encodeURIComponent(token)}`);
   assert.equal(revokedWs.status, 401);
 
-  // Re-login and delete account (and still sends LogOut push even though devices are deleted with the user)
+  // Re-login and delete account (sends LogOut push then unregisters push devices)
   ({ token, deviceIdentifier } = await loginWith(rotKeyHash, iosOpts));
   const devicesAfterStamp = await api('/api/devices', { token });
   assert.equal(devicesAfterStamp.data.length, 1);
+  let deletePushUuid = null;
   if (PUSH_MOCK_URL) {
+    await mockPush('/__mock/reset', { method: 'POST' });
     await api(`/api/devices/identifier/${deviceIdentifier}/token`, {
       method: 'PUT',
       token,
       json: { pushToken: 'apns-token-delete' },
     });
+    const regState = await mockPush('/__mock/state');
+    deletePushUuid = regState.events.find((e) => e.path === '/push/register')?.body?.deviceId;
+    assert.ok(deletePushUuid);
     await mockPush('/__mock/reset', { method: 'POST' });
   }
   await api('/api/accounts/delete', { token, json: { masterPasswordHash: rotKeyHash } });
@@ -1150,6 +1216,13 @@ async function accountManagement(initialPasswordHash, publicKey) {
     );
     assert.equal(deleteLogout.body.deviceId, null);
     assert.equal(deleteLogout.body.identifier, null);
+    const { state: afterDeleteUnreg } = await waitForPushEvent(
+      (e) => e.path === '/push/delete' && e.body.id === deletePushUuid,
+      'push unregister after delete_account',
+    );
+    const logoutIdx = afterDeleteUnreg.events.findIndex((e) => e.path === '/push/send' && e.body.type === 11);
+    const deleteIdx = afterDeleteUnreg.events.findIndex((e) => e.path === '/push/delete' && e.body.id === deletePushUuid);
+    assert.ok(logoutIdx < deleteIdx, 'LogOut push must be sent before unregistering device');
   }
 
   const loginAfterDelete = await apiRaw('/identity/connect/token', {

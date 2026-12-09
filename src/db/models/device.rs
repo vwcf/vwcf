@@ -111,6 +111,11 @@ impl Device {
     }
 }
 
+#[derive(Deserialize)]
+struct PushUuidRow {
+    push_uuid: PushId,
+}
+
 /// Database methods
 impl Device {
     pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
@@ -161,6 +166,18 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
+    /// Updates only `updated_at` so login never overwrites concurrent `push_token` or `refresh_token` changes.
+    pub async fn touch(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = self.next_updated_at();
+        conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .execute()
+            .await
+            .map_res("Error updating device timestamp")
+    }
+
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.
     pub async fn update_push_token(&mut self, token: String, conn: &DbConn) -> EmptyResult {
         self.updated_at = self.next_updated_at();
@@ -175,35 +192,74 @@ impl Device {
             .map_res("Error saving device push token")
     }
 
-    /// Updates only `push_uuid` and `updated_at` so concurrent refresh-token rotations are never overwritten.
-    pub async fn update_push_uuid(&mut self, conn: &DbConn) -> EmptyResult {
+    /// Atomically establishes a persistent `push_uuid` in D1 if none is set yet, without
+    /// overwriting an existing `push_uuid` or concurrent changes to other columns.
+    pub async fn ensure_push_uuid(&mut self, conn: &DbConn) -> ApiResult<PushId> {
+        if let Some(push_uuid) = &self.push_uuid {
+            return Ok(push_uuid.clone());
+        }
+        let candidate = PushId(get_uuid());
         self.updated_at = self.next_updated_at();
-        conn.query("UPDATE devices SET push_uuid = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
-            .bind(&self.push_uuid)
+        let row: Option<PushUuidRow> = conn
+            .query(
+                "UPDATE devices SET push_uuid = COALESCE(push_uuid, ?), updated_at = ? \
+                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid",
+            )
+            .bind(&candidate)
             .bind(self.updated_at)
             .bind(&self.uuid)
             .bind(&self.user_uuid)
-            .execute()
+            .first()
             .await
-            .map_res("Error saving device push uuid")
+            .map_res("Error saving device push uuid")?;
+        let Some(row) = row else {
+            err!("Device not found while saving push uuid")
+        };
+        self.push_uuid = Some(row.push_uuid.clone());
+        Ok(row.push_uuid)
     }
 
     pub async fn find_all_by_uuid(uuid: &DeviceId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.query("SELECT * FROM devices WHERE uuid = ?").bind(uuid).all().await.map_res("Error loading devices")
     }
 
+    pub async fn find_push_uuids_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<PushId> {
+        match conn
+            .query(
+                "SELECT push_uuid FROM devices \
+                 WHERE user_uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
+            )
+            .bind(user_uuid)
+            .bind(DeviceType::Android as i32)
+            .bind(DeviceType::Ios as i32)
+            .all::<PushUuidRow>()
+            .await
+        {
+            Ok(rows) => rows.into_iter().map(|r| r.push_uuid).collect(),
+            Err(e) => {
+                error!("Error loading push devices for user {user_uuid}: {e:?}");
+                Vec::new()
+            }
+        }
+    }
+
     pub async fn check_user_has_push_device(user_uuid: &UserId, conn: &DbConn) -> bool {
-        conn.query(
-            "SELECT 1 AS found FROM devices WHERE user_uuid = ? AND push_token IS NOT NULL AND atype IN (?, ?) LIMIT 1",
-        )
-        .bind(user_uuid)
-        .bind(DeviceType::Android as i32)
-        .bind(DeviceType::Ios as i32)
-        .first::<Value>()
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        match conn
+            .query(
+                "SELECT 1 AS found FROM devices WHERE user_uuid = ? AND push_token IS NOT NULL AND atype IN (?, ?) LIMIT 1",
+            )
+            .bind(user_uuid)
+            .bind(DeviceType::Android as i32)
+            .bind(DeviceType::Ios as i32)
+            .first::<Value>()
+            .await
+        {
+            Ok(row) => row.is_some(),
+            Err(e) => {
+                error!("Error checking push devices for user {user_uuid}: {e:?}");
+                false
+            }
+        }
     }
 
     pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {

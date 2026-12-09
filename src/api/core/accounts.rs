@@ -856,15 +856,19 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
     data.validate(&user, true, &conn).await?;
 
-    // The devices are deleted in the batch below, so check for push devices beforehand
-    let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
+    // The devices are deleted in the batch below, so load their push UUIDs beforehand
+    let push_ids = if CONFIG.push_enabled() {
+        Device::find_push_uuids_by_user(&user.uuid, &conn).await
+    } else {
+        Vec::new()
+    };
     user.security_stamp = get_uuid();
     user.reset_stamp_exception();
     conn.batch(vec![user.save_query(&conn)?, Device::delete_all_by_user_query(&user.uuid, &conn)])
         .await
         .map_res("Error deauthorizing sessions")?;
 
-    nt.send_logout_with_push(&user, None, has_push_device).await;
+    nt.send_logout_and_unregister(&user, None, push_ids).await;
 
     Ok(())
 }
@@ -881,10 +885,14 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 
     data.validate(&user, true, &conn).await?;
 
-    // The devices are deleted together with the user, so check for push devices beforehand
-    let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
+    // The devices are deleted together with the user, so load their push UUIDs beforehand
+    let push_ids = if CONFIG.push_enabled() {
+        Device::find_push_uuids_by_user(&user.uuid, &conn).await
+    } else {
+        Vec::new()
+    };
     user.delete(&conn).await?;
-    nt.send_logout_with_push(&user, None, has_push_device).await;
+    nt.send_logout_and_unregister(&user, None, push_ids).await;
     Ok(())
 }
 
@@ -1102,13 +1110,19 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         ))
     };
 
-    if device.push_token.as_ref() == Some(&token) {
+    let token_unchanged = device.push_token.as_ref() == Some(&token);
+    if token_unchanged && !CONFIG.push_enabled() {
         return Ok(());
     }
 
+    // Always register with the push relay when enabled, even if the token is already stored
+    // (e.g. saved while push was disabled, migrated from SQLite, or recovering from relay state loss).
     device.push_token = Some(token.clone());
     register_push_device(&mut device, &conn).await?;
-    device.update_push_token(token, &conn).await
+    if !token_unchanged {
+        device.update_push_token(token, &conn).await?;
+    }
+    Ok(())
 }
 
 #[worker::send]

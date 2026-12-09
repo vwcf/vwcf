@@ -19,7 +19,9 @@ use worker::{Method, RequestInit, send::SendFuture};
 
 use crate::{
     CONFIG, Error,
-    api::{ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_to_relay, push_user_update},
+    api::{
+        ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_user_update,
+    },
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn, first_row,
@@ -435,9 +437,9 @@ impl Notify {
         }
     }
 
-    /// Sends a logout over WebSockets and, when `has_push_device` is true, to the push relay
-    /// without querying devices again (for callers that just deleted the user or all devices).
-    pub async fn send_logout_with_push(&self, user: &User, acting_device: Option<&Device>, has_push_device: bool) {
+    /// Sends a logout over WebSockets and, when `push_ids` is non-empty, sends a LogOut push and
+    /// unregisters each device from the push relay (for callers that just deleted the user or all devices).
+    pub async fn send_logout_and_unregister(&self, user: &User, acting_device: Option<&Device>, push_ids: Vec<PushId>) {
         if CONFIG.enable_websocket() {
             let data = create_update(
                 vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
@@ -446,8 +448,8 @@ impl Notify {
             );
             self.send_update(&user.uuid, &data).await;
         }
-        if CONFIG.push_enabled() && has_push_device {
-            push_logout_to_relay(user, acting_device, self.ctx()).await;
+        if CONFIG.push_enabled() && !push_ids.is_empty() {
+            push_logout_and_unregister(user, acting_device, push_ids, self.ctx()).await;
         }
     }
 

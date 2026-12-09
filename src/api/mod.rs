@@ -25,7 +25,7 @@ use worker::send::{SendFuture, SendWrapper};
 pub use crate::api::{
     notifications::{NotificationHub, Notify, UpdateType},
     push::{
-        push_cipher_update, push_folder_update, push_logout, push_logout_to_relay, push_user_update,
+        push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_user_update,
         register_push_device, unregister_push_device,
     },
 };
