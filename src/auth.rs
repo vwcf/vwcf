@@ -491,6 +491,25 @@ impl<S: Send + Sync> axum::extract::OptionalFromRequestParts<S> for ClientVersio
     }
 }
 
+pub struct WsAccessTokenHeader {
+    pub access_token: Option<String>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WsAccessTokenHeader {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let access_token = header_str(&parts.headers, "Authorization").and_then(|a| {
+            let (scheme, token) = a.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_owned()).filter(|t| !t.is_empty())
+        });
+
+        Ok(Self {
+            access_token,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum AuthMethod {
     OrgApiKey,

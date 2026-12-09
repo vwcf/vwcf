@@ -11,13 +11,27 @@
   "assets": {
     "directory": "web-vault",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/api/*", "/identity/*", "/icons/*", "/alive", "/app-id.json", "/.well-known/*"]
+    "run_worker_first": ["/", "/api/*", "/identity/*", "/icons/*", "/notifications/*", "/alive", "/app-id.json", "/.well-known/*"]
   },
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "vwcf",
       "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "NOTIFICATIONS",
+        "class_name": "NotificationHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["NotificationHub"]
     }
   ],
   "ratelimits": [

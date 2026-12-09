@@ -21,7 +21,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
 
-pub use crate::api::notifications::{Notify, UpdateType};
+pub use crate::api::notifications::{NotificationHub, Notify, UpdateType};
 use crate::db::{DbConn, models::User};
 
 // Type aliases for API methods results
@@ -36,6 +36,7 @@ pub fn router() -> Router {
             .nest("/api", core::routes())
             .nest("/identity", identity::routes())
             .nest("/icons", icons::routes())
+            .nest("/notifications", notifications::routes())
             .merge(web::routes())
             .fallback(not_found)
     });

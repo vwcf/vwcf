@@ -205,6 +205,180 @@ async function tokens(masterPasswordHash) {
   const afterBulk = await api('/api/sync', { token: refreshed.access_token });
   assert.equal(afterBulk.ciphers.length, 0);
   assert.equal(afterBulk.folders.length, 0);
+
+  await liveSync(refreshed.access_token, profile.id);
+}
+
+// Minimal decoder for SignalR length-prefixed MessagePack frames sent by /notifications/hub.
+function decodeSignalRMsgPack(buf) {
+  let len = 0;
+  let shift = 0;
+  let pos = 0;
+  while (true) {
+    const b = buf[pos++];
+    len |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) break;
+    shift += 7;
+  }
+  assert.equal(buf.length - pos, len, 'varint length prefix matches payload');
+
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const readStr = (n) => {
+    const s = Buffer.from(buf.subarray(pos, pos + n)).toString('utf8');
+    pos += n;
+    return s;
+  };
+  const read = () => {
+    const b = buf[pos++];
+    if (b <= 0x7f) return b;
+    if ((b & 0xe0) === 0xe0) return b - 256;
+    if ((b & 0xf0) === 0x80) return readMap(b & 0x0f);
+    if ((b & 0xf0) === 0x90) return readArray(b & 0x0f);
+    if ((b & 0xe0) === 0xa0) return readStr(b & 0x1f);
+    switch (b) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xcc: return buf[pos++];
+      case 0xcd: { const v = view.getUint16(pos); pos += 2; return v; }
+      case 0xce: { const v = view.getUint32(pos); pos += 4; return v; }
+      case 0xd0: return view.getInt8(pos++);
+      case 0xd1: { const v = view.getInt16(pos); pos += 2; return v; }
+      case 0xd2: { const v = view.getInt32(pos); pos += 4; return v; }
+      case 0xd7: { // fixext 8 (MessagePack timestamp 64)
+        const type = view.getInt8(pos++);
+        const data = buf.subarray(pos, pos + 8);
+        pos += 8;
+        return { extType: type, data: Buffer.from(data) };
+      }
+      case 0xd9: return readStr(buf[pos++]);
+      case 0xda: { const n = view.getUint16(pos); pos += 2; return readStr(n); }
+      case 0xdc: { const n = view.getUint16(pos); pos += 2; return readArray(n); }
+      case 0xde: { const n = view.getUint16(pos); pos += 2; return readMap(n); }
+      default: throw new Error(`Unsupported msgpack byte 0x${b.toString(16)} at ${pos - 1}`);
+    }
+  };
+  const readArray = (n) => Array.from({ length: n }, () => read());
+  const readMap = (n) => {
+    const obj = {};
+    for (let i = 0; i < n; i++) obj[read()] = read();
+    return obj;
+  };
+  return read();
+}
+
+async function liveSync(token, profileId) {
+  step('live sync over WebSockets (/notifications/hub)');
+
+  const noToken = await apiRaw('/notifications/hub');
+  assert.equal(noToken.status, 401);
+  const badToken = await apiRaw('/notifications/hub?access_token=invalid');
+  assert.equal(badToken.status, 401);
+  const noUpgrade = await apiRaw(`/notifications/hub?access_token=${encodeURIComponent(token)}`);
+  assert.equal(noUpgrade.status, 426);
+  const bearerNoUpgrade = await apiRaw('/notifications/hub', { token });
+  assert.equal(bearerNoUpgrade.status, 426);
+
+  const wsUrl = `${BASE_URL.replace(/^http/, 'ws')}/notifications/hub?access_token=${encodeURIComponent(token)}`;
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = 'arraybuffer';
+
+  const queue = [];
+  let waiter = null;
+  ws.addEventListener('message', (ev) => {
+    const bytes = ev.data instanceof ArrayBuffer
+      ? new Uint8Array(ev.data)
+      : Buffer.from(String(ev.data));
+    if (waiter) {
+      const resolve = waiter;
+      waiter = null;
+      resolve(bytes);
+    } else {
+      queue.push(bytes);
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', (ev) => reject(ev.error ?? new Error('WebSocket error')), { once: true });
+  });
+
+  const nextFrame = (ms = 5000) => {
+    if (queue.length > 0) return Promise.resolve(queue.shift());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiter = null;
+        reject(new Error('Timed out waiting for WebSocket frame'));
+      }, ms);
+      waiter = (bytes) => {
+        clearTimeout(timer);
+        resolve(bytes);
+      };
+    });
+  };
+
+  try {
+    // SignalR MessagePack handshake
+    ws.send('{"protocol":"messagepack","version":1}\x1e');
+    assert.deepEqual(Buffer.from(await nextFrame()), Buffer.from([0x7b, 0x7d, 0x1e]));
+
+    // SignalR Ping echo
+    const ping = Uint8Array.from([0x02, 0x91, 0x06]);
+    ws.send(ping);
+    assert.deepEqual(Buffer.from(await nextFrame()), Buffer.from(ping));
+
+    const expectNotification = async (expectedType, expectedId) => {
+      const msg = decodeSignalRMsgPack(await nextFrame());
+      assert.equal(msg[0], 1);
+      assert.equal(msg[3], 'ReceiveMessage');
+      const arg = msg[4][0];
+      assert.equal(arg.Type, expectedType);
+      assert.equal(arg.Payload.Id, expectedId);
+      assert.equal(arg.Payload.UserId, profileId);
+      assert.ok(arg.ContextId);
+      assert.equal(arg.Payload.RevisionDate.extType, -1);
+    };
+
+    const folder = await api('/api/folders', { token, json: { name: '2.ws-folder' } });
+    await expectNotification(7, folder.id); // SyncFolderCreate
+
+    const cipher = await api('/api/ciphers', {
+      token,
+      json: {
+        type: 2,
+        name: '2.ws-cipher',
+        notes: '2.ws-notes',
+        folderId: folder.id,
+        encryptedFor: profileId,
+        secureNote: { type: 0 },
+      },
+    });
+    await expectNotification(1, cipher.id); // SyncCipherCreate
+
+    await api(`/api/ciphers/${cipher.id}`, {
+      method: 'PUT',
+      token,
+      json: {
+        type: 2,
+        name: '2.ws-cipher-updated',
+        notes: '2.ws-notes',
+        folderId: folder.id,
+        encryptedFor: profileId,
+        secureNote: { type: 0 },
+      },
+    });
+    await expectNotification(0, cipher.id); // SyncCipherUpdate
+
+    await api(`/api/ciphers/${cipher.id}`, { method: 'DELETE', token });
+    await expectNotification(2, cipher.id); // SyncLoginDelete
+
+    await api(`/api/folders/${folder.id}`, { method: 'DELETE', token });
+    await expectNotification(3, folder.id); // SyncFolderDelete
+  } finally {
+    const closed = new Promise((resolve) => ws.addEventListener('close', resolve, { once: true }));
+    ws.close(1000, 'done');
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000))]);
+  }
 }
 
 // Installs the Bitwarden CLI once, into .cache/

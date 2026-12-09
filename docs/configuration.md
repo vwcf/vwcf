@@ -16,6 +16,7 @@ dashboard on every deploy.
 | `SIGNUPS_DOMAINS_WHITELIST` | | Comma-separated email domains, like `example.com,example.org`. When set, only addresses from these domains can create an account, even when `SIGNUPS_ALLOWED` is `false`. |
 | `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
+| `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub`). |
 | `ICON_SERVICE` | `bitwarden` | Where website icons come from: `bitwarden`, `duckduckgo`, `google`, or a URL with `{}` in place of the domain, like `https://icons.example.com/{}.png`. |
 | `ICON_REDIRECT_CODE` | `302` | The HTTP redirect to the icon service: `301`, `302`, `307` or `308`. |
 | `CLIENT_SUPPRESS_ONBOARDING` | `true` | Hide the welcome dialogs, extension prompts and premium offers in the clients. |
