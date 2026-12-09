@@ -795,7 +795,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
                     else {
                         if existing_attachment_ids.contains(&lower_id) {
                             warn!("Attachment is not owned by the cipher");
-                            break;
+                            continue;
                         }
                         warn!("Attachment {} doesn't exist", id.escape_debug());
                         continue;
@@ -807,6 +807,9 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
             }
             updated_ciphers.push((saved_cipher, state.folder_id, state.favorite, state.archive));
         }
+    }
+    if !existing_attachments.is_empty() {
+        err!("All existing attachments must be included in the rotation");
     }
 
     let password_hint_update = data

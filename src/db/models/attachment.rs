@@ -1,8 +1,9 @@
+use chrono::Utc;
 use derive_more::{AsRef, Deref, Display, From};
 use serde_json::Value;
 
 use crate::{
-    api::{ApiResult, EmptyResult},
+    api::ApiResult,
     auth::{encode_jwt, generate_file_download_claims},
     db::{DbConn, MAX_IN_PARAMS, Query, id_to_sql, placeholders, rows},
     error::MapResult,
@@ -74,21 +75,160 @@ impl Attachment {
 
 /// Database methods
 impl Attachment {
-    pub fn save_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
-        conn.query(
-            "INSERT INTO attachments (id, cipher_uuid, file_name, file_size, akey)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT (id) DO UPDATE SET cipher_uuid = ?2, file_name = ?3, file_size = ?4, akey = ?5",
-        )
-        .bind(&self.id)
-        .bind(&self.cipher_uuid)
-        .bind(&self.file_name)
-        .bind(self.file_size)
-        .bind(&self.akey)
+    /// Atomically inserts a new attachment row only if the cipher still belongs to `user_uuid`
+    /// and the user's total attachment bytes stay within `max_bytes` (when configured).
+    /// When `replace_attachment_id` is set (for attachment replacement/share), the old row is
+    /// excluded from the quota check and deleted in the same transaction only if the insert succeeds.
+    pub async fn insert_for_user(
+        &self,
+        user_uuid: &UserId,
+        max_bytes: Option<i64>,
+        replace_attachment_id: Option<&AttachmentId>,
+        conn: &DbConn,
+    ) -> Result<bool, crate::Error> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            id: AttachmentId,
+        }
+
+        let max_existing = match max_bytes {
+            Some(limit) => {
+                let Some(rem) = limit.checked_sub(self.file_size) else {
+                    return Ok(false);
+                };
+                if rem < 0 {
+                    return Ok(false);
+                }
+                Some(rem)
+            }
+            None => None,
+        };
+
+        let now = Utc::now().naive_utc();
+        let mut queries = Vec::with_capacity(3);
+        queries.push(
+            conn.query(
+                "INSERT INTO attachments (id, cipher_uuid, file_name, file_size, akey)
+                SELECT ?1, ?2, ?3, ?4, ?5
+                WHERE EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?2 AND user_uuid = ?6)
+                  AND (?7 IS NULL OR (
+                      SELECT COALESCE(SUM(attachments.file_size), 0)
+                      FROM attachments
+                      INNER JOIN ciphers ON ciphers.uuid = attachments.cipher_uuid
+                      WHERE ciphers.user_uuid = ?6
+                        AND (?8 IS NULL OR attachments.id != ?8)
+                  ) <= ?7)
+                RETURNING id",
+            )
+            .bind(&self.id)
+            .bind(&self.cipher_uuid)
+            .bind(&self.file_name)
+            .bind(self.file_size)
+            .bind(&self.akey)
+            .bind(user_uuid)
+            .bind(max_existing)
+            .bind(replace_attachment_id),
+        );
+        if let Some(old_id) = replace_attachment_id {
+            queries.push(
+                conn.query(
+                    "DELETE FROM attachments
+                    WHERE id = ?1 AND cipher_uuid = ?2
+                      AND EXISTS (SELECT 1 FROM attachments WHERE id = ?3)",
+                )
+                .bind(old_id)
+                .bind(&self.cipher_uuid)
+                .bind(&self.id),
+            );
+        }
+        queries.push(
+            conn.query(
+                "UPDATE users SET updated_at = ?1
+                WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM attachments WHERE id = ?3)",
+            )
+            .bind(now)
+            .bind(user_uuid)
+            .bind(&self.id),
+        );
+
+        let results = conn.batch_results(queries).await.map_res("Error saving attachment")?;
+        Ok(!rows::<IdRow>(&results[0])?.is_empty())
     }
 
-    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.save_query(conn).execute().await.map_res("Error saving attachment")
+    /// Confirms a pre-created v2 attachment row still exists after R2 upload finishes, updating
+    /// `file_size` (while atomically enforcing `max_bytes` if the actual uploaded size differs)
+    /// and bumping the user's revision date when the size changed.
+    pub async fn confirm_v2_upload(
+        &mut self,
+        user_uuid: Option<&UserId>,
+        new_size: i64,
+        max_bytes: Option<i64>,
+        conn: &DbConn,
+    ) -> Result<bool, crate::Error> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            id: AttachmentId,
+        }
+
+        let size_changed = new_size != self.file_size;
+        let max_existing = if size_changed {
+            match max_bytes {
+                Some(limit) => {
+                    let Some(rem) = limit.checked_sub(new_size) else {
+                        return Ok(false);
+                    };
+                    if rem < 0 {
+                        return Ok(false);
+                    }
+                    Some(rem)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let mut queries = Vec::with_capacity(2);
+        queries.push(
+            conn.query(
+                "UPDATE attachments SET file_size = ?1
+                WHERE id = ?2 AND cipher_uuid = ?3
+                  AND (?4 IS NULL OR (
+                      SELECT COALESCE(SUM(a.file_size), 0)
+                      FROM attachments a
+                      INNER JOIN ciphers c ON c.uuid = a.cipher_uuid
+                      WHERE c.user_uuid = ?5 AND a.id != ?2
+                  ) <= ?4)
+                RETURNING id",
+            )
+            .bind(new_size)
+            .bind(&self.id)
+            .bind(&self.cipher_uuid)
+            .bind(max_existing)
+            .bind(user_uuid),
+        );
+        if size_changed && let Some(uid) = user_uuid {
+            let now = Utc::now().naive_utc();
+            queries.push(
+                conn.query(
+                    "UPDATE users SET updated_at = ?1
+                    WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM attachments WHERE id = ?3 AND file_size = ?4)",
+                )
+                .bind(now)
+                .bind(uid)
+                .bind(&self.id)
+                .bind(new_size),
+            );
+        }
+
+        let results = conn.batch_results(queries).await.map_res("Error confirming attachment upload")?;
+        if rows::<IdRow>(&results[0])?.is_empty() {
+            return Ok(false);
+        }
+        self.file_size = new_size;
+        Ok(true)
     }
 
     /// Builds chunked `UPDATE` queries for updating attachment names and keys during key rotation
@@ -127,11 +267,6 @@ impl Attachment {
 
     pub fn delete_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
         conn.query("DELETE FROM attachments WHERE id = ?").bind(&self.id)
-    }
-
-    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        let () = self.delete_query(conn).execute().await.map_res("Error deleting attachment")?;
-        storage::delete_key(&self.storage_key()).await
     }
 
     pub async fn find_by_id(id: &AttachmentId, conn: &DbConn) -> Option<Self> {

@@ -192,28 +192,36 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
         err!("Send size can't be negative")
     }
 
-    let size_limit = match CONFIG.user_send_limit() {
+    let max_bytes = match CONFIG.user_send_limit() {
         Some(0) => err!("File uploads are disabled"),
         Some(limit_kb) => {
+            let Some(limit_bytes) = limit_kb.checked_mul(1024) else {
+                err!("Send size overflow");
+            };
             let Some(already_used) = Send::size_by_user(&headers.user.uuid, &conn).await? else {
                 err!("Existing sends overflow")
             };
-            let Some(left) = limit_kb.checked_mul(1024).and_then(|l| l.checked_sub(already_used)) else {
+            let Some(left) = limit_bytes.checked_sub(already_used) else {
                 err!("Send size overflow");
             };
             if left <= 0 {
                 err!("Send storage limit reached! Delete some sends to free up space")
             }
-            i64::clamp(left, 0, SIZE_525_MB)
+            if file_length > i64::clamp(left, 0, SIZE_525_MB) {
+                err!("Send storage limit exceeded with this file");
+            }
+            Some(limit_bytes)
         }
-        None => SIZE_525_MB,
+        None => {
+            if file_length > SIZE_525_MB {
+                err!("Send storage limit exceeded with this file");
+            }
+            None
+        }
     };
 
-    if file_length > size_limit {
-        err!("Send storage limit exceeded with this file");
-    }
-
-    let mut send = create_send(data, headers.user.uuid).await?;
+    let user_uuid = headers.user.uuid;
+    let mut send = create_send(data, user_uuid.clone()).await?;
 
     let file_id = crate::crypto::generate_send_file_id();
 
@@ -225,7 +233,9 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
     o.insert(String::from("size"), Value::Number(file_length.into()));
     o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
     send.data = serde_json::to_string(&data_value)?;
-    send.save(&conn).await?;
+    if !send.insert_file_send(&user_uuid, file_length, max_bytes, &conn).await? {
+        err!("Send storage limit exceeded with this file");
+    }
 
     Ok(Json(json!({
         "fileUploadType": 0, // 0 == Direct | 1 == Azure
@@ -257,7 +267,7 @@ async fn post_send_file_v2_data(
 
     let bucket = storage::bucket()?;
 
-    let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
+    let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
         err!("Send not found. Unable to save the file.", "Invalid send uuid or does not belong to user.")
     };
 
@@ -334,14 +344,24 @@ async fn post_send_file_v2_data(
 
     staged.finish().await?;
 
-    nt.send_send_update(
-        UpdateType::SyncSendCreate,
-        &send,
-        &send.update_users_revision(&conn).await,
-        &headers.device,
-        &conn,
-    )
-    .await;
+    // If the Send was deleted while the file was streaming, remove the orphaned R2 object.
+    match send.confirm_file_upload(&headers.user.uuid, &conn).await {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(e) = storage::delete_key(&key).await {
+                warn!("Error deleting orphaned R2 file '{key}' after concurrent send delete: {e:?}");
+            }
+            err!("Send not found. Unable to save the file.");
+        }
+        Err(e) => {
+            if let Err(del_err) = storage::delete_key(&key).await {
+                warn!("Error deleting R2 file '{key}' after send confirmation failure: {del_err:?}");
+            }
+            return Err(e);
+        }
+    }
+
+    nt.send_send_update(UpdateType::SyncSendCreate, &send, &send.user_uuids(), &headers.device, &conn).await;
 
     Ok(())
 }
@@ -506,7 +526,9 @@ async fn update_send_from_data(
         send.set_password(Some(&password)).await?;
     }
 
-    send.save(conn).await?;
+    if !send.update(&headers.user.uuid, conn).await? {
+        err!("Send not found", "Send was deleted")
+    }
     if ut != UpdateType::None {
         nt.send_send_update(ut, send, &send.user_uuids(), &headers.device, conn).await;
     }
@@ -534,7 +556,9 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
     };
 
     send.set_password(None).await?;
-    send.save(&conn).await?;
+    if !send.update(&headers.user.uuid, &conn).await? {
+        err!("Send not found", "Send was deleted")
+    }
     nt.send_send_update(UpdateType::SyncSendUpdate, &send, &send.user_uuids(), &headers.device, &conn).await;
 
     Ok(Json(send.to_json()))

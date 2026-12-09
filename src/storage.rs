@@ -186,6 +186,9 @@ impl StagedUpload {
                 }
             }
             if !self.overwrite {
+                // R2's `R2MultipartUpload.complete` API does not support `onlyIf`; re-checking
+                // right before completion narrows the overwrite window for >5 MiB uploads
+                // (<=5 MiB single-part uploads enforce atomic `etag_does_not_match("*")` below).
                 match exists(&self.bucket.0, &self.key).await {
                     Ok(false) => {}
                     Ok(true) => {
@@ -200,9 +203,22 @@ impl StagedUpload {
             }
             let upload = self.multipart.take().expect("checked above").0;
             let parts: Vec<UploadedPart> = self.parts.into_iter().map(|p| p.0).collect();
-            SendFuture::new(async move { upload.complete(parts).await })
-                .await
-                .map_res("Error completing file upload")?;
+            let bucket = self.bucket.0;
+            let key = self.key;
+            SendFuture::new(async move {
+                let upload_id = upload.upload_id().await;
+                if let Err(e) = upload.complete(parts).await {
+                    if let Ok(resumed) = bucket.resume_multipart_upload(key.clone(), upload_id)
+                        && let Err(abort_err) = resumed.abort().await
+                    {
+                        warn!("Error aborting R2 multipart upload for '{key}' after complete failure: {abort_err:?}");
+                    }
+                    return Err(e);
+                }
+                Ok(())
+            })
+            .await
+            .map_res("Error completing file upload")?;
         } else {
             let bucket = self.bucket.0;
             let key = self.key;

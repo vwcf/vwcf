@@ -496,6 +496,13 @@ async function attachmentsAndSends(token, profileId) {
     parts: [{ name: 'data', filename: rawAttName, contentType: 'application/octet-stream', value: attPayload }],
   });
 
+  // Duplicate v2 upload must fail without deleting the committed attachment or its R2 blob
+  const dupV2 = await apiMultipartRaw(`/api${v2Init.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawAttName, value: randomBytes(16) }],
+  });
+  assert.equal(dupV2.status, 400);
+
   const attMeta = await api(`/api/ciphers/${cipher.id}/attachment/${v2Init.attachmentId}`, { token });
   assert.equal(attMeta.id, v2Init.attachmentId);
   assert.equal(attMeta.fileName, rawAttName);
@@ -506,6 +513,42 @@ async function attachmentsAndSends(token, profileId) {
   const downloadedAtt = await fetchBytes(attMeta.url);
   assert.equal(downloadedAtt.status, 200);
   assert.deepEqual(downloadedAtt.buf, attPayload);
+
+  // Failed share replacement preserves the existing attachment; valid replacement replaces it cleanly
+  const badShare = await apiMultipartRaw(`/api/ciphers/${cipher.id}/attachment/${v2Init.attachmentId}/share`, {
+    token,
+    parts: [{ name: 'data', filename: '2.bad-replace', value: Buffer.from('missing-key') }],
+  });
+  assert.equal(badShare.status, 400);
+  assert.deepEqual((await fetchBytes(attMeta.url)).buf, attPayload);
+
+  const sharePayload = randomBytes(2048);
+  const sharedCipher = await apiMultipart(`/api/ciphers/${cipher.id}/attachment/${v2Init.attachmentId}/share`, {
+    token,
+    parts: [
+      { name: 'key', value: '2.shared-att-key' },
+      { name: 'data', filename: rawAttName, contentType: 'application/octet-stream', value: sharePayload },
+    ],
+  });
+  assert.equal(sharedCipher.attachments.length, 1);
+  const replacedAtt = sharedCipher.attachments[0];
+  assert.notEqual(replacedAtt.id, v2Init.attachmentId);
+  assert.equal((await fetchBytes(attMeta.url)).status, 404);
+  assert.deepEqual((await fetchBytes(replacedAtt.url)).buf, sharePayload);
+
+  // Re-create v2 attachment on cipher so subsequent assertions verify attMeta as well
+  const v2AgainInit = await api(`/api/ciphers/${cipher.id}/attachment/v2`, {
+    token,
+    json: { key: '2.att-key-v2', fileName: rawAttName, fileSize: attPayload.length },
+  });
+  await apiMultipart(`/api${v2AgainInit.url}`, {
+    token,
+    parts: [{ name: 'data', filename: rawAttName, contentType: 'application/octet-stream', value: attPayload }],
+  });
+  await api(`/api/ciphers/${cipher.id}/attachment/${replacedAtt.id}`, { method: 'DELETE', token });
+  const attMeta2 = await api(`/api/ciphers/${cipher.id}/attachment/${v2AgainInit.attachmentId}`, { token });
+  Object.assign(attMeta, attMeta2);
+  v2Init.attachmentId = v2AgainInit.attachmentId;
 
   // HEAD on attachment download returns headers with an empty body
   const headAtt = await fetchBytes(attMeta.url, 'HEAD');
@@ -2088,6 +2131,17 @@ async function accountManagement(initialPasswordHash, publicKey) {
       text: { text: '2.rot-send-body', hidden: false },
     },
   ];
+  if (rotAttId) {
+    // Omitting an existing attachment from attachments2 must be rejected
+    const savedAtt2 = rotPayload.accountData.ciphers[1].attachments2;
+    delete rotPayload.accountData.ciphers[1].attachments2;
+    const missingAttRot = await apiRaw('/api/accounts/key-management/rotate-user-account-keys', {
+      token,
+      json: rotPayload,
+    });
+    assert.equal(missingAttRot.status, 400);
+    rotPayload.accountData.ciphers[1].attachments2 = savedAtt2;
+  }
   await api('/api/accounts/key-management/rotate-user-account-keys', { token, json: rotPayload });
 
   // Old JWT is now rejected after key rotation cleared stamp_exception

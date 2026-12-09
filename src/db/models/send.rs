@@ -261,11 +261,7 @@ impl Send {
             "INSERT INTO sends (uuid, user_uuid, organization_uuid, name, notes, atype, data, akey,
                 password_hash, password_salt, password_iter, max_access_count, access_count,
                 creation_date, revision_date, expiration_date, deletion_date, disabled, hide_email)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-            ON CONFLICT (uuid) DO UPDATE SET user_uuid = ?2, organization_uuid = ?3, name = ?4, notes = ?5,
-                atype = ?6, data = ?7, akey = ?8, password_hash = ?9, password_salt = ?10, password_iter = ?11,
-                max_access_count = ?12, access_count = ?13, creation_date = ?14, revision_date = ?15,
-                expiration_date = ?16, deletion_date = ?17, disabled = ?18, hide_email = ?19",
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         )
         .bind(&self.uuid)
         .bind(&self.user_uuid)
@@ -297,6 +293,159 @@ impl Send {
         conn.batch(queries).await.map_res("Error saving send")
     }
 
+    /// Atomically inserts a new File Send only if the user's total file-Send bytes remain within
+    /// `max_bytes` (when configured), preventing concurrent uploads from exceeding `USER_SEND_LIMIT`.
+    pub async fn insert_file_send(
+        &mut self,
+        user_uuid: &UserId,
+        file_length: i64,
+        max_bytes: Option<i64>,
+        conn: &DbConn,
+    ) -> Result<bool, crate::Error> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: SendId,
+        }
+
+        let max_existing = max_bytes.map(|limit| limit.saturating_sub(file_length));
+        let now = Utc::now().naive_utc();
+        self.revision_date = now;
+
+        let insert = conn
+            .query(
+                "INSERT INTO sends (uuid, user_uuid, organization_uuid, name, notes, atype, data, akey,
+                    password_hash, password_salt, password_iter, max_access_count, access_count,
+                    creation_date, revision_date, expiration_date, deletion_date, disabled, hide_email)
+                SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19
+                WHERE ?20 IS NULL
+                    OR (
+                        SELECT COALESCE(SUM(COALESCE(
+                            CAST(json_extract(data, '$.size') AS INTEGER),
+                            CAST(json_extract(data, '$.Size') AS INTEGER),
+                            0
+                        )), 0)
+                        FROM sends
+                        WHERE user_uuid = ?2 AND atype = 1
+                    ) <= ?20
+                RETURNING uuid",
+            )
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .bind(&self.organization_uuid)
+            .bind(&self.name)
+            .bind(&self.notes)
+            .bind(self.atype)
+            .bind(&self.data)
+            .bind(&self.akey)
+            .bind(&self.password_hash)
+            .bind(&self.password_salt)
+            .bind(self.password_iter)
+            .bind(self.max_access_count)
+            .bind(self.access_count)
+            .bind(self.creation_date)
+            .bind(self.revision_date)
+            .bind(self.expiration_date)
+            .bind(self.deletion_date)
+            .bind(self.disabled)
+            .bind(self.hide_email)
+            .bind(max_existing);
+
+        let rev = conn
+            .query("UPDATE users SET updated_at = ?1 WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM sends WHERE uuid = ?3)")
+            .bind(now)
+            .bind(user_uuid)
+            .bind(&self.uuid);
+
+        let results = conn.batch_results(vec![insert, rev]).await.map_res("Error saving send")?;
+        Ok(!rows::<IdRow>(&results[0])?.is_empty())
+    }
+
+    /// Updates editable Send columns in place without touching `access_count` or resurrecting a
+    /// concurrently deleted Send. Refreshes `self.access_count` from the current row and returns
+    /// `Ok(false)` if the Send no longer exists.
+    pub async fn update(&mut self, user_uuid: &UserId, conn: &DbConn) -> Result<bool, crate::Error> {
+        #[derive(Deserialize)]
+        struct AccessRow {
+            access_count: i32,
+        }
+
+        let now = Utc::now().naive_utc();
+        let update = conn
+            .query(
+                "UPDATE sends
+                SET name = ?1, notes = ?2, data = ?3, akey = ?4, password_hash = ?5, password_salt = ?6,
+                    password_iter = ?7, max_access_count = ?8, revision_date = ?9, expiration_date = ?10,
+                    deletion_date = ?11, disabled = ?12, hide_email = ?13
+                WHERE uuid = ?14 AND user_uuid = ?15
+                RETURNING access_count",
+            )
+            .bind(&self.name)
+            .bind(&self.notes)
+            .bind(&self.data)
+            .bind(&self.akey)
+            .bind(&self.password_hash)
+            .bind(&self.password_salt)
+            .bind(self.password_iter)
+            .bind(self.max_access_count)
+            .bind(now)
+            .bind(self.expiration_date)
+            .bind(self.deletion_date)
+            .bind(self.disabled)
+            .bind(self.hide_email)
+            .bind(&self.uuid)
+            .bind(user_uuid);
+
+        let rev = conn
+            .query(
+                "UPDATE users SET updated_at = ?1
+                WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM sends WHERE uuid = ?3 AND revision_date = ?1)",
+            )
+            .bind(now)
+            .bind(user_uuid)
+            .bind(&self.uuid);
+
+        let results = conn.batch_results(vec![update, rev]).await.map_res("Error saving send")?;
+        let Some(row) = rows::<AccessRow>(&results[0])?.into_iter().next() else {
+            return Ok(false);
+        };
+        self.access_count = row.access_count;
+        self.revision_date = now;
+        Ok(true)
+    }
+
+    /// Confirms a File Send still exists after its R2 blob finishes uploading, bumping both the
+    /// Send and user revision dates in one atomic batch. Returns `Ok(false)` if deleted concurrently.
+    pub async fn confirm_file_upload(&mut self, user_uuid: &UserId, conn: &DbConn) -> Result<bool, crate::Error> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: SendId,
+        }
+
+        let now = Utc::now().naive_utc();
+        let touch = conn
+            .query("UPDATE sends SET revision_date = ?1 WHERE uuid = ?2 AND user_uuid = ?3 RETURNING uuid")
+            .bind(now)
+            .bind(&self.uuid)
+            .bind(user_uuid);
+        let rev = conn
+            .query(
+                "UPDATE users SET updated_at = ?1
+                WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM sends WHERE uuid = ?3 AND revision_date = ?1)",
+            )
+            .bind(now)
+            .bind(user_uuid)
+            .bind(&self.uuid);
+
+        let results = conn.batch_results(vec![touch, rev]).await.map_res("Error confirming send file upload")?;
+        if rows::<IdRow>(&results[0])?.is_empty() {
+            return Ok(false);
+        }
+        self.revision_date = now;
+        Ok(true)
+    }
+
     /// Builds chunked key updates for account key rotation (only `akey` and `revision_date` change).
     pub fn rotate_keys_queries<'a>(sends: &mut [Self], conn: &'a DbConn) -> Vec<Query<'a>> {
         let now = Utc::now().naive_utc();
@@ -326,9 +475,8 @@ impl Send {
             .collect()
     }
 
-    /// Registers an access, incrementing `access_count` only while below `max_access_count` and
-    /// still accessible. Returns false when the limit was already reached or the Send is no longer
-    /// accessible. The check and increment are a single SQL statement to avoid races.
+    /// Registers an access, incrementing `access_count` and updating the owner's revision date
+    /// atomically in one D1 batch only while below `max_access_count` and still accessible.
     pub async fn register_access(&mut self, conn: &DbConn) -> Result<bool, crate::Error> {
         #[derive(Deserialize)]
         struct AccessRow {
@@ -336,8 +484,9 @@ impl Send {
         }
 
         let now = Utc::now().naive_utc();
-        let row: Option<AccessRow> = conn
-            .query(
+        let mut queries = Vec::with_capacity(2);
+        queries.push(
+            conn.query(
                 "UPDATE sends SET access_count = access_count + 1, revision_date = ?1
                 WHERE uuid = ?2
                     AND disabled = 0
@@ -347,21 +496,27 @@ impl Send {
                 RETURNING access_count",
             )
             .bind(now)
-            .bind(&self.uuid)
-            .first()
-            .await
-            .map_res("Error registering send access")?;
+            .bind(&self.uuid),
+        );
+        if let Some(ref user_uuid) = self.user_uuid {
+            queries.push(
+                conn.query(
+                    "UPDATE users SET updated_at = ?1
+                    WHERE uuid = ?2 AND EXISTS (SELECT 1 FROM sends WHERE uuid = ?3 AND revision_date = ?1)",
+                )
+                .bind(now)
+                .bind(user_uuid)
+                .bind(&self.uuid),
+            );
+        }
 
-        let Some(row) = row else {
+        let results = conn.batch_results(queries).await.map_res("Error registering send access")?;
+        let Some(row) = rows::<AccessRow>(&results[0])?.into_iter().next() else {
             return Ok(false);
         };
 
         self.access_count = row.access_count;
         self.revision_date = now;
-        if let Some(ref user_uuid) = self.user_uuid {
-            let () =
-                User::update_revision_query(user_uuid, conn).execute().await.map_res("Error updating user revision")?;
-        }
         Ok(true)
     }
 
@@ -470,17 +625,6 @@ impl Send {
                 break;
             }
         }
-    }
-
-    pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
-        let mut user_uuids = Vec::new();
-        if let Some(user_uuid) = &self.user_uuid {
-            if let Err(e) = User::update_revision_query(user_uuid, conn).execute().await {
-                warn!("Error updating user revision for {user_uuid}: {e:?}");
-            }
-            user_uuids.push(user_uuid.clone());
-        }
-        user_uuids
     }
 
     pub async fn find_by_uuid(uuid: &SendId, conn: &DbConn) -> Option<Self> {
