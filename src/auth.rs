@@ -65,7 +65,7 @@ thread_local! {
 
 pub fn initialize_keys() -> Result<(), Error> {
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs1::DecodeRsaPrivateKey,
         pkcs8::{DecodePrivateKey, EncodePrivateKey},
         traits::PublicKeyParts,
@@ -82,14 +82,14 @@ pub fn initialize_keys() -> Result<(), Error> {
     let priv_key_buffer = format!("{}\n", pem.trim());
 
     let Ok(priv_key) =
-        RsaPrivateKey::from_pkcs1_pem(&priv_key_buffer).or_else(|_| RsaPrivateKey::from_pkcs8_pem(&priv_key_buffer))
+        PrivateKey::from_pkcs1_pem(&priv_key_buffer).or_else(|_| PrivateKey::from_pkcs8_pem(&priv_key_buffer))
     else {
         err!("The RSA_KEY secret is not a PEM encoded RSA private key")
     };
     let Ok(private_pkcs8) = priv_key.to_pkcs8_der() else {
         err!("Unable to encode the RSA private key")
     };
-    let public = DecodingKey::from_rsa_raw_components(&priv_key.n().to_bytes_be(), &priv_key.e().to_bytes_be());
+    let public = DecodingKey::from_rsa_raw_components(&priv_key.n_bytes(), &priv_key.e_bytes());
 
     let prelogin_kdf = derive_prelogin_kdf_key(priv_key_buffer.as_bytes());
 

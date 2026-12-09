@@ -44,7 +44,7 @@ getrandom = { version = "0.4.3", features = ["wasm_js"] }
 hmac = "0.13.0"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
-rsa = { version = "0.9.10", default-features = false, features = ["std", "pem", "u64_digit"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding"] }
 sha2 = "0.11.2"
 subtle = "2.6.1"
 
