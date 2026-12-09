@@ -40,7 +40,7 @@ pub fn env() -> &'static Env {
 }
 
 #[event(fetch)]
-async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> worker::Result<axum::http::Response<axum::body::Body>> {
+async fn fetch(req: HttpRequest, env: Env, ctx: Context) -> worker::Result<axum::http::Response<axum::body::Body>> {
     ENV.get_or_init(|| {
         util::init_logging();
         env
@@ -54,7 +54,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> worker::Result<axum
     let request = util::RequestInfo::new(&req);
     let mut response = match request.preflight_response() {
         Some(response) => response,
-        None => api::handle(req).await,
+        None => api::handle(req, ctx).await,
     };
     request.finalize(&mut response);
     Ok(response)

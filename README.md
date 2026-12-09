@@ -28,7 +28,7 @@ database schema and setting names, and it serves the same web vault. It currentl
 | Items and folders: create, edit, move, favorite, archive, trash and restore | ✅ |
 | Equivalent domains | ✅ |
 | Website icons, through an icon service | ✅ |
-| Live sync between devices | ✅ |
+| Live sync between devices (WebSockets and mobile push) | ✅ |
 | Change password or KDF, rotate key, devices, import, delete account | ✅ |
 | Two-step login | Not yet. Accounts that use it can't log in |
 | Attachments and Sends | Not yet |

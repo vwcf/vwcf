@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::{
     api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, Query, id_to_sql, sqlite},
+    db::{DbConn, Query, id_to_sql, rows, sqlite},
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -58,6 +58,32 @@ impl Device {
         crypto::encode_random_bytes::<64>(&BASE64URL)
     }
 
+    // This relies on the fact we only update the device after a successful login
+    pub fn is_new(&self) -> bool {
+        self.created_at == self.updated_at
+    }
+
+    fn next_updated_at(&self) -> NaiveDateTime {
+        let now = Utc::now().naive_utc();
+        // Workers' Date.now() has 1ms resolution and only advances across I/O boundaries;
+        // clamp past `created_at` and `updated_at` so `is_new()` clears and consecutive updates
+        // get distinct timestamps.
+        let min_next = self.created_at.max(self.updated_at) + chrono::TimeDelta::milliseconds(1);
+        if now < min_next {
+            min_next
+        } else {
+            now
+        }
+    }
+
+    pub fn is_push_device(&self) -> bool {
+        matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
+    }
+
+    pub fn has_registered_push_for(&self, user_uuid: &UserId) -> bool {
+        self.user_uuid == *user_uuid && self.is_push_device() && self.push_token.is_some()
+    }
+
     pub fn is_mobile(&self) -> bool {
         matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
     }
@@ -91,11 +117,16 @@ impl Device {
     }
 }
 
+#[derive(Deserialize)]
+struct PushUuidRow {
+    push_uuid: PushId,
+}
+
 /// Database methods
 impl Device {
     pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
         if update_time {
-            self.updated_at = Utc::now().naive_utc();
+            self.updated_at = self.next_updated_at();
         }
 
         conn.query(
@@ -141,9 +172,23 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
+    /// Builds a query updating only `updated_at` so login/refresh never overwrites concurrent
+    /// `push_token`, `push_uuid`, or `refresh_token` changes (or resurrects a deleted device).
+    pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+        self.updated_at = self.next_updated_at();
+        conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+    }
+
+    pub async fn touch(&mut self, conn: &DbConn) -> EmptyResult {
+        self.touch_query(conn).execute().await.map_res("Error updating device timestamp")
+    }
+
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.
     pub async fn update_push_token(&mut self, token: String, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
+        self.updated_at = self.next_updated_at();
         self.push_token = Some(token);
         conn.query("UPDATE devices SET push_token = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
             .bind(&self.push_token)
@@ -155,16 +200,147 @@ impl Device {
             .map_res("Error saving device push token")
     }
 
+    /// Atomically commits `push_token` and establishes a persistent `push_uuid` in D1 before
+    /// calling the push relay, returning `(push_uuid, updated_at)` so callers can roll back on
+    /// relay errors or compensate for concurrent clears/updates.
+    pub async fn set_push_registration(&mut self, token: String, conn: &DbConn) -> ApiResult<(PushId, NaiveDateTime)> {
+        let candidate = PushId(get_uuid());
+        let next_ts = self.next_updated_at();
+        let row: Option<PushUuidRow> = conn
+            .query(
+                "UPDATE devices SET push_token = ?, push_uuid = COALESCE(push_uuid, ?), updated_at = ? \
+                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid",
+            )
+            .bind(&token)
+            .bind(&candidate)
+            .bind(next_ts)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .first()
+            .await
+            .map_res("Error saving device push token")?;
+        let Some(row) = row else {
+            err!("Device not found while saving push token")
+        };
+        self.push_token = Some(token);
+        self.push_uuid = Some(row.push_uuid.clone());
+        self.updated_at = next_ts;
+        Ok((row.push_uuid, next_ts))
+    }
+
+    /// Best-effort rollback of `push_token` after a failed `/push/register`, guarded by the
+    /// committed `(push_uuid, updated_at, push_token)` so a newer concurrent write is never clobbered.
+    pub async fn rollback_push_token(
+        &self,
+        expected_push_uuid: &PushId,
+        expected_updated_at: NaiveDateTime,
+        token: &str,
+        previous_token: Option<&str>,
+        conn: &DbConn,
+    ) {
+        if let Err(e) = conn
+            .query(
+                "UPDATE devices SET push_token = ? \
+                 WHERE uuid = ? AND user_uuid = ? AND push_uuid = ? AND updated_at = ? AND push_token = ?",
+            )
+            .bind(previous_token)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .bind(expected_push_uuid)
+            .bind(expected_updated_at)
+            .bind(token)
+            .execute()
+            .await
+        {
+            error!("Error rolling back unregistered push token for device {}: {e:?}", self.uuid);
+        }
+    }
+
+    /// Atomically establishes a persistent `push_uuid` in D1 if none is set yet, without
+    /// overwriting an existing `push_uuid` or concurrent changes to other columns.
+    pub async fn ensure_push_uuid(&mut self, conn: &DbConn) -> ApiResult<PushId> {
+        if let Some(push_uuid) = &self.push_uuid {
+            return Ok(push_uuid.clone());
+        }
+        let candidate = PushId(get_uuid());
+        self.updated_at = self.next_updated_at();
+        let row: Option<PushUuidRow> = conn
+            .query(
+                "UPDATE devices SET push_uuid = COALESCE(push_uuid, ?), updated_at = ? \
+                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid",
+            )
+            .bind(&candidate)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .first()
+            .await
+            .map_res("Error saving device push uuid")?;
+        let Some(row) = row else {
+            err!("Device not found while saving push uuid")
+        };
+        self.push_uuid = Some(row.push_uuid.clone());
+        Ok(row.push_uuid)
+    }
+
+    pub fn find_push_uuids_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
+        )
+        .bind(uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+    }
+
+    pub fn find_push_uuids_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE user_uuid = ? AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?, ?)",
+        )
+        .bind(user_uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+    }
+
+    pub fn push_uuids_from_result(result: &worker::D1Result) -> ApiResult<Vec<PushId>> {
+        Ok(rows::<PushUuidRow>(result)?.into_iter().map(|r| r.push_uuid).collect())
+    }
+
+    pub async fn check_user_has_push_device(user_uuid: &UserId, conn: &DbConn) -> bool {
+        match conn
+            .query(
+                "SELECT 1 AS found FROM devices WHERE user_uuid = ? AND push_token IS NOT NULL AND atype IN (?, ?) LIMIT 1",
+            )
+            .bind(user_uuid)
+            .bind(DeviceType::Android as i32)
+            .bind(DeviceType::Ios as i32)
+            .first::<Value>()
+            .await
+        {
+            Ok(row) => row.is_some(),
+            Err(e) => {
+                error!("Error checking push devices for user {user_uuid}: {e:?}");
+                false
+            }
+        }
+    }
+
     pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(user_uuid)
     }
 
-    pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
-        conn.query("UPDATE devices SET push_token = NULL WHERE uuid = ?")
+    pub fn clear_push_token_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
+        // Clear both `push_token` and `push_uuid` only when a token is stored (without touching
+        // `updated_at`, matching upstream so `is_new()` cannot regress), so repeated or non-push
+        // clear-token calls write 0 rows and subsequent registrations get a fresh, disjoint
+        // `push_uuid` that an in-flight `/push/delete` for the old ID cannot remove.
+        conn.query("UPDATE devices SET push_token = NULL, push_uuid = NULL WHERE uuid = ? AND push_token IS NOT NULL")
             .bind(uuid)
-            .execute()
-            .await
-            .map_res("Error removing push token")
+    }
+
+    pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
+        Self::clear_push_token_by_uuid_query(uuid, conn).execute().await.map_res("Error removing push token")
     }
 
     /// Generates chunked multi-row refresh-token updates (3 params/device -> 30 devices/query <= 100 D1 limit).
@@ -333,5 +509,33 @@ mod tests {
         assert_eq!(list_item["devicePendingAuthRequest"], Value::Null);
         assert_eq!(list_item["encryptedPublicKey"], Value::Null);
         assert_eq!(list_item["encryptedUserKey"], Value::Null);
+    }
+
+    #[test]
+    fn device_push_and_new_helpers() {
+        let android = Device::new(DeviceId("dev-a".to_owned()), UserId::from("u1"), "Phone".to_owned(), 0);
+        assert!(android.is_push_device());
+        assert!(android.is_new());
+
+        let mut ios = Device::new(DeviceId("dev-i".to_owned()), UserId::from("u1"), "iPhone".to_owned(), 1);
+        assert!(ios.is_push_device());
+        // Even if the clock has not advanced since `created_at` (1ms Date.now() resolution),
+        // `next_updated_at` advances past `created_at` so `is_new()` clears.
+        ios.created_at = Utc::now().naive_utc() + chrono::TimeDelta::seconds(10);
+        ios.updated_at = ios.created_at;
+        assert!(ios.is_new());
+        ios.updated_at = ios.next_updated_at();
+        assert!(!ios.is_new());
+        assert!(ios.updated_at > ios.created_at);
+
+        let mut web = Device::new(DeviceId("dev-w".to_owned()), UserId::from("u1"), "Firefox".to_owned(), 10);
+        assert!(!web.is_push_device());
+        web.push_token = Some("tok".to_owned());
+        assert!(!web.has_registered_push_for(&UserId::from("u1")));
+
+        assert!(!ios.has_registered_push_for(&UserId::from("u1")));
+        ios.push_token = Some("apns-tok".to_owned());
+        assert!(ios.has_registered_push_for(&UserId::from("u1")));
+        assert!(!ios.has_registered_push_for(&UserId::from("u2")));
     }
 }

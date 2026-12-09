@@ -2,7 +2,9 @@
 //
 // Live sync uses a per-user Cloudflare Durable Object (`NotificationHub`) with the WebSocket
 // Hibernation API instead of an in-memory map, so idle connections stay open across isolates
-// without incurring active compute time. The mobile push relay is not ported yet.
+// without incurring active compute time. Mobile push notifications go through `api/push.rs`.
+
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -17,7 +19,9 @@ use worker::{Method, RequestInit, send::SendFuture};
 
 use crate::{
     CONFIG, Error,
-    api::ApiResult,
+    api::{
+        ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_user_update,
+    },
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn, first_row,
@@ -346,17 +350,25 @@ fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id:
     serialize(&value)
 }
 
-pub struct Notify;
+pub struct Notify {
+    ctx: Option<Arc<worker::Context>>,
+}
 
 impl<S: Send + Sync> FromRequestParts<S> for Notify {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Notify)
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Notify {
+            ctx: parts.extensions.get::<Arc<worker::Context>>().map(Arc::clone),
+        })
     }
 }
 
 impl Notify {
+    fn ctx(&self) -> Option<&worker::Context> {
+        self.ctx.as_deref()
+    }
+
     async fn send_update(&self, user_id: &UserId, data: &[u8]) {
         if !CONFIG.enable_websocket() {
             return;
@@ -391,44 +403,75 @@ impl Notify {
     }
 
     // NOTE: The last modified date needs to be updated before calling these methods
-    pub async fn send_user_update(&self, ut: UpdateType, user: &User, _push_uuid: Option<&PushId>, _conn: &DbConn) {
-        if !CONFIG.enable_websocket() {
+    pub async fn send_user_update(&self, ut: UpdateType, user: &User, push_uuid: Option<&PushId>, conn: &DbConn) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
             return;
         }
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
-            ut,
-            None,
-        );
-        self.send_update(&user.uuid, &data).await;
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
+                ut,
+                None,
+            );
+            self.send_update(&user.uuid, &data).await;
+        }
+        if CONFIG.push_enabled() {
+            push_user_update(ut, user, push_uuid, conn, self.ctx()).await;
+        }
     }
 
-    pub async fn send_logout(&self, user: &User, acting_device: Option<&Device>, _conn: &DbConn) {
-        if !CONFIG.enable_websocket() {
+    pub async fn send_logout(&self, user: &User, acting_device: Option<&Device>, conn: &DbConn) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
             return;
         }
-        let data = create_update(
-            vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
-            UpdateType::LogOut,
-            acting_device.map(|d| &d.uuid),
-        );
-        self.send_update(&user.uuid, &data).await;
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
+                UpdateType::LogOut,
+                acting_device.map(|d| &d.uuid),
+            );
+            self.send_update(&user.uuid, &data).await;
+        }
+        if CONFIG.push_enabled() {
+            push_logout(user, acting_device, conn, self.ctx()).await;
+        }
     }
 
-    pub async fn send_folder_update(&self, ut: UpdateType, folder: &Folder, device: &Device, _conn: &DbConn) {
-        if !CONFIG.enable_websocket() {
+    /// Sends a logout over WebSockets and, when `push_ids` is non-empty, sends a LogOut push and
+    /// unregisters each device from the push relay (for callers that just deleted the user or all devices).
+    pub async fn send_logout_and_unregister(&self, user: &User, acting_device: Option<&Device>, push_ids: Vec<PushId>) {
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![("UserId".into(), user.uuid.to_string().into()), ("Date".into(), serialize_date(user.updated_at))],
+                UpdateType::LogOut,
+                acting_device.map(|d| &d.uuid),
+            );
+            self.send_update(&user.uuid, &data).await;
+        }
+        if CONFIG.push_enabled() && !push_ids.is_empty() {
+            push_logout_and_unregister(user, acting_device, push_ids, self.ctx()).await;
+        }
+    }
+
+    pub async fn send_folder_update(&self, ut: UpdateType, folder: &Folder, device: &Device, conn: &DbConn) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
             return;
         }
-        let data = create_update(
-            vec![
-                ("Id".into(), folder.uuid.to_string().into()),
-                ("UserId".into(), folder.user_uuid.to_string().into()),
-                ("RevisionDate".into(), serialize_date(folder.updated_at)),
-            ],
-            ut,
-            Some(&device.uuid),
-        );
-        self.send_update(&folder.user_uuid, &data).await;
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![
+                    ("Id".into(), folder.uuid.to_string().into()),
+                    ("UserId".into(), folder.user_uuid.to_string().into()),
+                    ("RevisionDate".into(), serialize_date(folder.updated_at)),
+                ],
+                ut,
+                Some(&device.uuid),
+            );
+            self.send_update(&folder.user_uuid, &data).await;
+        }
+        if CONFIG.push_enabled() {
+            push_folder_update(ut, folder, device, conn, self.ctx()).await;
+        }
     }
 
     pub async fn send_cipher_update(
@@ -438,15 +481,20 @@ impl Notify {
         user_ids: &[UserId],
         device: &Device,
         collection_uuids: Option<Vec<CollectionId>>,
-        _conn: &DbConn,
+        conn: &DbConn,
     ) {
-        if !CONFIG.enable_websocket() {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
             return;
         }
-        let data = cipher_update_message(ut, cipher, device, collection_uuids);
+        if CONFIG.enable_websocket() {
+            let data = cipher_update_message(ut, cipher, device, collection_uuids);
 
-        for uuid in user_ids {
-            self.send_update(uuid, &data).await;
+            for uuid in user_ids {
+                self.send_update(uuid, &data).await;
+            }
+        }
+        if CONFIG.push_enabled() && user_ids.len() == 1 {
+            push_cipher_update(ut, cipher, device, conn, self.ctx()).await;
         }
     }
 }

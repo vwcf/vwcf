@@ -633,10 +633,10 @@ pub async fn refresh_tokens(
         err!("Invalid refresh token")
     };
 
-    // Save to update `updated_at` and load the user in one D1 round trip.
-    let results = conn
-        .batch_results(vec![device.save_query(true, conn), User::find_by_uuid_query(&device.user_uuid, conn)])
-        .await?;
+    // Update only `updated_at` and load the user in one D1 round trip without clobbering
+    // concurrent `push_token`/`push_uuid` updates or resurrecting a revoked device.
+    let results =
+        conn.batch_results(vec![device.touch_query(conn), User::find_by_uuid_query(&device.user_uuid, conn)]).await?;
 
     let Some(user) = first_row::<User>(&results[1])? else {
         err!("Impossible to find user")
