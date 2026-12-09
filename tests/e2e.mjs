@@ -263,14 +263,22 @@ async function pushRelay(masterPasswordHash, profileId) {
     });
 
   // First login creates the device (is_new == true, no push_token yet) -> no relay call.
+  // `Device::save_query` advances `updated_at` past `created_at` even within the same millisecond.
   const firstLogin = await mobileLogin();
   const afterFirstLogin = await mockPush('/__mock/state');
   assert.equal(afterFirstLogin.events.length, 0);
 
-  // Wait >1ms so updated_at advances past created_at on millisecond clocks.
-  await new Promise((r) => setTimeout(r, 15));
+  // A transient relay failure during token registration must not persist the token in D1,
+  // so retrying with the exact same token still calls /push/register.
+  await mockPush('/__mock/fail-next', { json: { path: '/push/register', status: 503 } });
+  const failedReg = await apiRaw(`/api/devices/identifier/${mobileDeviceId}/token`, {
+    method: 'PUT',
+    token: firstLogin.access_token,
+    json: { pushToken: 'fcm-token-1' },
+  });
+  assert.equal(failedReg.status, 400);
 
-  // Registering a push token calls /connect/token and /push/register.
+  // Retrying registration with the same token succeeds and calls /push/register.
   await api(`/api/devices/identifier/${mobileDeviceId}/token`, {
     method: 'PUT',
     token: firstLogin.access_token,
@@ -356,6 +364,18 @@ async function pushRelay(masterPasswordHash, profileId) {
     'SyncCipherUpdate',
   );
 
+  // Bulk cipher operation emits SyncCiphers (type 4).
+  await api('/api/ciphers/archive', {
+    method: 'PUT',
+    token,
+    json: { ids: [cipher.id] },
+  });
+  const { match: bulkPush } = await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 4 && e.body.payload?.userId === profileId,
+    'SyncCiphers on bulk archive',
+  );
+  assert.equal(bulkPush.body.deviceId, pushUuid);
+
   await api(`/api/ciphers/${cipher.id}`, { method: 'DELETE', token });
   await waitForPushEvent(
     (e) => e.path === '/push/send' && e.body.type === 2 && e.body.payload?.id === cipher.id,
@@ -393,7 +413,18 @@ async function pushRelay(masterPasswordHash, profileId) {
   await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
   assert.equal((await mockPush('/__mock/state')).events.length, 1);
 
-  // Mutations after unregistering must not trigger /push/send.
+  // Even when /push/delete fails at the relay, clear-token must still clear push_token in D1
+  // so subsequent mutations do not keep sending pushes for a logged-out device.
+  await api(`/api/devices/identifier/${mobileDeviceId}/token`, {
+    method: 'PUT',
+    token,
+    json: { pushToken: 'fcm-token-clear-fail' },
+  });
+  await mockPush('/__mock/fail-next', { json: { path: '/push/delete', status: 503 } });
+  const failedClear = await apiRaw(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
+  assert.equal(failedClear.status, 400);
+
+  // Mutations after clearing must not trigger /push/send.
   await mockPush('/__mock/reset', { method: 'POST' });
   const quietFolder = await api('/api/folders', { token, json: { name: '2.quiet-folder' } });
   await api(`/api/folders/${quietFolder.id}`, { method: 'DELETE', token });
@@ -651,6 +682,7 @@ function cli() {
 function startMockPushRelay() {
   let tokenSeq = 0;
   let activeToken = null;
+  let nextFailure = null;
   const tokenRequests = [];
   const events = [];
 
@@ -663,48 +695,63 @@ function startMockPushRelay() {
     });
 
   const server = createServer(async (req, res) => {
-    const raw = await readBody(req);
-    const sendJson = (status, body) => {
-      res.writeHead(status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(body));
-    };
+    try {
+      const raw = await readBody(req);
+      const sendJson = (status, body) => {
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(body));
+      };
 
-    if (req.method === 'GET' && req.url === '/__mock/state') {
-      return sendJson(200, { tokenRequests, events });
-    }
-    if (req.method === 'POST' && req.url === '/__mock/reset') {
-      events.length = 0;
-      return sendJson(200, { ok: true });
-    }
-    if (req.method === 'POST' && req.url === '/__mock/rotate-token') {
-      activeToken = `invalidated-${++tokenSeq}`;
-      return sendJson(200, { ok: true });
-    }
-    if (req.method === 'POST' && req.url === '/connect/token') {
-      const form = Object.fromEntries(new URLSearchParams(raw));
-      tokenRequests.push(form);
-      if (
-        form.grant_type !== 'client_credentials' ||
-        form.scope !== 'api.push' ||
-        form.client_id !== `installation.${PUSH_INSTALL_ID}` ||
-        form.client_secret !== PUSH_INSTALL_KEY
-      ) {
-        return sendJson(400, { error: 'invalid_client' });
+      if (req.method === 'GET' && req.url === '/__mock/state') {
+        return sendJson(200, { tokenRequests, events });
       }
-      activeToken = `mock-push-token-${++tokenSeq}`;
-      return sendJson(200, { access_token: activeToken, expires_in: 3600, token_type: 'Bearer' });
-    }
-    if (req.method === 'POST' && ['/push/register', '/push/delete', '/push/send'].includes(req.url)) {
-      if (!activeToken || req.headers.authorization !== `Bearer ${activeToken}`) {
-        return sendJson(401, { error: 'unauthorized' });
+      if (req.method === 'POST' && req.url === '/__mock/reset') {
+        events.length = 0;
+        nextFailure = null;
+        return sendJson(200, { ok: true });
       }
-      events.push({ path: req.url, body: JSON.parse(raw) });
-      res.writeHead(200);
+      if (req.method === 'POST' && req.url === '/__mock/rotate-token') {
+        activeToken = `invalidated-${++tokenSeq}`;
+        return sendJson(200, { ok: true });
+      }
+      if (req.method === 'POST' && req.url === '/__mock/fail-next') {
+        nextFailure = JSON.parse(raw);
+        return sendJson(200, { ok: true });
+      }
+      if (req.method === 'POST' && req.url === '/connect/token') {
+        const form = Object.fromEntries(new URLSearchParams(raw));
+        tokenRequests.push(form);
+        if (
+          form.grant_type !== 'client_credentials' ||
+          form.scope !== 'api.push' ||
+          form.client_id !== `installation.${PUSH_INSTALL_ID}` ||
+          form.client_secret !== PUSH_INSTALL_KEY
+        ) {
+          return sendJson(400, { error: 'invalid_client' });
+        }
+        activeToken = `mock-push-token-${++tokenSeq}`;
+        return sendJson(200, { access_token: activeToken, expires_in: 3600, token_type: 'Bearer' });
+      }
+      if (req.method === 'POST' && ['/push/register', '/push/delete', '/push/send'].includes(req.url)) {
+        if (!activeToken || req.headers.authorization !== `Bearer ${activeToken}`) {
+          return sendJson(401, { error: 'unauthorized' });
+        }
+        if (nextFailure && nextFailure.path === req.url) {
+          const { status } = nextFailure;
+          nextFailure = null;
+          return sendJson(status, { error: 'injected_failure' });
+        }
+        events.push({ path: req.url, body: JSON.parse(raw) });
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
       res.end();
-      return;
+    } catch {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
     }
-    res.writeHead(404);
-    res.end();
   });
 
   return new Promise((resolve, reject) => {
@@ -713,7 +760,10 @@ function startMockPushRelay() {
       const { port } = server.address();
       resolve({
         url: `http://127.0.0.1:${port}`,
-        close: () => new Promise((r) => server.close(r)),
+        close: () => {
+          server.closeAllConnections?.();
+          return new Promise((r) => server.close(r));
+        },
       });
     });
   });
@@ -939,7 +989,8 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const preloginAfterKdf = await api('/identity/accounts/prelogin', { json: { email } });
   assert.equal(preloginAfterKdf.kdfIterations, newKdfIter);
 
-  ({ token } = await loginWith(kdfHash));
+  const iosOpts = PUSH_MOCK_URL ? { deviceType: '1', clientId: 'mobile' } : {};
+  ({ token, deviceIdentifier } = await loginWith(kdfHash, iosOpts));
   const beforeRotate = await api('/api/sync', { token });
   if (!beforeRotate.userDecryption.userKeyId) {
     await api('/api/accounts/key-management/user-key-id', { token, json: { userKeyId: randomUUID() } });
@@ -957,6 +1008,22 @@ async function accountManagement(initialPasswordHash, publicKey) {
     },
   });
 
+  // Register push token on the acting iOS device and verify password change emits a LogOut push
+  // carrying that acting device's push_uuid and identifier.
+  let pwDevicePushUuid = null;
+  if (PUSH_MOCK_URL) {
+    await mockPush('/__mock/reset', { method: 'POST' });
+    await api(`/api/devices/identifier/${deviceIdentifier}/token`, {
+      method: 'PUT',
+      token,
+      json: { pushToken: 'apns-token-pw' },
+    });
+    const regState = await mockPush('/__mock/state');
+    pwDevicePushUuid = regState.events.find((e) => e.path === '/push/register')?.body?.deviceId;
+    assert.ok(pwDevicePushUuid);
+    await mockPush('/__mock/reset', { method: 'POST' });
+  }
+
   const newPassHash = Buffer.from(randomBytes(32)).toString('base64');
   await api('/api/accounts/password', {
     token,
@@ -967,6 +1034,14 @@ async function accountManagement(initialPasswordHash, publicKey) {
       masterPasswordHint: 'new hint',
     },
   });
+  if (PUSH_MOCK_URL) {
+    const { match: pwLogout } = await waitForPushEvent(
+      (e) => e.path === '/push/send' && e.body.type === 11 && e.body.userId === profile.id,
+      'LogOut push with acting device on password change',
+    );
+    assert.equal(pwLogout.body.deviceId, pwDevicePushUuid);
+    assert.equal(pwLogout.body.identifier, deviceIdentifier);
+  }
 
   // Immediately call rotate-user-account-keys with the SAME access token to verify stamp_exception works
   const rotKeyHash = Buffer.from(randomBytes(32)).toString('base64');
@@ -1011,7 +1086,6 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const staleProfile = await apiRaw('/api/accounts/profile', { token });
   assert.equal(staleProfile.status, 401);
 
-  const iosOpts = PUSH_MOCK_URL ? { deviceType: '1', clientId: 'mobile' } : {};
   ({ token, deviceIdentifier } = await loginWith(rotKeyHash, iosOpts));
   const afterRotate = await api('/api/sync', { token });
   assert.equal(afterRotate.profile.key, '2.rotated-user-key');

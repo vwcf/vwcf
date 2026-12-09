@@ -1115,19 +1115,36 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
 async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
-    if CONFIG.push_enabled() {
+    let devices = if CONFIG.push_enabled() {
         let devices = Device::find_all_by_uuid(&device_id, &conn).await?;
         if devices.is_empty() {
             return Ok(());
         }
-        for device in &devices {
-            if device.is_push_device() && device.push_token.is_some() {
-                unregister_push_device(device.push_uuid.as_ref()).await?;
-            }
+        devices
+    } else {
+        Vec::new()
+    };
+
+    // Clear the stored push token before contacting the relay (matching upstream) so relay
+    // outages never leave a logged-out device's push token stuck in D1.
+    Device::clear_push_token_by_uuid(&device_id, &conn).await?;
+
+    let mut first_err = None;
+    for device in &devices {
+        if device.is_push_device()
+            && device.push_token.is_some()
+            && let Err(e) = unregister_push_device(device.push_uuid.as_ref()).await
+            && first_err.is_none()
+        {
+            first_err = Some(e);
         }
     }
 
-    Device::clear_push_token_by_uuid(&device_id, &conn).await
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 #[worker::send]

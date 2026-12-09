@@ -4,10 +4,13 @@
 //! Vaultwarden's environment variables (`SIGNUPS_ALLOWED`, `DOMAIN`, ...). They are loaded
 //! once per isolate. Settings for features vwcf does not support yet are fixed to "off".
 
-use std::sync::OnceLock;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::OnceLock,
+};
 
 use axum::http::Uri;
-use url::Url;
+use url::{Host, Url};
 
 use crate::error::Error;
 
@@ -367,7 +370,10 @@ fn validate_push_uri(name: &str, value: &str) -> Result<(), Error> {
     let Ok(url) = Url::parse(value) else {
         err!(format!("Invalid URL format for `{name}`."))
     };
-    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let is_loopback = matches!(
+        url.host(),
+        Some(Host::Domain("localhost") | Host::Ipv4(Ipv4Addr::LOCALHOST) | Host::Ipv6(Ipv6Addr::LOCALHOST))
+    );
     if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
         err!(format!("`{name}` must start with 'https://'."))
     }
@@ -518,23 +524,52 @@ mod tests {
         push_loopback.push_identity_uri = "http://localhost:8789".to_owned();
         assert!(validate_config(&push_loopback).is_ok());
 
+        let mut push_ipv6_loopback = default_items();
+        push_ipv6_loopback.push_enabled = true;
+        push_ipv6_loopback.push_installation_id = "inst-id".to_owned();
+        push_ipv6_loopback.push_installation_key = "inst-key".to_owned();
+        push_ipv6_loopback.push_relay_uri = "http://[::1]:8789".to_owned();
+        assert!(validate_config(&push_ipv6_loopback).is_ok());
+
         let mut push_missing_creds = default_items();
         push_missing_creds.push_enabled = true;
         assert!(validate_config(&push_missing_creds).is_err());
 
-        let mut push_http_remote = default_items();
-        push_http_remote.push_enabled = true;
-        push_http_remote.push_installation_id = "inst-id".to_owned();
-        push_http_remote.push_installation_key = "inst-key".to_owned();
-        push_http_remote.push_relay_uri = "http://push.bitwarden.com".to_owned();
-        assert!(validate_config(&push_http_remote).is_err());
+        let mut push_blank_creds = default_items();
+        push_blank_creds.push_enabled = true;
+        push_blank_creds.push_installation_id = "   ".to_owned();
+        push_blank_creds.push_installation_key = "inst-key".to_owned();
+        assert!(validate_config(&push_blank_creds).is_err());
 
-        let mut push_bad_identity = default_items();
-        push_bad_identity.push_enabled = true;
-        push_bad_identity.push_installation_id = "inst-id".to_owned();
-        push_bad_identity.push_installation_key = "inst-key".to_owned();
-        push_bad_identity.push_identity_uri = "not a url".to_owned();
-        assert!(validate_config(&push_bad_identity).is_err());
+        for bad_uri in [
+            "http://push.bitwarden.com",
+            "http://localhost.evil.com",
+            "https://user:pass@push.bitwarden.com",
+            "https://push.bitwarden.com?foo=bar",
+            "https://push.bitwarden.com#frag",
+            "not a url",
+        ] {
+            let mut bad_push = default_items();
+            bad_push.push_enabled = true;
+            bad_push.push_installation_id = "inst-id".to_owned();
+            bad_push.push_installation_key = "inst-key".to_owned();
+            bad_push.push_relay_uri = bad_uri.to_owned();
+            assert!(validate_config(&bad_push).is_err(), "expected `{bad_uri}` to be rejected");
+        }
+
+        // Disabled push ignores invalid push URIs and missing credentials
+        let mut push_disabled = default_items();
+        push_disabled.push_enabled = false;
+        push_disabled.push_relay_uri = "http://not-https.example.com".to_owned();
+        assert!(validate_config(&push_disabled).is_ok());
+
+        let mut uri = "  https://push.bitwarden.eu///  ".to_owned();
+        trim_in_place(&mut uri, true);
+        assert_eq!(uri, "https://push.bitwarden.eu");
+
+        let mut key = "  secret-key/\n".to_owned();
+        trim_in_place(&mut key, false);
+        assert_eq!(key, "secret-key/");
     }
 
     #[test]

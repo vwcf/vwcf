@@ -446,7 +446,7 @@ impl Notify {
             );
             self.send_update(&user.uuid, &data).await;
         }
-        if has_push_device {
+        if CONFIG.push_enabled() && has_push_device {
             push_logout_to_relay(user, acting_device, self.ctx()).await;
         }
     }

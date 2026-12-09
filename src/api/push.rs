@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use wasm_bindgen::JsValue;
-use worker::{Fetch, Headers as WorkerHeaders, Method, RequestInit, RequestRedirect, send::SendFuture};
+use worker::{AbortSignal, Fetch, Headers as WorkerHeaders, Method, RequestInit, RequestRedirect, send::SendFuture};
 
 use crate::{
     CONFIG,
@@ -22,6 +22,7 @@ use crate::{
 };
 
 const USER_AGENT: &str = "vwcf";
+const PUSH_REQUEST_TIMEOUT_MS: u32 = 10_000;
 
 #[derive(Deserialize)]
 struct AuthPushToken {
@@ -52,10 +53,23 @@ fn compute_valid_until(now: DateTime<Utc>, expires_in: i32) -> DateTime<Utc> {
     now + TimeDelta::seconds(half_expires_in)
 }
 
-fn invalidate_auth_api_token() {
+fn invalidate_cached_token(cache: &mut LocalAuthPushToken, failed_token: &str) {
+    if cache.access_token == failed_token {
+        cache.access_token.clear();
+        cache.valid_until = DateTime::UNIX_EPOCH;
+    }
+}
+
+fn store_cached_token(cache: &mut LocalAuthPushToken, access_token: String, valid_until: DateTime<Utc>) {
+    if cache.access_token.is_empty() || valid_until >= cache.valid_until {
+        cache.valid_until = valid_until;
+        cache.access_token = access_token;
+    }
+}
+
+fn invalidate_auth_api_token(failed_token: &str) {
     let mut api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    api_token.access_token.clear();
-    api_token.valid_until = DateTime::UNIX_EPOCH;
+    invalidate_cached_token(&mut api_token, failed_token);
 }
 
 fn token_request_form(installation_id: &str, installation_key: &str) -> ApiResult<String> {
@@ -95,7 +109,8 @@ async fn get_auth_api_token() -> ApiResult<String> {
             .with_redirect(RequestRedirect::Manual);
 
         let req = worker::Request::new_with_init(&url, &init)?;
-        let mut resp = Fetch::Request(req).send().await?;
+        let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(PUSH_REQUEST_TIMEOUT_MS));
+        let mut resp = Fetch::Request(req).send_with_signal(&signal).await?;
         let status = resp.status_code();
         let bytes = resp.bytes().await?;
         Ok::<_, worker::Error>((status, bytes))
@@ -104,13 +119,13 @@ async fn get_auth_api_token() -> ApiResult<String> {
     .map_err(|e| crate::Error::new("Error getting push token from bitwarden server", e.to_string()))?;
 
     if !(200..300).contains(&status) {
-        err!(format!("Error getting push token from bitwarden server: HTTP {status}"));
+        err_silent!(format!("Error getting push token from bitwarden server: HTTP {status}"));
     }
 
     let json_pushtoken = match serde_json::from_slice::<AuthPushToken>(&resp_bytes) {
         Ok(r) if !r.access_token.is_empty() => r,
-        Ok(_) => err!("Unexpected push token received from bitwarden server: empty access_token"),
-        Err(e) => err!(format!("Unexpected push token received from bitwarden server: {e}")),
+        Ok(_) => err_silent!("Unexpected push token received from bitwarden server: empty access_token"),
+        Err(e) => err_silent!("Unexpected push token received from bitwarden server", e.to_string()),
     };
 
     let valid_until = compute_valid_until(Utc::now(), json_pushtoken.expires_in);
@@ -118,8 +133,7 @@ async fn get_auth_api_token() -> ApiResult<String> {
 
     {
         let mut api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        api_token.valid_until = valid_until;
-        api_token.access_token.clone_from(&access_token);
+        store_cached_token(&mut api_token, access_token.clone(), valid_until);
     }
 
     Ok(access_token)
@@ -149,7 +163,8 @@ async fn post_push_relay(path: &str, data: &Value) -> EmptyResult {
                 .with_redirect(RequestRedirect::Manual);
 
             let req = worker::Request::new_with_init(&url, &init)?;
-            let mut resp = Fetch::Request(req).send().await?;
+            let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(PUSH_REQUEST_TIMEOUT_MS));
+            let mut resp = Fetch::Request(req).send_with_signal(&signal).await?;
             let status = resp.status_code();
             // Drain the response body so the Workers runtime releases the connection immediately.
             drop(resp.bytes().await);
@@ -164,14 +179,14 @@ async fn post_push_relay(path: &str, data: &Value) -> EmptyResult {
 
         if status == 401 && attempt == 0 {
             debug!("Push relay returned HTTP 401, refreshing push auth token and retrying");
-            invalidate_auth_api_token();
+            invalidate_auth_api_token(&auth_api_token);
             continue;
         }
 
-        err!(format!("Push relay returned HTTP {status}"));
+        err_silent!(format!("Push relay returned HTTP {status}"));
     }
 
-    err!("Push relay request failed after token refresh")
+    err_silent!("Push relay request failed after token refresh")
 }
 
 fn register_device_payload(device: &Device, installation_id: &str) -> Value {
@@ -282,13 +297,13 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         return Ok(());
     }
 
-    debug!("Registering Device {:?}", device.push_uuid);
-
     // Generate a random push_uuid if the device doesn't already have one
     let generated_uuid = device.push_uuid.is_none();
     if generated_uuid {
         device.push_uuid = Some(PushId(get_uuid()));
     }
+
+    debug!("Registering Device {:?}", device.push_uuid);
 
     let data = register_device_payload(device, &CONFIG.push_installation_id());
 
@@ -296,11 +311,14 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         if generated_uuid {
             device.push_uuid = None;
         }
-        err!(format!("An error occurred while proceeding registration of a device: {}", e.message()));
+        err!(format!("An error occurred while proceeding registration of a device: {}", e.message()), format!("{e:?}"));
     }
 
     if generated_uuid && let Err(e) = device.update_push_uuid(conn).await {
-        err!(format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()));
+        err!(
+            format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()),
+            format!("{e:?}")
+        );
     }
 
     Ok(())
@@ -317,7 +335,7 @@ pub async fn unregister_push_device(push_id: Option<&PushId>) -> EmptyResult {
     let data = unregister_device_payload(push_id);
 
     if let Err(e) = post_push_relay("/push/delete", &data).await {
-        err!(format!("An error occurred during device unregistration: {}", e.message()));
+        err!(format!("An error occurred during device unregistration: {}", e.message()), format!("{e:?}"));
     }
 
     Ok(())
@@ -338,14 +356,19 @@ pub async fn push_cipher_update(
     conn: &DbConn,
     ctx: Option<&worker::Context>,
 ) {
-    let Some(data) = cipher_update_payload(ut, cipher, device) else {
+    // We shouldn't send a push notification on cipher update if the cipher belongs to an organization,
+    // this isn't implemented in the upstream server too.
+    if cipher.organization_uuid.is_some() {
         return;
-    };
+    }
     let Some(user_id) = &cipher.user_uuid else {
+        debug!("Cipher has no uuid");
         return;
     };
 
-    if Device::check_user_has_push_device(user_id, conn).await {
+    if Device::check_user_has_push_device(user_id, conn).await
+        && let Some(data) = cipher_update_payload(ut, cipher, device)
+    {
         schedule_push(ctx, data).await;
     }
 }
@@ -395,7 +418,7 @@ async fn send_to_push_relay(notification_data: Value) {
     }
 
     if let Err(e) = post_push_relay("/push/send", &notification_data).await {
-        error!("An error occurred while sending an update to the push relay: {}", e.message());
+        error!("An error occurred while sending an update to the push relay: {e:?}");
     }
 }
 
@@ -430,8 +453,29 @@ mod tests {
         assert!(token_is_valid(&cached, now));
         assert!(!token_is_valid(&cached, valid_until));
 
-        // Negative or zero expires_in clamps to 0 so the token isn't cached into the past/future unexpectedly
+        // Non-positive or 1s expires_in clamps half-TTL to 0
+        assert_eq!(compute_valid_until(now, 0), now);
+        assert_eq!(compute_valid_until(now, 1), now);
         assert_eq!(compute_valid_until(now, -10), now);
+
+        // Concurrent 401 invalidation only clears when the failed token matches the cached token
+        let mut cache = LocalAuthPushToken {
+            access_token: "tok-new".to_owned(),
+            valid_until,
+        };
+        invalidate_cached_token(&mut cache, "tok-old");
+        assert_eq!(cache.access_token, "tok-new");
+        assert_eq!(cache.valid_until, valid_until);
+
+        // Storing an older token does not clobber a newer cached token
+        store_cached_token(&mut cache, "tok-stale".to_owned(), valid_until - TimeDelta::seconds(10));
+        assert_eq!(cache.access_token, "tok-new");
+        store_cached_token(&mut cache, "tok-newer".to_owned(), valid_until + TimeDelta::seconds(10));
+        assert_eq!(cache.access_token, "tok-newer");
+
+        invalidate_cached_token(&mut cache, "tok-newer");
+        assert_eq!(cache.access_token, "");
+        assert_eq!(cache.valid_until, DateTime::UNIX_EPOCH);
     }
 
     #[test]
@@ -485,6 +529,10 @@ mod tests {
         assert_eq!(payload["installationId"], Value::Null);
 
         cipher.organization_uuid = Some("org-1".to_owned());
+        assert!(cipher_update_payload(UpdateType::SyncCipherCreate, &cipher, &device).is_none());
+
+        cipher.organization_uuid = None;
+        cipher.user_uuid = None;
         assert!(cipher_update_payload(UpdateType::SyncCipherCreate, &cipher, &device).is_none());
     }
 

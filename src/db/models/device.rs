@@ -63,6 +63,17 @@ impl Device {
         self.created_at == self.updated_at
     }
 
+    fn next_updated_at(&self) -> NaiveDateTime {
+        let now = Utc::now().naive_utc();
+        // Workers' Date.now() has 1ms resolution and only advances across I/O boundaries;
+        // clamp past `created_at` so `is_new()` reliably clears after login.
+        if now <= self.created_at {
+            self.created_at + chrono::TimeDelta::milliseconds(1)
+        } else {
+            now
+        }
+    }
+
     pub fn is_push_device(&self) -> bool {
         matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
     }
@@ -104,7 +115,7 @@ impl Device {
 impl Device {
     pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
         if update_time {
-            self.updated_at = Utc::now().naive_utc();
+            self.updated_at = self.next_updated_at();
         }
 
         conn.query(
@@ -152,7 +163,7 @@ impl Device {
 
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.
     pub async fn update_push_token(&mut self, token: String, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
+        self.updated_at = self.next_updated_at();
         self.push_token = Some(token);
         conn.query("UPDATE devices SET push_token = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
             .bind(&self.push_token)
@@ -166,7 +177,7 @@ impl Device {
 
     /// Updates only `push_uuid` and `updated_at` so concurrent refresh-token rotations are never overwritten.
     pub async fn update_push_uuid(&mut self, conn: &DbConn) -> EmptyResult {
-        self.updated_at = Utc::now().naive_utc();
+        self.updated_at = self.next_updated_at();
         conn.query("UPDATE devices SET push_uuid = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
             .bind(&self.push_uuid)
             .bind(self.updated_at)
@@ -383,8 +394,14 @@ mod tests {
 
         let mut ios = Device::new(DeviceId("dev-i".to_owned()), UserId::from("u1"), "iPhone".to_owned(), 1);
         assert!(ios.is_push_device());
-        ios.updated_at += chrono::TimeDelta::seconds(1);
+        // Even if the clock has not advanced since `created_at` (1ms Date.now() resolution),
+        // `next_updated_at` advances past `created_at` so `is_new()` clears.
+        ios.created_at = Utc::now().naive_utc() + chrono::TimeDelta::seconds(10);
+        ios.updated_at = ios.created_at;
+        assert!(ios.is_new());
+        ios.updated_at = ios.next_updated_at();
         assert!(!ios.is_new());
+        assert!(ios.updated_at > ios.created_at);
 
         let web = Device::new(DeviceId("dev-w".to_owned()), UserId::from("u1"), "Firefox".to_owned(), 10);
         assert!(!web.is_push_device());
