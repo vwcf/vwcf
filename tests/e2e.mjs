@@ -33,6 +33,7 @@ const HAS_R2 = process.env.VWCF_HAS_R2 === '1';
 const TEST_SCHEDULED = process.env.VWCF_TEST_SCHEDULED === '1';
 const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
 const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
+const LOCAL_E2E = process.env.VWCF_LOCAL_E2E === '1';
 const PUSH_INSTALL_ID = 'e2e-install-id';
 const PUSH_INSTALL_KEY = 'e2e-install-key';
 const LOCAL_PORT = 8788;
@@ -97,7 +98,32 @@ async function fetchBytes(url, method = 'GET') {
   };
 }
 
+// Production wrangler.jsonc enforces LOGIN_RATELIMIT = 10 password grants per 60s per IP.
+// When testing a deployed Worker (VWCF_URL without VWCF_LOCAL_E2E), pace password grants so
+// the suite stays under the production limit instead of failing with HTTP 429.
+const passwordGrantTimestamps = [];
+async function pacePasswordGrant() {
+  if (LOCAL_E2E) return;
+  const windowMs = 62_000;
+  const now = Date.now();
+  while (passwordGrantTimestamps.length > 0 && now - passwordGrantTimestamps[0] >= windowMs) {
+    passwordGrantTimestamps.shift();
+  }
+  if (passwordGrantTimestamps.length >= 9) {
+    const waitMs = windowMs - (now - passwordGrantTimestamps[0]);
+    if (waitMs > 0) {
+      step(`waiting ${Math.ceil(waitMs / 1000)}s for remote LOGIN_RATELIMIT window`);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    passwordGrantTimestamps.shift();
+  }
+  passwordGrantTimestamps.push(Date.now());
+}
+
 async function apiRaw(path, { method, form, json, token, headers = {} } = {}) {
+  if (path === '/identity/connect/token' && form?.grant_type === 'password') {
+    await pacePasswordGrant();
+  }
   const init = {
     method: method ?? (form || json ? 'POST' : 'GET'),
     headers: { connection: 'close', ...headers },
@@ -273,6 +299,7 @@ async function tokens(masterPasswordHash) {
 
   await attachmentsAndSends(refreshed.access_token, profile.id);
   await liveSync(refreshed.access_token, profile.id, deviceIdentifier);
+  await loginWithDevice(masterPasswordHash, refreshed.access_token, profile.id, deviceIdentifier);
   if (PUSH_MOCK_URL) {
     await pushRelay(masterPasswordHash, profile.id, refreshed.access_token, deviceIdentifier);
   }
@@ -1047,6 +1074,38 @@ async function pushRelay(masterPasswordHash, profileId, webToken, webDeviceId) {
     'SyncSendDelete',
   );
 
+  // Login-with-device emits AuthRequest (15) on create and AuthRequestResponse (16) on approval.
+  const pushAuthReq = await api('/api/auth-requests/', {
+    headers: { 'device-type': '10' },
+    json: {
+      email,
+      deviceIdentifier: webDeviceId,
+      accessCode: randomBytes(16).toString('base64'),
+      publicKey: 'cHVzaC1wdWIta2V5',
+    },
+  });
+  const { match: authReqPush } = await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 15 && e.body.payload?.id === pushAuthReq.id,
+    'AuthRequest push',
+  );
+  assert.equal(authReqPush.body.identifier, webDeviceId);
+  assert.equal(typeof authReqPush.body.deviceId, 'string');
+  await api(`/api/auth-requests/${pushAuthReq.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      deviceIdentifier: mobileDeviceId,
+      key: '2.push-approved-key',
+      requestApproved: true,
+    },
+  });
+  const { match: authRespPush } = await waitForPushEvent(
+    (e) => e.path === '/push/send' && e.body.type === 16 && e.body.payload?.id === pushAuthReq.id,
+    'AuthRequestResponse push',
+  );
+  assert.equal(authRespPush.body.deviceId, pushUuid);
+  assert.equal(authRespPush.body.identifier, mobileDeviceId);
+
   // Rotate the mock relay's expected token to verify HTTP 401 triggers token refresh + retry.
   await mockPush('/__mock/rotate-token', { method: 'POST' });
   await api('/api/settings/domains', {
@@ -1351,6 +1410,431 @@ async function liveSync(token, profileId, deviceIdentifier) {
   }
 }
 
+async function openSignalRWs(wsUrl, { sendHandshake = true } = {}) {
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = 'arraybuffer';
+  const queue = [];
+  let waiter = null;
+  ws.addEventListener('message', (ev) => {
+    const bytes = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : Buffer.from(String(ev.data));
+    if (waiter) {
+      const resolve = waiter;
+      waiter = null;
+      resolve(bytes);
+    } else {
+      queue.push(bytes);
+    }
+  });
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true });
+    ws.addEventListener('error', (ev) => reject(ev.error ?? new Error('WebSocket error')), { once: true });
+  });
+  const nextFrame = (ms = 5000) => {
+    if (queue.length > 0) return Promise.resolve(queue.shift());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiter = null;
+        reject(new Error('Timed out waiting for WebSocket frame'));
+      }, ms);
+      waiter = (bytes) => {
+        clearTimeout(timer);
+        resolve(bytes);
+      };
+    });
+  };
+  const handshake = async () => {
+    ws.send('{"protocol":"messagepack","version":1}\x1e');
+    const ack = await nextFrame();
+    assert.deepEqual(Buffer.from(ack), Buffer.from('{}\x1e'));
+  };
+  if (sendHandshake) await handshake();
+  const waitForClose = (ms = 5000) =>
+    ws.readyState === WebSocket.CLOSED
+      ? Promise.resolve()
+      : new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Timed out waiting for WebSocket close')), ms);
+          ws.addEventListener(
+            'close',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+  const close = async () => {
+    if (ws.readyState === WebSocket.CLOSED) return;
+    const closed = new Promise((resolve) => ws.addEventListener('close', resolve, { once: true }));
+    ws.close(1000, 'done');
+    await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000))]);
+  };
+  return { ws, nextFrame, handshake, waitForClose, close };
+}
+
+async function loginWithDevice(masterPasswordHash, token, profileId, deviceIdentifier) {
+  step('login with device (auth-requests, anonymous-hub, approval, single-use login and denial)');
+
+  // Anonymous hub rejects missing, invalid, unknown, and user-UUID tokens
+  assert.equal((await apiRaw('/notifications/anonymous-hub')).status, 401);
+  assert.equal((await apiRaw('/notifications/anonymous-hub?Token=not-a-uuid')).status, 401);
+  assert.equal((await apiRaw(`/notifications/anonymous-hub?Token=${randomUUID()}`)).status, 401);
+  assert.equal((await apiRaw(`/notifications/anonymous-hub?Token=${profileId}`)).status, 401);
+
+  // Unknown device, mismatched Device-Type, and oversized fields are rejected
+  const badDeviceReq = await apiRaw('/api/auth-requests/', {
+    headers: { 'device-type': '10' },
+    json: { email, deviceIdentifier: randomUUID(), accessCode: 'code', publicKey: 'cHVi' },
+  });
+  assert.equal(badDeviceReq.status, 400);
+  const wrongTypeReq = await apiRaw('/api/auth-requests/', {
+    headers: { 'device-type': '9' },
+    json: { email, deviceIdentifier, accessCode: 'code', publicKey: 'cHVi' },
+  });
+  assert.equal(wrongTypeReq.status, 400);
+  const bigCodeReq = await apiRaw('/api/auth-requests/', {
+    headers: { 'device-type': '10' },
+    json: { email, deviceIdentifier, accessCode: 'a'.repeat(300), publicKey: 'cHVi' },
+  });
+  assert.equal(bigCodeReq.status, 400);
+  const bigPubKeyReq = await apiRaw('/api/auth-requests/', {
+    headers: { 'device-type': '10' },
+    json: { email, deviceIdentifier, accessCode: 'code', publicKey: 'a'.repeat(5000) },
+  });
+  assert.equal(bigPubKeyReq.status, 400);
+
+  // Log in a distinct approving device (Chrome, type 9) while `deviceIdentifier` (Firefox, type 10) requests login.
+  const approverDeviceId = randomUUID();
+  const approverLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '9',
+      deviceIdentifier: approverDeviceId,
+      deviceName: 'e2e-approver',
+    },
+  });
+  const approverToken = approverLogin.access_token;
+
+  // Register a second user to verify cross-user isolation on GET/PUT /api/auth-requests/{id} and /connect/token.
+  const otherEmail = `e2e-other-${randomUUID()}@example.com`;
+  const otherHash = Buffer.from(randomBytes(32)).toString('base64');
+  const otherRegTok = await api('/identity/accounts/register/send-verification-email', {
+    json: { email: otherEmail, name: 'Other' },
+  });
+  await api('/identity/accounts/register/finish', {
+    json: {
+      email: otherEmail,
+      emailVerificationToken: otherRegTok,
+      masterPasswordHash: otherHash,
+      masterPasswordHint: null,
+      userSymmetricKey: '2.other-sym-key',
+      userAsymmetricKeys: { publicKey: 'cHVi', encryptedPrivateKey: '2.priv' },
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+    },
+  });
+  const otherDeviceId = randomUUID();
+  const otherToken = (
+    await api('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: otherEmail,
+        password: otherHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier: otherDeviceId,
+        deviceName: 'e2e-other',
+      },
+    })
+  ).access_token;
+
+  const authWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/hub?access_token=${encodeURIComponent(approverToken)}`);
+  let anonWs;
+  let fastAnonWs;
+  let winBWs;
+  let denyAnonWs;
+  try {
+    const accessCode = randomBytes(24).toString('base64');
+    const publicKey = Buffer.from('test-ephemeral-public-key').toString('base64');
+    const created = await api('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode, publicKey },
+    });
+    assert.equal(created.object, 'auth-request');
+    assert.equal(created.publicKey, publicKey);
+    assert.equal(created.requestDeviceType, 'Firefox');
+    assert.equal(created.requestDeviceTypeValue, 10);
+    assert.equal(created.requestDeviceIdentifier, deviceIdentifier);
+    assert.equal(created.requestApproved, false);
+    assert.equal(created.key, null);
+
+    // Approving device receives AuthRequest (15) on /notifications/hub
+    const reqNotice = decodeSignalRMsgPack(await authWs.nextFrame());
+    assert.equal(reqNotice[3], 'ReceiveMessage');
+    assert.equal(reqNotice[4][0].Type, 15);
+    assert.equal(reqNotice[4][0].ContextId, deviceIdentifier);
+    assert.equal(reqNotice[4][0].Payload.Id, created.id);
+    assert.equal(reqNotice[4][0].Payload.UserId, profileId);
+
+    // Retrying the identical create payload is idempotent and returns the same pending request
+    const retriedCreate = await api('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode, publicKey },
+    });
+    assert.equal(retriedCreate.id, created.id);
+
+    // Cross-user GET and PUT on another user's auth request are rejected
+    assert.equal((await apiRaw(`/api/auth-requests/${created.id}`, { token: otherToken })).status, 400);
+    assert.equal(
+      (
+        await apiRaw(`/api/auth-requests/${created.id}`, {
+          method: 'PUT',
+          token: otherToken,
+          json: { deviceIdentifier: otherDeviceId, key: '2.hijack', requestApproved: true },
+        })
+      ).status,
+      400,
+    );
+
+    // GET /api/devices populates devicePendingAuthRequest, and pending lists include the request
+    const devicesPending = await api('/api/devices', { token: approverToken });
+    const myDev = devicesPending.data.find((d) => d.identifier === deviceIdentifier);
+    assert.ok(myDev?.devicePendingAuthRequest);
+    assert.equal(myDev.devicePendingAuthRequest.id, created.id);
+
+    const pendingList = await api('/api/auth-requests/pending', { token: approverToken });
+    assert.ok(pendingList.data.some((r) => r.id === created.id));
+    const legacyList = await api('/api/auth-requests/', { token: approverToken });
+    assert.ok(legacyList.data.some((r) => r.id === created.id));
+
+    const fetched = await api(`/api/auth-requests/${created.id}`, { token: approverToken });
+    assert.equal(fetched.id, created.id);
+    assert.equal(fetched.requestApproved, null);
+
+    // Response polling validates access code and device type
+    assert.equal((await apiRaw(`/api/auth-requests/${created.id}/response?code=wrong`, { headers: { 'device-type': '10' } })).status, 400);
+    const pendingResp = await api(`/api/auth-requests/${created.id}/response?code=${encodeURIComponent(accessCode)}`, {
+      headers: { 'device-type': '10' },
+    });
+    assert.equal(pendingResp.requestApproved, null);
+
+    // Anti-enumeration: unknown email, unknown authRequest, wrong owner, and unapproved request all
+    // return the exact same error message on /identity/connect/token.
+    const authReqLogin = (overrides) =>
+      apiRaw('/identity/connect/token', {
+        form: {
+          grant_type: 'password',
+          username: email,
+          password: accessCode,
+          authRequest: created.id,
+          scope: 'api offline_access',
+          client_id: 'web',
+          deviceType: '10',
+          deviceIdentifier,
+          deviceName: 'e2e',
+          ...overrides,
+        },
+      });
+    const unknownEmailLogin = await authReqLogin({ username: `nobody-${randomUUID()}@example.com` });
+    const unknownReqLogin = await authReqLogin({ authRequest: randomUUID() });
+    const foreignOwnerLogin = await authReqLogin({ username: otherEmail, deviceIdentifier: otherDeviceId });
+    const unapprovedLogin = await authReqLogin({});
+    for (const res of [unknownEmailLogin, unknownReqLogin, foreignOwnerLogin, unapprovedLogin]) {
+      assert.equal(res.status, 400);
+      assert.equal(JSON.parse(res.text).message, 'Username or access code is incorrect. Try again');
+      assert.equal(res.text, unapprovedLogin.text);
+    }
+
+    // Mismatched approving deviceIdentifier and oversized key/masterPasswordHash are rejected on PUT
+    assert.equal(
+      (
+        await apiRaw(`/api/auth-requests/${created.id}`, {
+          method: 'PUT',
+          token: approverToken,
+          json: { deviceIdentifier, key: '2.wrong-approver-dev', requestApproved: true },
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await apiRaw(`/api/auth-requests/${created.id}`, {
+          method: 'PUT',
+          token: approverToken,
+          json: { deviceIdentifier: approverDeviceId, key: 'a'.repeat(5000), requestApproved: true },
+        })
+      ).status,
+      400,
+    );
+    assert.equal(
+      (
+        await apiRaw(`/api/auth-requests/${created.id}`, {
+          method: 'PUT',
+          token: approverToken,
+          json: {
+            deviceIdentifier: approverDeviceId,
+            key: '2.ok',
+            masterPasswordHash: 'a'.repeat(2500),
+            requestApproved: true,
+          },
+        })
+      ).status,
+      400,
+    );
+
+    // Connect requesting device to /notifications/anonymous-hub?Token=<id> (capital T like Web Vault)
+    assert.equal((await apiRaw(`/notifications/anonymous-hub?Token=${created.id}`)).status, 426);
+    anonWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/anonymous-hub?Token=${created.id}`);
+
+    // Approve the request from the distinct approving device
+    const approved = await api(`/api/auth-requests/${created.id}`, {
+      method: 'PUT',
+      token: approverToken,
+      json: {
+        deviceIdentifier: approverDeviceId,
+        key: '2.rsa-wrapped-user-key',
+        masterPasswordHash: null,
+        requestApproved: true,
+      },
+    });
+    assert.equal(approved.requestApproved, true);
+    assert.equal(approved.key, '2.rsa-wrapped-user-key');
+    assert.ok(approved.responseDate);
+
+    // Anonymous hub receives AuthRequestResponseRecieved (Type 16)
+    const anonMsg = decodeSignalRMsgPack(await anonWs.nextFrame());
+    assert.equal(anonMsg[3], 'AuthRequestResponseRecieved');
+    assert.equal(anonMsg[4][0].Type, 16);
+    assert.equal(anonMsg[4][0].UserId, profileId);
+    assert.equal(anonMsg[4][0].Payload.Id, created.id);
+    assert.equal(anonMsg[4][0].Payload.UserId, profileId);
+
+    // Authenticated hub receives AuthRequestResponse (Type 16) with approving device as ContextId
+    const authRespMsg = decodeSignalRMsgPack(await authWs.nextFrame());
+    assert.equal(authRespMsg[3], 'ReceiveMessage');
+    assert.equal(authRespMsg[4][0].Type, 16);
+    assert.equal(authRespMsg[4][0].ContextId, approverDeviceId);
+    assert.equal(authRespMsg[4][0].Payload.Id, created.id);
+
+    // Re-approving an already answered request fails, and retrying create with the same accessCode is rejected
+    const doubleApprove = await apiRaw(`/api/auth-requests/${created.id}`, {
+      method: 'PUT',
+      token: approverToken,
+      json: { deviceIdentifier: approverDeviceId, key: '2.other', requestApproved: true },
+    });
+    assert.equal(doubleApprove.status, 400);
+    const lateRetryCreate = await apiRaw('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode, publicKey },
+    });
+    assert.equal(lateRetryCreate.status, 400);
+
+    // Fast-approve race: connecting to anonymous-hub AFTER approval still delivers AuthRequestResponseRecieved
+    fastAnonWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/anonymous-hub?Token=${created.id}`);
+    const immediateMsg = decodeSignalRMsgPack(await fastAnonWs.nextFrame());
+    assert.equal(immediateMsg[3], 'AuthRequestResponseRecieved');
+    assert.equal(immediateMsg[4][0].Type, 16);
+    assert.equal(immediateMsg[4][0].Payload.Id, created.id);
+
+    // Pre-handshake race (Window B): WS upgraded before PUT approval, SignalR handshake sent AFTER PUT
+    const winBCode = randomBytes(16).toString('base64');
+    const winB = await api('/api/auth-requests/', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode: winBCode, publicKey },
+    });
+    await authWs.nextFrame(); // consume AuthRequest (15)
+    winBWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/anonymous-hub?Token=${winB.id}`, {
+      sendHandshake: false,
+    });
+    await api(`/api/auth-requests/${winB.id}`, {
+      method: 'PUT',
+      token: approverToken,
+      json: { deviceIdentifier: approverDeviceId, key: '2.win-b-key', requestApproved: true },
+    });
+    await authWs.nextFrame(); // consume AuthRequestResponse (16)
+    await winBWs.handshake();
+    const winBMsg = decodeSignalRMsgPack(await winBWs.nextFrame());
+    assert.equal(winBMsg[3], 'AuthRequestResponseRecieved');
+    assert.equal(winBMsg[4][0].Type, 16);
+    assert.equal(winBMsg[4][0].Payload.Id, winB.id);
+
+    // Response endpoint now returns the wrapped user key; devices list clears devicePendingAuthRequest
+    const approvedResp = await api(`/api/auth-requests/${created.id}/response?code=${encodeURIComponent(accessCode)}`, {
+      headers: { 'device-type': '10' },
+    });
+    assert.equal(approvedResp.requestApproved, true);
+    assert.equal(approvedResp.key, '2.rsa-wrapped-user-key');
+
+    const devicesAfter = await api('/api/devices', { token: approverToken });
+    assert.equal(devicesAfter.data.find((d) => d.identifier === deviceIdentifier)?.devicePendingAuthRequest, null);
+
+    // Redeem the approved auth request at /identity/connect/token (wrong code and mismatched deviceIdentifier fail)
+    const wrongCodeLogin = await authReqLogin({ password: 'wrong-access-code' });
+    assert.equal(wrongCodeLogin.status, 400);
+    const wrongDeviceLogin = await authReqLogin({ deviceIdentifier: approverDeviceId, deviceType: '9' });
+    assert.equal(wrongDeviceLogin.status, 400);
+
+    const authLogin = await api('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: accessCode,
+        authRequest: created.id,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier,
+        deviceName: 'e2e',
+      },
+    });
+    assert.ok(authLogin.access_token && authLogin.refresh_token);
+    const me = await api('/api/accounts/profile', { token: authLogin.access_token });
+    assert.equal(me.id, profileId);
+
+    // Redemption closes open anonymous WS, scrubs wrapped keys, blocks /response, and prevents replay
+    await anonWs.waitForClose();
+    await fastAnonWs.waitForClose();
+    assert.equal((await apiRaw(`/api/auth-requests/${created.id}/response?code=${encodeURIComponent(accessCode)}`, { headers: { 'device-type': '10' } })).status, 400);
+    const afterRedeem = await api(`/api/auth-requests/${created.id}`, { token: approverToken });
+    assert.equal(afterRedeem.key, null);
+    assert.equal(afterRedeem.masterPasswordHash, null);
+
+    const replayLogin = await authReqLogin({});
+    assert.equal(replayLogin.status, 400);
+    assert.equal((await apiRaw(`/notifications/anonymous-hub?Token=${created.id}`)).status, 401);
+
+    // Deny flow deletes the request cleanly, returns requestApproved: false, and closes open anonymous WS
+    const denyCode = randomBytes(16).toString('base64');
+    const toDeny = await api('/api/auth-requests', {
+      headers: { 'device-type': '10' },
+      json: { email, deviceIdentifier, accessCode: denyCode, publicKey },
+    });
+    await authWs.nextFrame(); // consume AuthRequest (15)
+    denyAnonWs = await openSignalRWs(`${BASE_URL.replace(/^http/, 'ws')}/notifications/anonymous-hub?Token=${toDeny.id}`);
+    const denied = await api(`/api/auth-requests/${toDeny.id}`, {
+      method: 'PUT',
+      token: approverToken,
+      json: { deviceIdentifier: approverDeviceId, key: null, requestApproved: false },
+    });
+    assert.equal(denied.requestApproved, false);
+    assert.ok(denied.responseDate);
+    await denyAnonWs.waitForClose();
+    assert.equal((await apiRaw(`/api/auth-requests/${toDeny.id}`, { token: approverToken })).status, 400);
+    assert.equal((await apiRaw(`/api/auth-requests/${toDeny.id}/response?code=${encodeURIComponent(denyCode)}`, { headers: { 'device-type': '10' } })).status, 400);
+  } finally {
+    if (denyAnonWs) await denyAnonWs.close();
+    if (winBWs) await winBWs.close();
+    if (fastAnonWs) await fastAnonWs.close();
+    if (anonWs) await anonWs.close();
+    await authWs.close();
+    await apiRaw('/api/accounts/delete', { token: otherToken, json: { masterPasswordHash: otherHash } });
+  }
+}
+
 // Installs the Bitwarden CLI once, into .cache/
 function bitwardenCli() {
   const dir = join(ROOT, '.cache', `bitwarden-cli-${CLI_VERSION}`);
@@ -1373,11 +1857,12 @@ function bitwardenCli() {
   return { bw, cleanup: () => rmSync(appData, { recursive: true, force: true }) };
 }
 
-function cli() {
+async function cli() {
   const { bw, cleanup } = bitwardenCli();
   try {
     step(`Bitwarden CLI ${CLI_VERSION}: log in`);
     bw(['config', 'server', BASE_URL]);
+    await pacePasswordGrant();
     const session = bw(['login', email, password, '--raw']);
     const s = ['--session', session];
     const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64');
@@ -1629,6 +2114,13 @@ function writeR2WranglerConfig(dir) {
     }
   }
   cfg.r2_buckets = [{ binding: 'STORAGE', bucket_name: 'vwcf' }];
+  // Give the single-IP local e2e suite enough headroom across all login & unauthenticated checks
+  // without raising the production defaults in wrangler.jsonc.
+  if (Array.isArray(cfg.ratelimits)) {
+    for (const rl of cfg.ratelimits) {
+      if (rl.simple?.limit) rl.simple.limit = Math.max(rl.simple.limit, 200);
+    }
+  }
   const configPath = join(dir, 'wrangler.r2.json');
   writeFileSync(configPath, JSON.stringify(cfg, null, 2));
   return configPath;
@@ -1744,6 +2236,7 @@ async function testLocalWorker() {
       persistTo: state,
       extraWranglerArgs: ['--config', r2Config, '--test-scheduled'],
       childEnv: {
+        VWCF_LOCAL_E2E: '1',
         VWCF_PUSH_MOCK_URL: pushMock.url,
         VWCF_HAS_R2: '1',
         VWCF_TEST_SCHEDULED: '1',
@@ -1955,6 +2448,27 @@ async function accountManagement(initialPasswordHash, publicKey) {
   }
 
   step('KDF change, password change, key rotation (stamp exception), security stamp and account deletion');
+  const createPendingAuthReq = async (devId, devType = '10') => {
+    const code = randomBytes(16).toString('base64');
+    const req = await api('/api/auth-requests/', {
+      headers: { 'device-type': devType },
+      json: { email, deviceIdentifier: devId, accessCode: code, publicKey: 'cHVi' },
+    });
+    assert.equal(
+      (await apiRaw(`/api/auth-requests/${req.id}/response?code=${encodeURIComponent(code)}`, { headers: { 'device-type': devType } })).status,
+      200,
+    );
+    return { id: req.id, code, devType };
+  };
+  const assertAuthReqDeleted = async ({ id, code, devType }, label) => {
+    assert.equal(
+      (await apiRaw(`/api/auth-requests/${id}/response?code=${encodeURIComponent(code)}`, { headers: { 'device-type': devType } })).status,
+      400,
+      `${label} must invalidate existing auth requests`,
+    );
+  };
+
+  const authReqBeforeKdf = await createPendingAuthReq(deviceIdentifier, '10');
   const newKdfIter = 650_000;
   const kdfHash = Buffer.from(randomBytes(32)).toString('base64');
   await api('/api/accounts/kdf', {
@@ -1973,10 +2487,12 @@ async function accountManagement(initialPasswordHash, publicKey) {
       },
     },
   });
+  await assertAuthReqDeleted(authReqBeforeKdf, 'KDF change');
   const preloginAfterKdf = await api('/identity/accounts/prelogin', { json: { email } });
   assert.equal(preloginAfterKdf.kdfIterations, newKdfIter);
 
   const iosOpts = PUSH_MOCK_URL ? { deviceType: '1', clientId: 'mobile' } : {};
+  const activeDevType = iosOpts.deviceType ?? '10';
   ({ token, deviceIdentifier } = await loginWith(kdfHash, iosOpts));
   const beforeRotate = await api('/api/sync', { token });
   if (!beforeRotate.userDecryption.userKeyId) {
@@ -2046,6 +2562,7 @@ async function accountManagement(initialPasswordHash, publicKey) {
     await mockPush('/__mock/reset', { method: 'POST' });
   }
 
+  const authReqBeforePw = await createPendingAuthReq(deviceIdentifier, activeDevType);
   const newPassHash = Buffer.from(randomBytes(32)).toString('base64');
   await api('/api/accounts/password', {
     token,
@@ -2056,6 +2573,7 @@ async function accountManagement(initialPasswordHash, publicKey) {
       masterPasswordHint: 'new hint',
     },
   });
+  await assertAuthReqDeleted(authReqBeforePw, 'password change');
   if (PUSH_MOCK_URL) {
     const { match: pwLogout } = await waitForPushEvent(
       (e) => e.path === '/push/send' && e.body.type === 11 && e.body.userId === profile.id,
@@ -2142,7 +2660,9 @@ async function accountManagement(initialPasswordHash, publicKey) {
     assert.equal(missingAttRot.status, 400);
     rotPayload.accountData.ciphers[1].attachments2 = savedAtt2;
   }
+  const authReqBeforeRot = await createPendingAuthReq(deviceIdentifier, activeDevType);
   await api('/api/accounts/key-management/rotate-user-account-keys', { token, json: rotPayload });
+  await assertAuthReqDeleted(authReqBeforeRot, 'key rotation');
 
   // Old JWT is now rejected after key rotation cleared stamp_exception
   const staleProfile = await apiRaw('/api/accounts/profile', { token });
@@ -2196,7 +2716,9 @@ async function accountManagement(initialPasswordHash, publicKey) {
     assert.ok(stampPushUuid);
     await mockPush('/__mock/reset', { method: 'POST' });
   }
+  const authReqBeforeStamp = await createPendingAuthReq(deviceIdentifier, activeDevType);
   await api('/api/accounts/security-stamp', { token, json: { masterPasswordHash: rotKeyHash } });
+  await assertAuthReqDeleted(authReqBeforeStamp, 'security-stamp reset');
   if (PUSH_MOCK_URL) {
     const { match: stampLogout } = await waitForPushEvent(
       (e) => e.path === '/push/send' && e.body.type === 11 && e.body.userId === profile.id,
@@ -2271,7 +2793,9 @@ async function accountManagement(initialPasswordHash, publicKey) {
     assert.ok(deletePushUuid);
     await mockPush('/__mock/reset', { method: 'POST' });
   }
+  const authReqBeforeDelete = await createPendingAuthReq(deviceIdentifier, activeDevType);
   await api('/api/accounts/delete', { token, json: { masterPasswordHash: rotKeyHash } });
+  await assertAuthReqDeleted(authReqBeforeDelete, 'account deletion');
   if (deleteAttUrl) {
     assert.equal((await fetchBytes(deleteAttUrl)).status, 404, 'account delete must remove R2 attachments');
   }
@@ -2317,7 +2841,7 @@ if (BASE_URL) {
   } else {
     const { masterPasswordHash, publicKey } = await register();
     await tokens(masterPasswordHash);
-    cli();
+    await cli();
     await accountManagement(masterPasswordHash, publicKey);
     console.log('All checks passed');
   }

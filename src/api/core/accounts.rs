@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Router,
     extract::FromRequestParts,
-    http::{StatusCode, request::Parts},
+    http::{StatusCode, Uri, request::Parts},
     routing::{delete, get, post, put},
 };
 use chrono::Utc;
@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData,
+        AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData,
         core::{
             SendData,
             ciphers::{CipherData, apply_cipher_data},
@@ -25,14 +25,16 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Attachment, Cipher, CipherId, Device, DeviceId, EventType, Folder, FolderId, Invitation, KeyId,
-            Send as DbSend, SendId, User, UserId, UserKdfType,
+            Attachment, AuthRequest, AuthRequestId, Cipher, CipherId, CreateAuthRequestResult, Device, DeviceId,
+            DeviceWithAuthRequest, EventType, Folder, FolderId, Invitation, KeyId, MAX_AUTH_REQUEST_ACCESS_CODE_LEN,
+            MAX_AUTH_REQUEST_KEY_LEN, MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN, Send as DbSend, SendId, User, UserId,
+            UserKdfType,
         },
         rows,
     },
     error::MapResult,
     storage,
-    util::{deser_opt_nonempty_str, format_date, get_uuid, header_str},
+    util::{deser_opt_nonempty_str, format_date, get_uuid, header_str, query_param_ci},
 };
 
 pub fn routes() -> Router {
@@ -58,7 +60,12 @@ pub fn routes() -> Router {
         .route("/devices/identifier/{device_id}/token", post(post_device_token).put(put_device_token))
         .route("/devices/identifier/{device_id}/clear-token", post(post_clear_device_token).put(put_clear_device_token))
         .route("/tasks", get(get_tasks))
+        // Bitwarden Web Vault sends a trailing slash on `/auth-requests/`; register both forms.
+        .route("/auth-requests", get(get_auth_requests).post(post_auth_request))
+        .route("/auth-requests/", get(get_auth_requests).post(post_auth_request))
         .route("/auth-requests/pending", get(get_auth_requests_pending))
+        .route("/auth-requests/{auth_request_id}", get(get_auth_request).put(put_auth_request))
+        .route("/auth-requests/{auth_request_id}/response", get(get_auth_request_response))
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -480,6 +487,7 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     .await?;
 
     let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
+    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(user.save_query(&conn)?);
     conn.batch(queries).await.map_res("Error saving password change")?;
 
@@ -555,6 +563,7 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
     .await?;
 
     let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
+    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(user.save_query(&conn)?);
     conn.batch(queries).await.map_res("Error saving KDF change")?;
 
@@ -881,6 +890,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &conn));
     queries.extend(Cipher::upsert_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
     queries.extend(Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?);
+    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(user.save_query(&conn)?);
 
     conn.batch(queries).await.map_res("Error rotating account encryption key")?;
@@ -953,12 +963,13 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     user.reset_stamp_exception();
 
     // Capture active push UUIDs atomically in the same batch right before deleting devices.
-    let mut queries = Vec::with_capacity(3);
+    let mut queries = Vec::with_capacity(4);
     if CONFIG.push_enabled() {
         queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
     }
     queries.push(user.save_query(&conn)?);
     queries.push(Device::delete_all_by_user_query(&user.uuid, &conn));
+    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
 
     let results = conn.batch_results(queries).await.map_res("Error deauthorizing sessions")?;
     let push_ids = if CONFIG.push_enabled() {
@@ -1194,8 +1205,8 @@ impl<S: Send + Sync> FromRequestParts<S> for KnownDevice {
 
 #[worker::send]
 async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
-    let devices = Device::find_by_user(&headers.user.uuid, &conn).await?;
-    let devices: Vec<Value> = devices.iter().map(Device::to_json_with_pending_auth).collect();
+    let devices = Device::find_with_auth_request_by_user(&headers.user.uuid, &conn).await?;
+    let devices: Vec<Value> = devices.iter().map(DeviceWithAuthRequest::to_json).collect();
 
     Ok(Json(json!({
         "data": devices,
@@ -1317,11 +1328,220 @@ async fn get_tasks(_client_headers: ClientHeaders) -> JsonResult {
     })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthRequestRequest {
+    access_code: String,
+    device_identifier: DeviceId,
+    email: String,
+    public_key: String,
+    // Not used for now
+    // #[serde(alias = "type")]
+    // _type: i32,
+}
+
 #[worker::send]
-async fn get_auth_requests_pending(_headers: Headers) -> JsonResult {
-    // Login with device is not ported yet
+async fn post_auth_request(
+    data: Json<AuthRequestRequest>,
+    client_headers: ClientHeaders,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip).await?;
+
+    let data = data.into_inner();
+    if data.access_code.is_empty()
+        || data.access_code.len() > MAX_AUTH_REQUEST_ACCESS_CODE_LEN
+        || data.public_key.is_empty()
+        || data.public_key.len() > MAX_AUTH_REQUEST_KEY_LEN
+    {
+        err!("AuthRequest doesn't exist", "Invalid access code or public key")
+    }
+
+    // Atomically verify enabled user + device, deduplicate retries, check pending cap, and insert.
+    let request_ip = client_headers.ip.ip.to_string();
+    let auth_request = match AuthRequest::create_for_enabled_device(
+        &data.email,
+        &data.device_identifier,
+        client_headers.device_type,
+        &request_ip,
+        &data.access_code,
+        &data.public_key,
+        &conn,
+    )
+    .await?
+    {
+        CreateAuthRequestResult::Created {
+            auth_request,
+            device,
+        } => {
+            nt.send_auth_request(&device.user_uuid, &auth_request.uuid, &device, &conn).await;
+
+            log_user_event(
+                EventType::UserRequestedDeviceApproval,
+                &device.user_uuid,
+                client_headers.device_type,
+                &client_headers.ip.ip,
+                &conn,
+            )
+            .await;
+
+            auth_request
+        }
+        CreateAuthRequestResult::ExistingPending(auth_request) => auth_request,
+        CreateAuthRequestResult::DuplicateAnswered => {
+            err!("AuthRequest doesn't exist", "Duplicate auth request already answered")
+        }
+        CreateAuthRequestResult::DeviceNotFound => {
+            err!("AuthRequest doesn't exist", "User or device verification failed")
+        }
+        CreateAuthRequestResult::TooManyPending => err!("Too many pending authentication requests"),
+    };
+
+    let mut json = auth_request.to_json();
+    json["requestApproved"] = Value::Bool(false);
+    Ok(Json(json))
+}
+
+#[worker::send]
+async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
+    let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await?
+    else {
+        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+    };
+
+    if auth_request.is_expired() {
+        err!("AuthRequest doesn't exist", "Auth request has expired")
+    }
+
+    Ok(Json(auth_request.to_json()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthResponseRequest {
+    device_identifier: DeviceId,
+    key: Option<String>,
+    master_password_hash: Option<String>,
+    request_approved: bool,
+}
+
+#[worker::send]
+async fn put_auth_request(
+    auth_request_id: AuthRequestId,
+    data: Json<AuthResponseRequest>,
+    headers: Headers,
+    conn: DbConn,
+    ant: AnonymousNotify,
+    nt: Notify,
+) -> JsonResult {
+    let data = data.into_inner();
+    let Some(mut auth_request) =
+        AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await?
+    else {
+        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+    };
+
+    if headers.device.uuid != data.device_identifier {
+        err!("AuthRequest doesn't exist", "Device verification failed")
+    }
+
+    if auth_request.approved.is_some() {
+        err!("An authentication request with the same device already exists")
+    }
+
+    if auth_request.is_expired() {
+        err!("AuthRequest doesn't exist", "Auth request has expired")
+    }
+
+    let response_date = Utc::now().naive_utc();
+    let response_date_utc = format_date(&response_date);
+
+    if data.request_approved {
+        let Some(key) = data.key.filter(|k| !k.is_empty() && k.len() <= MAX_AUTH_REQUEST_KEY_LEN) else {
+            err!("Key is required to approve an authentication request")
+        };
+        if data.master_password_hash.as_deref().is_some_and(|h| h.len() > MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN) {
+            err!("Invalid master password hash")
+        }
+        if !auth_request.approve(key, data.master_password_hash, data.device_identifier, response_date, &conn).await? {
+            err!("An authentication request with the same device already exists")
+        }
+
+        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, auth_request.expiry_timestamp()).await;
+        nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
+
+        log_user_event(
+            EventType::OrganizationUserApprovedAuthRequest,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
+    } else {
+        // If denied, there's no reason to keep the request
+        if !auth_request.deny(&conn).await? {
+            err!("An authentication request with the same device already exists")
+        }
+        auth_request.approved = Some(false);
+        AnonymousNotify::close_auth_request(&auth_request.uuid).await;
+        log_user_event(
+            EventType::OrganizationUserRejectedAuthRequest,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
+    }
+
+    let mut json = auth_request.to_json();
+    json["responseDate"] = Value::String(response_date_utc);
+    Ok(Json(json))
+}
+
+#[worker::send]
+async fn get_auth_request_response(
+    auth_request_id: AuthRequestId,
+    uri: Uri,
+    client_headers: ClientHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip).await?;
+
+    let Some(code) = query_param_ci(&uri, "code") else {
+        err!("AuthRequest doesn't exist", "Missing access code")
+    };
+
+    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await? else {
+        err!("AuthRequest doesn't exist", "Record not found")
+    };
+
+    if auth_request.is_expired()
+        || auth_request.authentication_date.is_some()
+        || auth_request.device_type != client_headers.device_type
+        || auth_request.request_ip != client_headers.ip.ip.to_string()
+        || !auth_request.check_access_code(&code)
+    {
+        err!("AuthRequest doesn't exist", "Invalid device, IP or code")
+    }
+
+    Ok(Json(auth_request.to_json()))
+}
+
+// Now unused by newer clients, kept for compatibility with older clients
+#[worker::send]
+async fn get_auth_requests(headers: Headers, conn: DbConn) -> JsonResult {
+    get_auth_requests_pending(headers, conn).await
+}
+
+#[worker::send]
+async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult {
+    let auth_requests = AuthRequest::find_pending_by_user(&headers.user.uuid, &conn).await?;
+
     Ok(Json(json!({
-        "data": [],
+        "data": auth_requests.iter().map(AuthRequest::to_json).collect::<Vec<Value>>(),
         "continuationToken": null,
         "object": "list"
     })))

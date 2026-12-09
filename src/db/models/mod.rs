@@ -1,5 +1,6 @@
 mod archive;
 mod attachment;
+mod auth_request;
 mod cipher;
 mod collection;
 mod device;
@@ -12,9 +13,13 @@ mod user;
 
 pub use self::archive::{Archive, ArchiveRow};
 pub use self::attachment::{Attachment, AttachmentId};
+pub use self::auth_request::{
+    AuthRequest, AuthRequestId, CreateAuthRequestResult, MAX_AUTH_REQUEST_ACCESS_CODE_LEN, MAX_AUTH_REQUEST_KEY_LEN,
+    MAX_AUTH_REQUEST_MASTER_PASSWORD_HASH_LEN,
+};
 pub use self::cipher::{ArchiveUpdate, Cipher, CipherId, RepromptType};
 pub use self::collection::CollectionId;
-pub use self::device::{Device, DeviceId, DeviceType, PushId};
+pub use self::device::{Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId};
 pub use self::event::EventType;
 pub use self::favorite::{Favorite, FavoriteCipherRow};
 pub use self::folder::{Folder, FolderCipher, FolderId};
