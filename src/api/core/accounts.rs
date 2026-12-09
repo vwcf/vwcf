@@ -17,7 +17,7 @@ use crate::{
             ciphers::{CipherData, apply_cipher_data},
             log_user_event,
         },
-        master_password_policy,
+        master_password_policy, register_push_device, unregister_push_device,
     },
     auth::{ClientHeaders, ClientIp, Headers},
     crypto,
@@ -856,13 +856,15 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
     data.validate(&user, true, &conn).await?;
 
+    // The devices are deleted in the batch below, so check for push devices beforehand
+    let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
     user.security_stamp = get_uuid();
     user.reset_stamp_exception();
     conn.batch(vec![user.save_query(&conn)?, Device::delete_all_by_user_query(&user.uuid, &conn)])
         .await
         .map_res("Error deauthorizing sessions")?;
 
-    nt.send_logout(&user, None, &conn).await;
+    nt.send_logout_with_push(&user, None, has_push_device).await;
 
     Ok(())
 }
@@ -879,8 +881,10 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 
     data.validate(&user, true, &conn).await?;
 
+    // The devices are deleted together with the user, so check for push devices beforehand
+    let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
     user.delete(&conn).await?;
-    nt.send_logout(&user, None, &conn).await;
+    nt.send_logout_with_push(&user, None, has_push_device).await;
     Ok(())
 }
 
@@ -1102,17 +1106,27 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         return Ok(());
     }
 
-    device.update_push_token(token, &conn).await?;
-
-    // Push notification relay registration is not ported yet.
-    Ok(())
+    device.push_token = Some(token.clone());
+    register_push_device(&mut device, &conn).await?;
+    device.update_push_token(token, &conn).await
 }
 
 #[worker::send]
 async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
-    // Push notification relay unregistration is not ported yet.
+    if CONFIG.push_enabled() {
+        let devices = Device::find_all_by_uuid(&device_id, &conn).await?;
+        if devices.is_empty() {
+            return Ok(());
+        }
+        for device in &devices {
+            if device.is_push_device() && device.push_token.is_some() {
+                unregister_push_device(device.push_uuid.as_ref()).await?;
+            }
+        }
+    }
+
     Device::clear_push_token_by_uuid(&device_id, &conn).await
 }
 

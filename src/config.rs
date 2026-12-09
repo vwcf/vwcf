@@ -32,11 +32,28 @@ pub fn init(uri: &Uri) -> Result<(), Error> {
         }
         items.domain.truncate(items.domain.trim_end_matches('/').len());
         items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
+        trim_in_place(&mut items.push_relay_uri, true);
+        trim_in_place(&mut items.push_identity_uri, true);
+        trim_in_place(&mut items.push_installation_id, false);
+        trim_in_place(&mut items.push_installation_key, false);
         validate_config(&items)?;
         // Another request of this isolate may have finished loading first, with the same values
         CONFIG.items.set(items).ok();
     }
     Ok(())
+}
+
+fn trim_in_place(s: &mut String, strip_trailing_slash: bool) {
+    let end = if strip_trailing_slash {
+        s.trim_end().trim_end_matches('/').len()
+    } else {
+        s.trim_end().len()
+    };
+    s.truncate(end);
+    let lead = s.len() - s.trim_start().len();
+    if lead > 0 {
+        s.drain(..lead);
+    }
 }
 
 trait ConfigValue: Sized {
@@ -137,6 +154,16 @@ make_config! {
     password_hints_allowed: bool = true;
     /// Enable WebSocket notifications |> Controls whether clients can connect to `/notifications/hub` for live sync.
     enable_websocket:       bool = true;
+    /// Enable push notifications |> Enable mobile push notifications through Bitwarden's push relay service.
+    push_enabled:           bool = false;
+    /// Push relay URI |> Base URL for the Bitwarden push relay (`https://push.bitwarden.com` or `https://push.bitwarden.eu`).
+    push_relay_uri:         String = "https://push.bitwarden.com".to_owned();
+    /// Push identity URI |> Base URL for the Bitwarden identity server (`https://identity.bitwarden.com` or `https://identity.bitwarden.eu`).
+    push_identity_uri:      String = "https://identity.bitwarden.com".to_owned();
+    /// Push installation ID |> Installation ID from https://bitwarden.com/host/ (or https://bitwarden.eu/host/).
+    push_installation_id:   String = String::new();
+    /// Push installation key |> Installation key from https://bitwarden.com/host/ (or https://bitwarden.eu/host/).
+    push_installation_key:  String = String::new();
     /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
     client_suppress_onboarding: bool = true;
     /// Fill Assist Rules URL |> HTTPS URL for the server-wide Fill Assist rules feed base directory.
@@ -322,6 +349,37 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         _ => err!("Only HTTP 301/302 and 307/308 redirects are supported"),
     }
 
+    if cfg.push_enabled {
+        if cfg.push_installation_id.trim().is_empty() || cfg.push_installation_key.trim().is_empty() {
+            err!(
+                "Misconfigured Push Notification service: set `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from https://bitwarden.com/host/"
+            );
+        }
+
+        validate_push_uri("PUSH_RELAY_URI", &cfg.push_relay_uri)?;
+        validate_push_uri("PUSH_IDENTITY_URI", &cfg.push_identity_uri)?;
+    }
+
+    Ok(())
+}
+
+fn validate_push_uri(name: &str, value: &str) -> Result<(), Error> {
+    let Ok(url) = Url::parse(value) else {
+        err!(format!("Invalid URL format for `{name}`."))
+    };
+    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
+        err!(format!("`{name}` must start with 'https://'."))
+    }
+    if !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || value.trim() != value
+    {
+        err!(format!("Invalid URL format for `{name}`."))
+    }
     Ok(())
 }
 
@@ -437,6 +495,46 @@ mod tests {
         let mut bad = default_items();
         bad.icon_redirect_code = 200;
         assert!(validate_config(&bad).is_err());
+
+        let mut push_ok = default_items();
+        push_ok.push_enabled = true;
+        push_ok.push_installation_id = "inst-id".to_owned();
+        push_ok.push_installation_key = "inst-key".to_owned();
+        assert!(validate_config(&push_ok).is_ok());
+
+        let mut push_eu = default_items();
+        push_eu.push_enabled = true;
+        push_eu.push_installation_id = "inst-id".to_owned();
+        push_eu.push_installation_key = "inst-key".to_owned();
+        push_eu.push_relay_uri = "https://push.bitwarden.eu".to_owned();
+        push_eu.push_identity_uri = "https://identity.bitwarden.eu".to_owned();
+        assert!(validate_config(&push_eu).is_ok());
+
+        let mut push_loopback = default_items();
+        push_loopback.push_enabled = true;
+        push_loopback.push_installation_id = "inst-id".to_owned();
+        push_loopback.push_installation_key = "inst-key".to_owned();
+        push_loopback.push_relay_uri = "http://127.0.0.1:8789".to_owned();
+        push_loopback.push_identity_uri = "http://localhost:8789".to_owned();
+        assert!(validate_config(&push_loopback).is_ok());
+
+        let mut push_missing_creds = default_items();
+        push_missing_creds.push_enabled = true;
+        assert!(validate_config(&push_missing_creds).is_err());
+
+        let mut push_http_remote = default_items();
+        push_http_remote.push_enabled = true;
+        push_http_remote.push_installation_id = "inst-id".to_owned();
+        push_http_remote.push_installation_key = "inst-key".to_owned();
+        push_http_remote.push_relay_uri = "http://push.bitwarden.com".to_owned();
+        assert!(validate_config(&push_http_remote).is_err());
+
+        let mut push_bad_identity = default_items();
+        push_bad_identity.push_enabled = true;
+        push_bad_identity.push_installation_id = "inst-id".to_owned();
+        push_bad_identity.push_installation_key = "inst-key".to_owned();
+        push_bad_identity.push_identity_uri = "not a url".to_owned();
+        assert!(validate_config(&push_bad_identity).is_err());
     }
 
     #[test]

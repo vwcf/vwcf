@@ -14,7 +14,7 @@ use crate::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
             log_user_event,
         },
-        identity_master_password_policy,
+        identity_master_password_policy, register_push_device,
     },
     auth,
     auth::{AuthMethod, ClientHeaders, ClientIp},
@@ -188,6 +188,11 @@ async fn authenticated_response(
     conn: &DbConn,
     ip: &ClientIp,
 ) -> JsonResult {
+    // register push device
+    if !device.is_new() {
+        register_push_device(device, conn).await?;
+    }
+
     // Save to update `device.updated_at` to track usage and toggle new status
     device.save(true, conn).await?;
 

@@ -1,0 +1,523 @@
+// Port of upstream's `api/push.rs`.
+//
+// Sends mobile push notifications (APNs / FCM) through Bitwarden's push relay using the Workers
+// runtime's outbound `fetch()`. Fire-and-forget updates run inside `worker::Context::wait_until`
+// so they complete after the response is returned without adding relay latency to API calls.
+
+use std::sync::{LazyLock, Mutex};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
+use wasm_bindgen::JsValue;
+use worker::{Fetch, Headers as WorkerHeaders, Method, RequestInit, RequestRedirect, send::SendFuture};
+
+use crate::{
+    CONFIG,
+    api::{ApiResult, EmptyResult, UpdateType},
+    db::{
+        DbConn,
+        models::{Cipher, Device, Folder, PushId, User},
+    },
+    util::{format_date, get_uuid},
+};
+
+const USER_AGENT: &str = "vwcf";
+
+#[derive(Deserialize)]
+struct AuthPushToken {
+    access_token: String,
+    expires_in: i32,
+}
+
+#[derive(Debug)]
+struct LocalAuthPushToken {
+    access_token: String,
+    valid_until: DateTime<Utc>,
+}
+
+static API_TOKEN: LazyLock<Mutex<LocalAuthPushToken>> = LazyLock::new(|| {
+    Mutex::new(LocalAuthPushToken {
+        access_token: String::new(),
+        valid_until: DateTime::UNIX_EPOCH,
+    })
+});
+
+fn token_is_valid(token: &LocalAuthPushToken, now: DateTime<Utc>) -> bool {
+    !token.access_token.is_empty() && token.valid_until > now
+}
+
+fn compute_valid_until(now: DateTime<Utc>, expires_in: i32) -> DateTime<Utc> {
+    // Token valid for half the specified time, matching upstream.
+    let half_expires_in = i64::from((expires_in / 2).max(0));
+    now + TimeDelta::seconds(half_expires_in)
+}
+
+fn invalidate_auth_api_token() {
+    let mut api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    api_token.access_token.clear();
+    api_token.valid_until = DateTime::UNIX_EPOCH;
+}
+
+fn token_request_form(installation_id: &str, installation_key: &str) -> ApiResult<String> {
+    let client_id = format!("installation.{installation_id}");
+    let params = [
+        ("grant_type", "client_credentials"),
+        ("scope", "api.push"),
+        ("client_id", client_id.as_str()),
+        ("client_secret", installation_key),
+    ];
+    serde_urlencoded::to_string(params)
+        .map_err(|e| crate::Error::new("Error encoding push token request", e.to_string()))
+}
+
+async fn get_auth_api_token() -> ApiResult<String> {
+    {
+        let api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if token_is_valid(&api_token, Utc::now()) {
+            debug!("Auth Push token still valid, no need for a new one");
+            return Ok(api_token.access_token.clone());
+        }
+    }
+
+    let url = format!("{}/connect/token", CONFIG.push_identity_uri());
+    let body = token_request_form(&CONFIG.push_installation_id(), &CONFIG.push_installation_key())?;
+
+    let (status, resp_bytes) = SendFuture::new(async move {
+        let headers = WorkerHeaders::new();
+        headers.set("Content-Type", "application/x-www-form-urlencoded")?;
+        headers.set("Accept", "application/json")?;
+        headers.set("User-Agent", USER_AGENT)?;
+
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(&body)))
+            .with_redirect(RequestRedirect::Manual);
+
+        let req = worker::Request::new_with_init(&url, &init)?;
+        let mut resp = Fetch::Request(req).send().await?;
+        let status = resp.status_code();
+        let bytes = resp.bytes().await?;
+        Ok::<_, worker::Error>((status, bytes))
+    })
+    .await
+    .map_err(|e| crate::Error::new("Error getting push token from bitwarden server", e.to_string()))?;
+
+    if !(200..300).contains(&status) {
+        err!(format!("Error getting push token from bitwarden server: HTTP {status}"));
+    }
+
+    let json_pushtoken = match serde_json::from_slice::<AuthPushToken>(&resp_bytes) {
+        Ok(r) if !r.access_token.is_empty() => r,
+        Ok(_) => err!("Unexpected push token received from bitwarden server: empty access_token"),
+        Err(e) => err!(format!("Unexpected push token received from bitwarden server: {e}")),
+    };
+
+    let valid_until = compute_valid_until(Utc::now(), json_pushtoken.expires_in);
+    let access_token = json_pushtoken.access_token;
+
+    {
+        let mut api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        api_token.valid_until = valid_until;
+        api_token.access_token.clone_from(&access_token);
+    }
+
+    Ok(access_token)
+}
+
+async fn post_push_relay(path: &str, data: &Value) -> EmptyResult {
+    let body = serde_json::to_string(data)
+        .map_err(|e| crate::Error::new("Error serializing push relay payload", e.to_string()))?;
+
+    for attempt in 0..2 {
+        let auth_api_token = get_auth_api_token().await?;
+        let auth_header = format!("Bearer {auth_api_token}");
+        let url = format!("{}{path}", CONFIG.push_relay_uri());
+        let body_attempt = body.clone();
+
+        let status = SendFuture::new(async move {
+            let headers = WorkerHeaders::new();
+            headers.set("Content-Type", "application/json")?;
+            headers.set("Accept", "application/json")?;
+            headers.set("Authorization", &auth_header)?;
+            headers.set("User-Agent", USER_AGENT)?;
+
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post)
+                .with_headers(headers)
+                .with_body(Some(JsValue::from_str(&body_attempt)))
+                .with_redirect(RequestRedirect::Manual);
+
+            let req = worker::Request::new_with_init(&url, &init)?;
+            let mut resp = Fetch::Request(req).send().await?;
+            let status = resp.status_code();
+            // Drain the response body so the Workers runtime releases the connection immediately.
+            drop(resp.bytes().await);
+            Ok::<_, worker::Error>(status)
+        })
+        .await
+        .map_err(|e| crate::Error::new("Push relay request failed", e.to_string()))?;
+
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+
+        if status == 401 && attempt == 0 {
+            debug!("Push relay returned HTTP 401, refreshing push auth token and retrying");
+            invalidate_auth_api_token();
+            continue;
+        }
+
+        err!(format!("Push relay returned HTTP {status}"));
+    }
+
+    err!("Push relay request failed after token refresh")
+}
+
+fn register_device_payload(device: &Device, installation_id: &str) -> Value {
+    // Needed to register a device for push to bitwarden:
+    json!({
+        "deviceId": device.push_uuid, // Unique UUID per user/device
+        "pushToken": device.push_token,
+        "userId": device.user_uuid,
+        "type": device.atype,
+        "identifier": device.uuid,    // Unique UUID of the device/app, determined by the device/app itself
+        // "organizationIds": [] // TODO: This is not yet implemented by Vaultwarden!
+        "installationId": installation_id,
+    })
+}
+
+fn unregister_device_payload(push_id: &PushId) -> Value {
+    json!({
+        "id": push_id,
+    })
+}
+
+fn cipher_update_payload(ut: UpdateType, cipher: &Cipher, device: &Device) -> Option<Value> {
+    // We shouldn't send a push notification on cipher update if the cipher belongs to an organization,
+    // this isn't implemented in the upstream server too.
+    if cipher.organization_uuid.is_some() {
+        return None;
+    }
+    let Some(user_id) = &cipher.user_uuid else {
+        debug!("Cipher has no uuid");
+        return None;
+    };
+
+    Some(json!({
+        "userId": user_id,
+        "organizationId": null,
+        "deviceId": device.push_uuid, // Unique UUID per user/device
+        "identifier": device.uuid,    // Acting device id (uuid per device/app)
+        "type": ut as i32,
+        "payload": {
+            "id": cipher.uuid,
+            "userId": cipher.user_uuid,
+            "organizationId": null,
+            "collectionIds": null,
+            "revisionDate": format_date(&cipher.updated_at)
+        },
+        "clientType": null,
+        "installationId": null
+    }))
+}
+
+fn logout_payload(user: &User, acting_device: Option<&Device>) -> Value {
+    json!({
+        "userId": user.uuid,
+        "organizationId": null,
+        "deviceId": acting_device.and_then(|d| d.push_uuid.as_ref()),
+        "identifier": acting_device.map(|d| &d.uuid),
+        "type": UpdateType::LogOut as i32,
+        "payload": {
+            "userId": user.uuid,
+            "date": format_date(&user.updated_at)
+        },
+        "clientType": null,
+        "installationId": null
+    })
+}
+
+fn user_update_payload(ut: UpdateType, user: &User, push_uuid: Option<&PushId>) -> Value {
+    json!({
+        "userId": user.uuid,
+        "organizationId": null,
+        "deviceId": push_uuid,
+        "identifier": null,
+        "type": ut as i32,
+        "payload": {
+            "userId": user.uuid,
+            "date": format_date(&user.updated_at)
+        },
+        "clientType": null,
+        "installationId": null
+    })
+}
+
+fn folder_update_payload(ut: UpdateType, folder: &Folder, device: &Device) -> Value {
+    json!({
+        "userId": folder.user_uuid,
+        "organizationId": null,
+        "deviceId": device.push_uuid, // Unique UUID per user/device
+        "identifier": device.uuid,    // Acting device id (uuid per device/app)
+        "type": ut as i32,
+        "payload": {
+            "id": folder.uuid,
+            "userId": folder.user_uuid,
+            "revisionDate": format_date(&folder.updated_at)
+        },
+        "clientType": null,
+        "installationId": null
+    })
+}
+
+pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyResult {
+    if !CONFIG.push_enabled() || !device.is_push_device() {
+        return Ok(());
+    }
+
+    if device.push_token.is_none() {
+        warn!("Skipping the registration of the device {:?} because the push_token field is empty.", device.uuid);
+        warn!("To get rid of this message you need to logout, clear the app data and login again on the device.");
+        return Ok(());
+    }
+
+    debug!("Registering Device {:?}", device.push_uuid);
+
+    // Generate a random push_uuid if the device doesn't already have one
+    let generated_uuid = device.push_uuid.is_none();
+    if generated_uuid {
+        device.push_uuid = Some(PushId(get_uuid()));
+    }
+
+    let data = register_device_payload(device, &CONFIG.push_installation_id());
+
+    if let Err(e) = post_push_relay("/push/register", &data).await {
+        if generated_uuid {
+            device.push_uuid = None;
+        }
+        err!(format!("An error occurred while proceeding registration of a device: {}", e.message()));
+    }
+
+    if generated_uuid && let Err(e) = device.update_push_uuid(conn).await {
+        err!(format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()));
+    }
+
+    Ok(())
+}
+
+pub async fn unregister_push_device(push_id: Option<&PushId>) -> EmptyResult {
+    if !CONFIG.push_enabled() {
+        return Ok(());
+    }
+    let Some(push_id) = push_id else {
+        return Ok(());
+    };
+
+    let data = unregister_device_payload(push_id);
+
+    if let Err(e) = post_push_relay("/push/delete", &data).await {
+        err!(format!("An error occurred during device unregistration: {}", e.message()));
+    }
+
+    Ok(())
+}
+
+async fn schedule_push(ctx: Option<&worker::Context>, notification_data: Value) {
+    if let Some(ctx) = ctx {
+        ctx.wait_until(send_to_push_relay(notification_data));
+    } else {
+        send_to_push_relay(notification_data).await;
+    }
+}
+
+pub async fn push_cipher_update(
+    ut: UpdateType,
+    cipher: &Cipher,
+    device: &Device,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    let Some(data) = cipher_update_payload(ut, cipher, device) else {
+        return;
+    };
+    let Some(user_id) = &cipher.user_uuid else {
+        return;
+    };
+
+    if Device::check_user_has_push_device(user_id, conn).await {
+        schedule_push(ctx, data).await;
+    }
+}
+
+pub async fn push_logout(user: &User, acting_device: Option<&Device>, conn: &DbConn, ctx: Option<&worker::Context>) {
+    if Device::check_user_has_push_device(&user.uuid, conn).await {
+        push_logout_to_relay(user, acting_device, ctx).await;
+    }
+}
+
+// Sends the logout without checking for push devices first.
+// Needed after deleting a user or its devices, when the devices are already gone from the database.
+pub async fn push_logout_to_relay(user: &User, acting_device: Option<&Device>, ctx: Option<&worker::Context>) {
+    schedule_push(ctx, logout_payload(user, acting_device)).await;
+}
+
+pub async fn push_user_update(
+    ut: UpdateType,
+    user: &User,
+    push_uuid: Option<&PushId>,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    if Device::check_user_has_push_device(&user.uuid, conn).await {
+        schedule_push(ctx, user_update_payload(ut, user, push_uuid)).await;
+    }
+}
+
+pub async fn push_folder_update(
+    ut: UpdateType,
+    folder: &Folder,
+    device: &Device,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    if Device::check_user_has_push_device(&folder.user_uuid, conn).await {
+        schedule_push(ctx, folder_update_payload(ut, folder, device)).await;
+    }
+}
+
+// Sends (`push_send_update`) and login-with-device (`push_auth_request`, `push_auth_response`)
+// will be added when those features are ported.
+
+async fn send_to_push_relay(notification_data: Value) {
+    if !CONFIG.push_enabled() {
+        return;
+    }
+
+    if let Err(e) = post_push_relay("/push/send", &notification_data).await {
+        error!("An error occurred while sending an update to the push relay: {}", e.message());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::{DeviceId, UserId};
+
+    fn sample_device() -> Device {
+        let mut device = Device::new(DeviceId::from("dev-1".to_owned()), UserId::from("user-1"), "Phone".to_owned(), 0);
+        device.push_uuid = Some(PushId("push-1".to_owned()));
+        device.push_token = Some("fcm-token-abc".to_owned());
+        device
+    }
+
+    #[test]
+    fn token_cache_validity_and_half_ttl() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let empty = LocalAuthPushToken {
+            access_token: String::new(),
+            valid_until: now + TimeDelta::seconds(60),
+        };
+        assert!(!token_is_valid(&empty, now));
+
+        let valid_until = compute_valid_until(now, 3600);
+        assert_eq!(valid_until, now + TimeDelta::seconds(1800));
+
+        let cached = LocalAuthPushToken {
+            access_token: "tok".to_owned(),
+            valid_until,
+        };
+        assert!(token_is_valid(&cached, now));
+        assert!(!token_is_valid(&cached, valid_until));
+
+        // Negative or zero expires_in clamps to 0 so the token isn't cached into the past/future unexpectedly
+        assert_eq!(compute_valid_until(now, -10), now);
+    }
+
+    #[test]
+    fn token_form_encodes_installation_credentials() {
+        let form = token_request_form("my-id", "key+with/chars=").unwrap();
+        let decoded: Vec<(String, String)> = serde_urlencoded::from_str(&form).unwrap();
+        assert_eq!(
+            decoded,
+            vec![
+                ("grant_type".to_owned(), "client_credentials".to_owned()),
+                ("scope".to_owned(), "api.push".to_owned()),
+                ("client_id".to_owned(), "installation.my-id".to_owned()),
+                ("client_secret".to_owned(), "key+with/chars=".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn register_and_unregister_payload_shapes() {
+        let device = sample_device();
+        let reg = register_device_payload(&device, "inst-123");
+        assert_eq!(reg["deviceId"], "push-1");
+        assert_eq!(reg["pushToken"], "fcm-token-abc");
+        assert_eq!(reg["userId"], "user-1");
+        assert_eq!(reg["type"], 0);
+        assert_eq!(reg["identifier"], "dev-1");
+        assert_eq!(reg["installationId"], "inst-123");
+
+        let unreg = unregister_device_payload(&PushId("push-1".to_owned()));
+        assert_eq!(unreg, json!({ "id": "push-1" }));
+    }
+
+    #[test]
+    fn cipher_update_payload_matches_upstream_and_skips_org_ciphers() {
+        let device = sample_device();
+        let mut cipher = Cipher::new(2, "2.name".to_owned());
+        cipher.user_uuid = Some(UserId::from("user-1"));
+
+        let payload = cipher_update_payload(UpdateType::SyncCipherCreate, &cipher, &device).unwrap();
+        assert_eq!(payload["userId"], "user-1");
+        assert_eq!(payload["organizationId"], Value::Null);
+        assert_eq!(payload["deviceId"], "push-1");
+        assert_eq!(payload["identifier"], "dev-1");
+        assert_eq!(payload["type"], 1);
+        assert_eq!(payload["payload"]["id"], cipher.uuid.to_string());
+        assert_eq!(payload["payload"]["userId"], "user-1");
+        assert_eq!(payload["payload"]["organizationId"], Value::Null);
+        assert_eq!(payload["payload"]["collectionIds"], Value::Null);
+        assert_eq!(payload["payload"]["revisionDate"], format_date(&cipher.updated_at));
+        assert_eq!(payload["clientType"], Value::Null);
+        assert_eq!(payload["installationId"], Value::Null);
+
+        cipher.organization_uuid = Some("org-1".to_owned());
+        assert!(cipher_update_payload(UpdateType::SyncCipherCreate, &cipher, &device).is_none());
+    }
+
+    #[test]
+    fn user_folder_and_logout_payloads_match_upstream() {
+        let device = sample_device();
+        let user = User::new_for_test("alice@example.com");
+        let folder = Folder::new(user.uuid.clone(), "2.folder".to_owned());
+
+        let folder_msg = folder_update_payload(UpdateType::SyncFolderCreate, &folder, &device);
+        assert_eq!(folder_msg["userId"], user.uuid.to_string());
+        assert_eq!(folder_msg["deviceId"], "push-1");
+        assert_eq!(folder_msg["identifier"], "dev-1");
+        assert_eq!(folder_msg["type"], 7);
+        assert_eq!(folder_msg["payload"]["id"], folder.uuid.to_string());
+        assert_eq!(folder_msg["payload"]["revisionDate"], format_date(&folder.updated_at));
+
+        let user_msg = user_update_payload(UpdateType::SyncVault, &user, device.push_uuid.as_ref());
+        assert_eq!(user_msg["userId"], user.uuid.to_string());
+        assert_eq!(user_msg["deviceId"], "push-1");
+        assert_eq!(user_msg["identifier"], Value::Null);
+        assert_eq!(user_msg["type"], 5);
+        assert_eq!(user_msg["payload"]["userId"], user.uuid.to_string());
+        assert_eq!(user_msg["payload"]["date"], format_date(&user.updated_at));
+
+        let logout_with_device = logout_payload(&user, Some(&device));
+        assert_eq!(logout_with_device["type"], 11);
+        assert_eq!(logout_with_device["deviceId"], "push-1");
+        assert_eq!(logout_with_device["identifier"], "dev-1");
+
+        let logout_all = logout_payload(&user, None);
+        assert_eq!(logout_all["type"], 11);
+        assert_eq!(logout_all["deviceId"], Value::Null);
+        assert_eq!(logout_all["identifier"], Value::Null);
+    }
+}

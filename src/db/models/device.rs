@@ -58,6 +58,15 @@ impl Device {
         crypto::encode_random_bytes::<64>(&BASE64URL)
     }
 
+    // This relies on the fact we only update the device after a successful login
+    pub fn is_new(&self) -> bool {
+        self.created_at == self.updated_at
+    }
+
+    pub fn is_push_device(&self) -> bool {
+        matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
+    }
+
     pub fn is_mobile(&self) -> bool {
         matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
     }
@@ -153,6 +162,37 @@ impl Device {
             .execute()
             .await
             .map_res("Error saving device push token")
+    }
+
+    /// Updates only `push_uuid` and `updated_at` so concurrent refresh-token rotations are never overwritten.
+    pub async fn update_push_uuid(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query("UPDATE devices SET push_uuid = ?, updated_at = ? WHERE uuid = ? AND user_uuid = ?")
+            .bind(&self.push_uuid)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .execute()
+            .await
+            .map_res("Error saving device push uuid")
+    }
+
+    pub async fn find_all_by_uuid(uuid: &DeviceId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.query("SELECT * FROM devices WHERE uuid = ?").bind(uuid).all().await.map_res("Error loading devices")
+    }
+
+    pub async fn check_user_has_push_device(user_uuid: &UserId, conn: &DbConn) -> bool {
+        conn.query(
+            "SELECT 1 AS found FROM devices WHERE user_uuid = ? AND push_token IS NOT NULL AND atype IN (?, ?) LIMIT 1",
+        )
+        .bind(user_uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+        .first::<Value>()
+        .await
+        .ok()
+        .flatten()
+        .is_some()
     }
 
     pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -333,5 +373,20 @@ mod tests {
         assert_eq!(list_item["devicePendingAuthRequest"], Value::Null);
         assert_eq!(list_item["encryptedPublicKey"], Value::Null);
         assert_eq!(list_item["encryptedUserKey"], Value::Null);
+    }
+
+    #[test]
+    fn device_push_and_new_helpers() {
+        let android = Device::new(DeviceId("dev-a".to_owned()), UserId::from("u1"), "Phone".to_owned(), 0);
+        assert!(android.is_push_device());
+        assert!(android.is_new());
+
+        let mut ios = Device::new(DeviceId("dev-i".to_owned()), UserId::from("u1"), "iPhone".to_owned(), 1);
+        assert!(ios.is_push_device());
+        ios.updated_at += chrono::TimeDelta::seconds(1);
+        assert!(!ios.is_new());
+
+        let web = Device::new(DeviceId("dev-w".to_owned()), UserId::from("u1"), "Firefox".to_owned(), 10);
+        assert!(!web.is_push_device());
     }
 }

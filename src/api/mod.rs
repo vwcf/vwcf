@@ -2,6 +2,7 @@ pub mod core;
 mod icons;
 mod identity;
 mod notifications;
+mod push;
 mod web;
 
 use std::{
@@ -21,7 +22,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
 
-pub use crate::api::notifications::{NotificationHub, Notify, UpdateType};
+pub use crate::api::{
+    notifications::{NotificationHub, Notify, UpdateType},
+    push::{
+        push_cipher_update, push_folder_update, push_logout, push_logout_to_relay, push_user_update,
+        register_push_device, unregister_push_device,
+    },
+};
 use crate::db::{DbConn, models::User};
 
 // Type aliases for API methods results
@@ -43,13 +50,14 @@ pub fn router() -> Router {
     ROUTER.clone()
 }
 
-/// Routes the request. Its body is moved into a request extension first, so the `Json` and
-/// `Form` extractors can read it from any argument position, like Rocket's data guards.
-pub async fn handle(req: worker::HttpRequest) -> Response {
+/// Routes the request. Its body and Worker context are moved into request extensions first,
+/// so extractors can read them from any argument position, like Rocket's guards.
+pub async fn handle(req: worker::HttpRequest, ctx: worker::Context) -> Response {
     use tower_service::Service;
 
     let (mut parts, body) = req.into_parts();
     parts.extensions.insert(RequestBody(Arc::new(Mutex::new(Some(SendWrapper(body))))));
+    parts.extensions.insert(Arc::new(ctx));
     match router().call(Request::from_parts(parts, Body::empty())).await {
         Ok(response) => response,
         Err(infallible) => match infallible {},

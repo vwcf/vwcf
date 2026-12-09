@@ -94,6 +94,45 @@ impl User {
     pub const CLIENT_KDF_TYPE_DEFAULT: i32 = UserKdfType::Pbkdf2 as i32;
     pub const CLIENT_KDF_ITER_DEFAULT: i32 = 600_000;
 
+    #[cfg(test)]
+    pub fn new_for_test(email: &str) -> Self {
+        let dt = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        Self {
+            uuid: UserId::from("user-1"),
+            enabled: true,
+            created_at: dt,
+            updated_at: dt,
+            verified_at: None,
+            last_verifying_at: None,
+            login_verify_count: 0,
+            email: email.to_lowercase(),
+            email_new: None,
+            email_new_token: None,
+            name: email.to_owned(),
+            password_hash: Vec::new(),
+            salt: Vec::new(),
+            password_iterations: 100_000,
+            password_hint: None,
+            akey: String::new(),
+            private_key: None,
+            public_key: None,
+            _totp_secret: None,
+            totp_recover: None,
+            security_stamp: "stamp-1".to_owned(),
+            stamp_exception: None,
+            equivalent_domains: "[]".to_owned(),
+            excluded_globals: "[]".to_owned(),
+            client_kdf_type: Self::CLIENT_KDF_TYPE_DEFAULT,
+            client_kdf_iter: Self::CLIENT_KDF_ITER_DEFAULT,
+            client_kdf_memory: None,
+            client_kdf_parallelism: None,
+            api_key: None,
+            avatar_color: None,
+            external_id: None,
+            key_id: None,
+        }
+    }
+
     pub fn new(email: &str, name: Option<String>) -> Self {
         let now = Utc::now().naive_utc();
         let email = email.to_lowercase();

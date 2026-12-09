@@ -17,6 +17,10 @@ dashboard on every deploy.
 | `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
 | `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub`). |
+| `PUSH_ENABLED` | `false` | Enable mobile push notifications through Bitwarden's push relay. Requires `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from [bitwarden.com/host](https://bitwarden.com/host/) (or [bitwarden.eu/host](https://bitwarden.eu/host/)). |
+| `PUSH_RELAY_URI` | `https://push.bitwarden.com` | Push relay base URL. Use `https://push.bitwarden.eu` for EU installation keys. |
+| `PUSH_IDENTITY_URI` | `https://identity.bitwarden.com` | Identity server base URL for push relay authentication. Use `https://identity.bitwarden.eu` for EU installation keys. |
+| `PUSH_INSTALLATION_ID` | | Installation ID for Bitwarden's push relay (can also be set as a secret). |
 | `ICON_SERVICE` | `bitwarden` | Where website icons come from: `bitwarden`, `duckduckgo`, `google`, or a URL with `{}` in place of the domain, like `https://icons.example.com/{}.png`. |
 | `ICON_REDIRECT_CODE` | `302` | The HTTP redirect to the icon service: `301`, `302`, `307` or `308`. |
 | `CLIENT_SUPPRESS_ONBOARDING` | `true` | Hide the welcome dialogs, extension prompts and premium offers in the clients. |
@@ -33,6 +37,7 @@ and deploy.
 | Secret | Description |
 | --- | --- |
 | `RSA_KEY` | The key that signs login sessions, created by `pnpm run deploy`. Changing it logs out every device. |
+| `PUSH_INSTALLATION_KEY` | Installation key for Bitwarden's push relay, required when `PUSH_ENABLED` is `true`. |
 
 ## Rate limits
 
