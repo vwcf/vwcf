@@ -664,6 +664,11 @@ fn validate_keydata(
         let Some(id) = cipher.id.as_ref() else {
             err!("Cipher doesn't exist")
         };
+        if let (Some(cipher_key_id), Some(new_key_id)) = (&cipher.encrypted_by_key_id, &data.new_user_key_id)
+            && cipher_key_id != new_key_id
+        {
+            err_code!("Invalid key cipher", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+        }
         if !provided_cipher_ids.insert(id) {
             err!("Duplicate cipher in key rotation")
         }
@@ -751,15 +756,26 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         }
     }
 
-    let password_hint = clean_password_hint(data.account_unlock_data.master_password_unlock_data.master_password_hint.as_ref());
-    enforce_password_hint_setting(password_hint.as_ref())?;
+    let password_hint_update = data
+        .account_unlock_data
+        .master_password_unlock_data
+        .master_password_hint
+        .as_ref()
+        .map(|hint| {
+            let cleaned = clean_password_hint(Some(hint));
+            enforce_password_hint_setting(cleaned.as_ref())?;
+            Ok::<Option<String>, crate::Error>(cleaned)
+        })
+        .transpose()?;
 
     // Update user data and rotate device refresh tokens in the same atomic batch.
     let mut user = headers.user;
     user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
     // The old id names a key that no longer exists, so it is replaced even when the new key has none.
     user.key_id = data.new_user_key_id;
-    user.password_hint = password_hint;
+    if let Some(password_hint) = password_hint_update {
+        user.password_hint = password_hint;
+    }
     user.apply_password_change(
         &data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash,
         Some(data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key),

@@ -141,6 +141,10 @@ async function tokens(masterPasswordHash) {
   assert.deepEqual(pendingAuth.data, []);
   assert.equal(pendingAuth.object, 'list');
 
+  const cfg = await api('/api/config');
+  assert.equal(cfg.server.name, 'vwcf');
+  assert.equal(cfg.settings.suppressOnboardingInterstitials, true);
+
   for (const path of ['/api/two-factor', '/api/emergency-access/trusted', '/api/emergency-access/granted']) {
     const list = await api(path, { token: refreshed.access_token });
     assert.deepEqual(list.data, []);
