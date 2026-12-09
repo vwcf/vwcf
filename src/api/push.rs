@@ -299,14 +299,16 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
 
     // Atomically establish a persistent push_uuid in D1 before calling the relay, so concurrent
     // registrations converge on one ID and relay calls cannot be orphaned by a DB failure.
-    if let Err(e) = device.ensure_push_uuid(conn).await {
-        err!(
+    let registered_push_uuid = match device.ensure_push_uuid(conn).await {
+        Ok(id) => id,
+        Err(e) => err!(
             format!("An error occurred while trying to save the (registered) device push uuid: {}", e.message()),
             format!("{e:?}")
-        );
-    }
+        ),
+    };
+    let registered_token = device.push_token.clone().unwrap_or_default();
 
-    debug!("Registering Device {:?}", device.push_uuid);
+    debug!("Registering Device {registered_push_uuid:?}");
 
     let data = register_device_payload(device, &CONFIG.push_installation_id());
 
@@ -314,7 +316,46 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         err!(format!("An error occurred while proceeding registration of a device: {}", e.message()), format!("{e:?}"));
     }
 
+    // Reconcile relay state with current D1 state in case clear-token, device deletion, or a
+    // newer token PUT committed while `/push/register` was in flight.
+    reconcile_push_registration(device, &registered_push_uuid, &registered_token, conn).await;
+
     Ok(())
+}
+
+async fn reconcile_push_registration(
+    device: &Device,
+    registered_push_uuid: &PushId,
+    registered_token: &str,
+    conn: &DbConn,
+) {
+    match Device::find_by_uuid_and_user_query(&device.uuid, &device.user_uuid, conn).first::<Device>().await {
+        Err(e) => {
+            warn!("Error reading device state while reconciling push registration: {e:?}");
+        }
+        Ok(Some(current))
+            if current.push_uuid.as_ref().is_some_and(|id| id.0 == registered_push_uuid.0)
+                && current.push_token.as_deref() == Some(registered_token) => {}
+        Ok(Some(current))
+            if current.push_uuid.as_ref().is_some_and(|id| id.0 == registered_push_uuid.0)
+                && current.push_token.is_some() =>
+        {
+            // A concurrent token PUT committed a newer token under the same push_uuid; re-register
+            // the committed token so the relay matches D1.
+            let data = register_device_payload(&current, &CONFIG.push_installation_id());
+            if let Err(e) = post_push_relay("/push/register", &data).await {
+                warn!("Unable to reconcile superseded push token registration: {e:?}");
+            }
+        }
+        Ok(_) => {
+            // The device was deleted, cleared (`push_token`/`push_uuid` cleared), or re-registered
+            // under a new `push_uuid` while our `/push/register` was in flight; remove our stale
+            // relay registration so a cleared device cannot remain registered.
+            if let Err(e) = unregister_push_device(Some(registered_push_uuid)).await {
+                warn!("Unable to compensate stale push registration {registered_push_uuid:?}: {e:?}");
+            }
+        }
+    }
 }
 
 pub async fn unregister_push_device(push_id: Option<&PushId>) -> EmptyResult {

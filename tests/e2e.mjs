@@ -438,6 +438,38 @@ async function pushRelay(masterPasswordHash, profileId) {
   const failedClear = await apiRaw(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
   assert.equal(failedClear.status, 400);
 
+  // Concurrent race test: hold /push/register open while clear-token runs; when /push/register
+  // completes after clear-token, reconciliation must compensate with /push/delete so the cleared
+  // device does not remain registered at the relay.
+  await mockPush('/__mock/reset', { method: 'POST' });
+  await mockPush('/__mock/hold-next', { json: { path: '/push/register' } });
+  let racePushUuid;
+  try {
+    const regPromise = api(`/api/devices/identifier/${mobileDeviceId}/token`, {
+      method: 'PUT',
+      token,
+      json: { pushToken: 'fcm-token-race' },
+    });
+    const { match: heldReg, state: raceHeld } = await waitForPushEvent(
+      (e) => e.path === '/push/register' && e.body.pushToken === 'fcm-token-race',
+      'held /push/register for concurrent clear-token test',
+    );
+    assert.equal(raceHeld.heldCount, 1);
+    racePushUuid = heldReg.body.deviceId;
+    assert.notEqual(racePushUuid, pushUuid, 'clear-token rotates push_uuid so old deletes cannot hit new registrations');
+
+    // Run clear-token while PUT /token is still waiting on the relay.
+    await api(`/api/devices/identifier/${mobileDeviceId}/clear-token`, { method: 'PUT' });
+    // Release /push/register so PUT /token finishes AFTER clear-token.
+    await mockPush('/__mock/release-held', { method: 'POST' });
+    await regPromise;
+  } finally {
+    await mockPush('/__mock/release-held', { method: 'POST' });
+  }
+  const afterRace = await mockPush('/__mock/state');
+  const raceDeletes = afterRace.events.filter((e) => e.path === '/push/delete' && e.body.id === racePushUuid);
+  assert.ok(raceDeletes.length >= 2, 'both clear-token and post-register reconciliation must delete the stale push_uuid');
+
   // Mutations after clearing must not trigger /push/send.
   await mockPush('/__mock/reset', { method: 'POST' });
   const quietFolder = await api('/api/folders', { token, json: { name: '2.quiet-folder' } });

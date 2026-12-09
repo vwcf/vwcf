@@ -1110,18 +1110,24 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         ))
     };
 
-    let token_unchanged = device.push_token.as_ref() == Some(&token);
-    if token_unchanged && !CONFIG.push_enabled() {
+    if !CONFIG.push_enabled() || !device.is_push_device() {
+        if device.push_token.as_ref() != Some(&token) {
+            device.update_push_token(token, &conn).await?;
+        }
         return Ok(());
     }
 
-    // Always register with the push relay when enabled, even if the token is already stored
-    // (e.g. saved while push was disabled, migrated from SQLite, or recovering from relay state loss).
-    device.push_token = Some(token.clone());
-    register_push_device(&mut device, &conn).await?;
-    if !token_unchanged {
-        device.update_push_token(token, &conn).await?;
+    // Commit `(push_token, push_uuid)` to D1 before calling the relay so concurrent `clear-token`
+    // requests can observe and clear it, and `register_push_device` can detect and compensate if
+    // the row was cleared or superseded while `/push/register` was in flight.
+    let previous_token = device.push_token.clone();
+    let (_push_uuid, committed_at) = device.set_push_registration(token.clone(), &conn).await?;
+
+    if let Err(e) = register_push_device(&mut device, &conn).await {
+        device.rollback_push_token(committed_at, &token, previous_token.as_deref(), &conn).await;
+        return Err(e);
     }
+
     Ok(())
 }
 

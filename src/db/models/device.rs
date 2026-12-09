@@ -66,9 +66,11 @@ impl Device {
     fn next_updated_at(&self) -> NaiveDateTime {
         let now = Utc::now().naive_utc();
         // Workers' Date.now() has 1ms resolution and only advances across I/O boundaries;
-        // clamp past `created_at` so `is_new()` reliably clears after login.
-        if now <= self.created_at {
-            self.created_at + chrono::TimeDelta::milliseconds(1)
+        // clamp past `created_at` and `updated_at` so `is_new()` clears and consecutive updates
+        // get distinct timestamps.
+        let min_next = self.created_at.max(self.updated_at) + chrono::TimeDelta::milliseconds(1);
+        if now < min_next {
+            min_next
         } else {
             now
         }
@@ -114,6 +116,13 @@ impl Device {
 #[derive(Deserialize)]
 struct PushUuidRow {
     push_uuid: PushId,
+}
+
+#[derive(Deserialize)]
+struct PushRegistrationRow {
+    push_uuid: PushId,
+    #[serde(deserialize_with = "sqlite::datetime")]
+    updated_at: NaiveDateTime,
 }
 
 /// Database methods
@@ -192,6 +201,60 @@ impl Device {
             .map_res("Error saving device push token")
     }
 
+    /// Atomically commits `push_token` and establishes a persistent `push_uuid` in D1 before
+    /// calling the push relay, returning `(push_uuid, updated_at)` so callers can roll back on
+    /// relay errors or compensate for concurrent clears/updates.
+    pub async fn set_push_registration(&mut self, token: String, conn: &DbConn) -> ApiResult<(PushId, NaiveDateTime)> {
+        let candidate = PushId(get_uuid());
+        let next_ts = self.next_updated_at();
+        let row: Option<PushRegistrationRow> = conn
+            .query(
+                "UPDATE devices SET push_token = ?, push_uuid = COALESCE(push_uuid, ?), updated_at = ? \
+                 WHERE uuid = ? AND user_uuid = ? RETURNING push_uuid, updated_at",
+            )
+            .bind(&token)
+            .bind(&candidate)
+            .bind(next_ts)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .first()
+            .await
+            .map_res("Error saving device push token")?;
+        let Some(row) = row else {
+            err!("Device not found while saving push token")
+        };
+        self.push_token = Some(token);
+        self.push_uuid = Some(row.push_uuid.clone());
+        self.updated_at = row.updated_at;
+        Ok((row.push_uuid, row.updated_at))
+    }
+
+    /// Best-effort rollback of `push_token` after a failed `/push/register`, guarded by the
+    /// committed `(updated_at, push_token)` so a newer concurrent write is never clobbered.
+    pub async fn rollback_push_token(
+        &self,
+        expected_updated_at: NaiveDateTime,
+        token: &str,
+        previous_token: Option<&str>,
+        conn: &DbConn,
+    ) {
+        if let Err(e) = conn
+            .query(
+                "UPDATE devices SET push_token = ? \
+                 WHERE uuid = ? AND user_uuid = ? AND updated_at = ? AND push_token = ?",
+            )
+            .bind(previous_token)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .bind(expected_updated_at)
+            .bind(token)
+            .execute()
+            .await
+        {
+            error!("Error rolling back unregistered push token for device {}: {e:?}", self.uuid);
+        }
+    }
+
     /// Atomically establishes a persistent `push_uuid` in D1 if none is set yet, without
     /// overwriting an existing `push_uuid` or concurrent changes to other columns.
     pub async fn ensure_push_uuid(&mut self, conn: &DbConn) -> ApiResult<PushId> {
@@ -267,7 +330,10 @@ impl Device {
     }
 
     pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
-        conn.query("UPDATE devices SET push_token = NULL WHERE uuid = ?")
+        // Clear both `push_token` and `push_uuid` so any subsequent registration gets a fresh,
+        // disjoint `push_uuid` that an in-flight `/push/delete` for the old ID cannot remove.
+        conn.query("UPDATE devices SET push_token = NULL, push_uuid = NULL, updated_at = ? WHERE uuid = ?")
+            .bind(Utc::now().naive_utc())
             .bind(uuid)
             .execute()
             .await
