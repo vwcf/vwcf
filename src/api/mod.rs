@@ -26,10 +26,10 @@ use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
 
 pub use crate::api::{
-    notifications::{NotificationHub, Notify, UpdateType},
+    notifications::{AnonymousNotify, NotificationHub, Notify, UpdateType},
     push::{
-        push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_send_update,
-        push_user_update, register_push_device, unregister_push_device,
+        push_auth_request, push_auth_response, push_cipher_update, push_folder_update, push_logout,
+        push_logout_and_unregister, push_send_update, push_user_update, register_push_device, unregister_push_device,
     },
 };
 use crate::{
@@ -360,6 +360,7 @@ macro_rules! uuid_from_param {
 }
 
 uuid_from_param! {
+    crate::db::models::AuthRequestId => "auth_request_id",
     crate::db::models::CipherId => "cipher_id",
     crate::db::models::FolderId => "folder_id",
     crate::db::models::SendId => "send_id",

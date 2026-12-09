@@ -9,31 +9,37 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{FromRequestParts, Query},
-    http::{HeaderMap, StatusCode, request::Parts},
+    http::{HeaderMap, StatusCode, Uri, request::Parts},
     response::{IntoResponse, Response},
     routing::get,
 };
 use chrono::{NaiveDateTime, Utc};
+use data_encoding::BASE64;
 use rmpv::Value;
 use worker::{Method, RequestInit, send::SendFuture};
 
 use crate::{
     CONFIG, Error,
     api::{
-        ApiResult, push_cipher_update, push_folder_update, push_logout, push_logout_and_unregister, push_send_update,
-        push_user_update,
+        ApiResult, push_auth_request, push_auth_response, push_cipher_update, push_folder_update, push_logout,
+        push_logout_and_unregister, push_send_update, push_user_update,
     },
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn, first_row,
-        models::{Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequest, AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User,
+            UserId,
+        },
     },
-    util::header_str,
+    util::{header_str, query_param_ci},
 };
 
 const RECORD_SEPARATOR: u8 = 0x1e;
 const INITIAL_RESPONSE: &[u8] = &[0x7b, 0x7d, RECORD_SEPARATOR]; // {, }, <RS>
 const PING: &[u8] = &[0x02, 0x91, 0x06];
+/// Maximum concurrent anonymous WebSocket connections allowed per pending auth request.
+const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 10;
 
 #[derive(Deserialize, Copy, Clone, Eq, PartialEq)]
 struct InitialMessage<'a> {
@@ -47,7 +53,7 @@ const INITIAL_MESSAGE: InitialMessage<'static> = InitialMessage {
 };
 
 pub fn routes() -> Router {
-    Router::new().route("/hub", get(websockets_hub))
+    Router::new().route("/hub", get(websockets_hub)).route("/anonymous-hub", get(anonymous_websockets_hub))
 }
 
 #[derive(Deserialize)]
@@ -123,11 +129,84 @@ async fn websockets_hub(
     Ok(Response::from(resp))
 }
 
+#[worker::send]
+async fn anonymous_websockets_hub(uri: Uri, headers: HeaderMap, ip: ClientIp, conn: DbConn) -> ApiResult<Response> {
+    if !CONFIG.enable_websocket() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+
+    let Some(token) = query_param_ci(&uri, "token").filter(|t| uuid::Uuid::parse_str(t).is_ok()) else {
+        err_code!("Invalid token", 401)
+    };
+    let auth_request_id = AuthRequestId::from(token);
+
+    // Only open a Durable Object socket for an active, unexpired auth request created from this IP.
+    let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
+        err_code!("Invalid token", 401)
+    };
+    if auth_request.is_expired()
+        || auth_request.authentication_date.is_some()
+        || auth_request.request_ip != ip.ip.to_string()
+    {
+        err_code!("Invalid token", 401)
+    }
+
+    if !header_str(&headers, "Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+        return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
+    }
+
+    info!("Accepting anonymous WS connection from {}", ip.ip);
+
+    // Namespace anonymous hubs under `anon:` so they are completely disjoint from authenticated user hubs.
+    let stub = crate::env()
+        .durable_object("NOTIFICATIONS")
+        .map_err(|e| Error::new("Notifications hub is unavailable", e.to_string()))?
+        .get_by_name(&format!("anon:{auth_request_id}"))
+        .map_err(|e| Error::new("Error getting notifications hub", e.to_string()))?;
+
+    let mut req = worker::Request::new("https://notifications/hub", Method::Get)
+        .map_err(|e| Error::new("Error creating hub request", e.to_string()))?;
+    let immediate_payload = (auth_request.approved == Some(true)).then(|| {
+        let bytes = create_anonymous_update(
+            vec![
+                ("Id".into(), auth_request.uuid.to_string().into()),
+                ("UserId".into(), auth_request.user_uuid.to_string().into()),
+            ],
+            UpdateType::AuthRequestResponse,
+            &auth_request.user_uuid,
+        );
+        BASE64.encode(&bytes)
+    });
+    req.headers_mut()
+        .and_then(|h| {
+            h.set("Upgrade", "websocket")?;
+            h.set("X-Token-Exp", &auth_request.expiry_timestamp().to_string())?;
+            h.set("X-Max-Sockets", &MAX_ANONYMOUS_SOCKETS_PER_REQUEST.to_string())?;
+            if let Some(ref payload) = immediate_payload {
+                h.set("X-Immediate-Payload", payload)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| Error::new("Error setting hub request headers", e.to_string()))?;
+
+    let resp = stub
+        .fetch_with_request(req)
+        .await
+        .map_err(|e| Error::new("Error connecting to notifications hub", e.to_string()))?;
+
+    Ok(Response::from(resp))
+}
+
 /// Per-user Durable Object holding hibernatable WebSocket connections for SignalR live sync.
 mod hub {
     #![expect(tail_expr_drop_order, reason = "Generated by worker's #[durable_object] macro")]
 
-    use chrono::Utc;
+    use std::cell::RefCell;
+
+    use chrono::{DateTime, Utc};
+    use data_encoding::BASE64;
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
     use super::{INITIAL_RESPONSE, PING, is_initial_message, valid_close_code};
@@ -136,17 +215,23 @@ mod hub {
     struct SocketState {
         exp: i64,
         handshaked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_message: Option<Vec<u8>>,
     }
 
-    #[durable_object(websocket)]
+    #[durable_object]
     pub struct NotificationHub {
         state: State,
+        /// Cached last `/broadcast-anon` payload in memory for single-request `anon:*` hubs so an
+        /// approval arriving between the Worker's D1 check and DO `GET /hub` is never lost.
+        last_anon_broadcast: RefCell<Option<Vec<u8>>>,
     }
 
     impl DurableObject for NotificationHub {
         fn new(state: State, _env: worker::Env) -> Self {
             Self {
                 state,
+                last_anon_broadcast: RefCell::new(None),
             }
         }
 
@@ -156,11 +241,45 @@ mod hub {
                     let Some(exp) = req.headers().get("X-Token-Exp")?.and_then(|v| v.parse::<i64>().ok()) else {
                         return worker::Response::error("Missing token expiry", 400);
                     };
+                    let max_sockets = req.headers().get("X-Max-Sockets")?.and_then(|v| v.parse::<usize>().ok());
+                    let is_anon = max_sockets.is_some();
+                    if let Some(max_sockets) = max_sockets {
+                        let now = Utc::now().timestamp();
+                        let mut active = 0usize;
+                        for ws in self.state.get_websockets() {
+                            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
+                                && now > state.exp
+                            {
+                                ws.close(Some(1000), Some("Token expired")).ok();
+                            } else {
+                                active += 1;
+                            }
+                        }
+                        if active >= max_sockets {
+                            return worker::Response::error("Too many connections", 429);
+                        }
+                        if let Some(alarm_at) = DateTime::from_timestamp(exp.saturating_add(1), 0) {
+                            let alarm_ms = alarm_at.timestamp_millis();
+                            let existing = self.state.storage().get_alarm().await.ok().flatten();
+                            if existing.is_none_or(|a| alarm_ms < a)
+                                && let Err(e) = self.state.storage().set_alarm(alarm_at).await
+                            {
+                                warn!("Error setting anonymous hub expiry alarm: {e}");
+                            }
+                        }
+                    }
+                    let pending_message = req
+                        .headers()
+                        .get("X-Immediate-Payload")?
+                        .and_then(|v| BASE64.decode(v.as_bytes()).ok())
+                        .or_else(|| is_anon.then(|| self.last_anon_broadcast.borrow().clone()).flatten());
+
                     let pair = WebSocketPair::new()?;
                     self.state.accept_web_socket(&pair.server);
                     if let Err(e) = pair.server.serialize_attachment(SocketState {
                         exp,
                         handshaked: false,
+                        pending_message,
                     }) {
                         warn!("Error initializing WS state: {e}");
                         pair.server.close(None, None::<&str>).ok();
@@ -189,8 +308,69 @@ mod hub {
                     }
                     worker::Response::empty()
                 }
+                (Method::Post, "/broadcast-anon") => {
+                    let data = req.bytes().await?;
+                    *self.last_anon_broadcast.borrow_mut() = Some(data.clone());
+                    let now = Utc::now().timestamp();
+                    for ws in self.state.get_websockets() {
+                        let Ok(Some(mut state)) = ws.deserialize_attachment::<SocketState>() else {
+                            continue;
+                        };
+                        if now > state.exp {
+                            ws.close(Some(1000), Some("Token expired")).ok();
+                            continue;
+                        }
+                        if !state.handshaked {
+                            // Socket upgraded but SignalR handshake hasn't finished yet: queue in
+                            // attachment so `websocket_message` flushes it right after `{}\x1e`.
+                            state.pending_message = Some(data.clone());
+                            if let Err(e) = ws.serialize_attachment(&state) {
+                                warn!("Error queuing anonymous WS update, closing socket: {e}");
+                                ws.close(None, None::<&str>).ok();
+                            }
+                            continue;
+                        }
+                        if let Err(e) = ws.send_with_bytes(&data) {
+                            warn!("Error sending anonymous WS update, closing socket: {e}");
+                            ws.close(None, None::<&str>).ok();
+                        }
+                    }
+                    worker::Response::empty()
+                }
+                (Method::Post, "/close") => {
+                    *self.last_anon_broadcast.borrow_mut() = None;
+                    for ws in self.state.get_websockets() {
+                        ws.close(Some(1000), Some("Auth request closed")).ok();
+                    }
+                    self.state.storage().delete_alarm().await.ok();
+                    worker::Response::empty()
+                }
                 _ => worker::Response::error("Not Found", 404),
             }
+        }
+
+        async fn alarm(&self) -> worker::Result<worker::Response> {
+            let now = Utc::now().timestamp();
+            let mut earliest_active_exp: Option<i64> = None;
+            for ws in self.state.get_websockets() {
+                if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
+                    && now <= state.exp
+                {
+                    earliest_active_exp = Some(earliest_active_exp.map_or(state.exp, |e| e.min(state.exp)));
+                } else {
+                    ws.close(Some(1000), Some("Token expired")).ok();
+                }
+            }
+            if let Some(next_exp) = earliest_active_exp {
+                if let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0)
+                    && let Err(e) = self.state.storage().set_alarm(alarm_at).await
+                {
+                    warn!("Error rescheduling anonymous hub expiry alarm: {e}");
+                }
+            } else {
+                *self.last_anon_broadcast.borrow_mut() = None;
+            }
+            worker::Response::empty()
         }
 
         async fn websocket_message(&self, ws: WebSocket, message: WebSocketIncomingMessage) -> worker::Result<()> {
@@ -206,6 +386,7 @@ mod hub {
             match message {
                 WebSocketIncomingMessage::String(text) => {
                     if is_initial_message(&text) {
+                        let pending = state.pending_message.take();
                         state.handshaked = true;
                         if let Err(e) = ws.serialize_attachment(&state) {
                             warn!("Error marking WS handshake complete, closing socket: {e}");
@@ -214,6 +395,13 @@ mod hub {
                         }
                         if let Err(e) = ws.send_with_bytes(INITIAL_RESPONSE) {
                             warn!("Error sending WS handshake response: {e}");
+                            ws.close(None, None::<&str>).ok();
+                            return Ok(());
+                        }
+                        if let Some(payload) = pending
+                            && let Err(e) = ws.send_with_bytes(&payload)
+                        {
+                            warn!("Error sending initial WS update: {e}");
                             ws.close(None, None::<&str>).ok();
                         }
                     }
@@ -351,6 +539,60 @@ fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id:
     serialize(&value)
 }
 
+fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id: &UserId) -> Vec<u8> {
+    use rmpv::Value as V;
+
+    let value = V::Array(vec![
+        1.into(),
+        V::Map(vec![]),
+        V::Nil,
+        // Intentionally misspelled to match upstream Bitwarden server and clients:
+        // https://github.com/bitwarden/server/blob/dff9f1cf538198819911cf2c20f8cda3307701c5/src/Notifications/HubHelpers.cs#L86
+        "AuthRequestResponseRecieved".into(),
+        V::Array(vec![V::Map(vec![
+            ("Type".into(), (ut as i32).into()),
+            ("Payload".into(), payload.into()),
+            ("UserId".into(), user_id.to_string().into()),
+        ])]),
+    ]);
+
+    serialize(&value)
+}
+
+async fn post_to_hub(hub_name: String, path: &'static str, data: Option<Vec<u8>>) {
+    if !CONFIG.enable_websocket() {
+        return;
+    }
+    SendFuture::new(async move {
+        let Ok(ns) = crate::env().durable_object("NOTIFICATIONS") else {
+            error!("NOTIFICATIONS Durable Object binding is not available");
+            return;
+        };
+        let Ok(stub) = ns.get_by_name(&hub_name) else {
+            error!("Error getting notification hub");
+            return;
+        };
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        if let Some(bytes) = data {
+            let body = js_sys::Uint8Array::from(bytes.as_slice());
+            init.with_body(Some(body.into()));
+        }
+        let Ok(req) = worker::Request::new_with_init(&format!("https://notifications{path}"), &init) else {
+            error!("Error creating hub request");
+            return;
+        };
+        match stub.fetch_with_request(req).await {
+            Ok(resp) if !(200..300).contains(&resp.status_code()) => {
+                error!("Error posting to WS hub ({path}): HTTP {}", resp.status_code());
+            }
+            Err(e) => error!("Error posting to WS hub ({path}): {e}"),
+            Ok(_) => {}
+        }
+    })
+    .await;
+}
+
 pub struct Notify {
     ctx: Option<Arc<worker::Context>>,
 }
@@ -365,42 +607,41 @@ impl<S: Send + Sync> FromRequestParts<S> for Notify {
     }
 }
 
+pub struct AnonymousNotify;
+
+impl<S: Send + Sync> FromRequestParts<S> for AnonymousNotify {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(AnonymousNotify)
+    }
+}
+
+impl AnonymousNotify {
+    pub async fn send_auth_response(&self, user_id: &UserId, auth_request_id: &AuthRequestId) {
+        if !CONFIG.enable_websocket() {
+            return;
+        }
+        let data = create_anonymous_update(
+            vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
+            UpdateType::AuthRequestResponse,
+            user_id,
+        );
+        post_to_hub(format!("anon:{auth_request_id}"), "/broadcast-anon", Some(data)).await;
+    }
+
+    pub async fn close_auth_request(auth_request_id: &AuthRequestId) {
+        post_to_hub(format!("anon:{auth_request_id}"), "/close", None).await;
+    }
+}
+
 impl Notify {
     fn ctx(&self) -> Option<&worker::Context> {
         self.ctx.as_deref()
     }
 
     async fn send_update(&self, user_id: &UserId, data: &[u8]) {
-        if !CONFIG.enable_websocket() {
-            return;
-        }
-        let user_id = user_id.to_string();
-        let data = data.to_vec();
-        SendFuture::new(async move {
-            let Ok(ns) = crate::env().durable_object("NOTIFICATIONS") else {
-                error!("NOTIFICATIONS Durable Object binding is not available");
-                return;
-            };
-            let Ok(stub) = ns.get_by_name(&user_id) else {
-                error!("Error getting notification hub for user");
-                return;
-            };
-            let body = js_sys::Uint8Array::from(data.as_slice());
-            let mut init = RequestInit::new();
-            init.with_method(Method::Post).with_body(Some(body.into()));
-            let Ok(req) = worker::Request::new_with_init("https://notifications/broadcast", &init) else {
-                error!("Error creating broadcast request");
-                return;
-            };
-            match stub.fetch_with_request(req).await {
-                Ok(resp) if !(200..300).contains(&resp.status_code()) => {
-                    error!("Error sending WS update: hub returned HTTP {}", resp.status_code());
-                }
-                Err(e) => error!("Error sending WS update: {e}"),
-                Ok(_) => {}
-            }
-        })
-        .await;
+        post_to_hub(user_id.to_string(), "/broadcast", Some(data.to_vec())).await;
     }
 
     // NOTE: The last modified date needs to be updated before calling these methods
@@ -527,6 +768,52 @@ impl Notify {
         }
         if CONFIG.push_enabled() && user_ids.len() == 1 {
             push_send_update(ut, send, device, conn, self.ctx()).await;
+        }
+    }
+
+    pub async fn send_auth_request(
+        &self,
+        user_id: &UserId,
+        auth_request_id: &AuthRequestId,
+        device: &Device,
+        conn: &DbConn,
+    ) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
+            return;
+        }
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
+                UpdateType::AuthRequest,
+                Some(&device.uuid),
+            );
+            self.send_update(user_id, &data).await;
+        }
+        if CONFIG.push_enabled() {
+            push_auth_request(user_id, auth_request_id, device, conn, self.ctx()).await;
+        }
+    }
+
+    pub async fn send_auth_response(
+        &self,
+        user_id: &UserId,
+        auth_request_id: &AuthRequestId,
+        device: &Device,
+        conn: &DbConn,
+    ) {
+        if !CONFIG.enable_websocket() && !CONFIG.push_enabled() {
+            return;
+        }
+        if CONFIG.enable_websocket() {
+            let data = create_update(
+                vec![("Id".into(), auth_request_id.to_string().into()), ("UserId".into(), user_id.to_string().into())],
+                UpdateType::AuthRequestResponse,
+                Some(&device.uuid),
+            );
+            self.send_update(user_id, &data).await;
+        }
+        if CONFIG.push_enabled() {
+            push_auth_response(user_id, auth_request_id, device, conn, self.ctx()).await;
         }
     }
 }
@@ -716,5 +1003,31 @@ mod tests {
         assert_eq!(payload[0], (Value::from("Id"), Value::from("cipher-1")));
         assert_eq!(payload[1], (Value::from("UserId"), Value::from("user-1")));
         assert_eq!(payload[2], (Value::from("RevisionDate"), serialize_date(dt)));
+    }
+
+    #[test]
+    fn create_anonymous_update_encodes_auth_request_response() {
+        let user_id = UserId::from("user-1".to_owned());
+        let bytes = create_anonymous_update(
+            vec![("Id".into(), "req-1".into()), ("UserId".into(), "user-1".into())],
+            UpdateType::AuthRequestResponse,
+            &user_id,
+        );
+
+        let decoded = decode_framed(&bytes);
+        let arr = decoded.as_array().unwrap();
+        assert_eq!(arr[0], Value::from(1));
+        assert_eq!(arr[1], Value::Map(vec![]));
+        assert_eq!(arr[2], Value::Nil);
+        assert_eq!(arr[3], Value::from("AuthRequestResponseRecieved"));
+
+        let args = arr[4].as_array().unwrap();
+        assert_eq!(args.len(), 1);
+        let msg = args[0].as_map().unwrap();
+        assert_eq!(msg[0], (Value::from("Type"), Value::from(16)));
+        let payload = msg[1].1.as_map().unwrap();
+        assert_eq!(payload[0], (Value::from("Id"), Value::from("req-1")));
+        assert_eq!(payload[1], (Value::from("UserId"), Value::from("user-1")));
+        assert_eq!(msg[2], (Value::from("UserId"), Value::from("user-1")));
     }
 }

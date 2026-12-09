@@ -24,7 +24,7 @@ database schema and setting names, and it serves the same web vault. It currentl
 | Feature | Status |
 | --- | --- |
 | Web vault, Bitwarden apps, browser extensions and CLI | ✅ |
-| Create an account and log in | ✅ |
+| Create an account, log in and log in with device | ✅ |
 | Items and folders: create, edit, move, favorite, archive, trash and restore | ✅ |
 | Equivalent domains | ✅ |
 | Website icons, through an icon service | ✅ |

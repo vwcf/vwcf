@@ -5,7 +5,7 @@ use std::{collections::HashMap, fmt, str::FromStr};
 
 use axum::{
     body::Body,
-    http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, header},
 };
 use chrono::{DateTime, NaiveDateTime};
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -153,6 +153,16 @@ fn set(headers: &mut HeaderMap, name: &'static str, value: &'static str) {
 
 pub fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Returns the first non-empty value for query parameter `name`, matching the key ASCII case-insensitively.
+pub fn query_param_ci(uri: &Uri, name: &str) -> Option<String> {
+    let query = uri.query()?;
+    serde_urlencoded::from_str::<Vec<(String, String)>>(query)
+        .ok()?
+        .into_iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty())
+        .map(|(_, v)| v)
 }
 
 //
@@ -485,5 +495,15 @@ mod tests {
         assert!(bad.into_i64().is_err());
         assert!(huge.into_i32().is_err());
         assert_eq!(huge.into_i64().unwrap(), 5_000_000_000);
+    }
+
+    #[test]
+    fn query_param_ci_matches_case_insensitively() {
+        let upper: Uri = "/anonymous-hub?Token=abc-123".parse().unwrap();
+        assert_eq!(query_param_ci(&upper, "token").as_deref(), Some("abc-123"));
+        let lower: Uri = "/anonymous-hub?foo=bar&token=xyz-789".parse().unwrap();
+        assert_eq!(query_param_ci(&lower, "token").as_deref(), Some("xyz-789"));
+        let empty: Uri = "/anonymous-hub?Token=".parse().unwrap();
+        assert_eq!(query_param_ci(&empty, "token"), None);
     }
 }

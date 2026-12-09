@@ -85,7 +85,10 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     });
 
     match db::DbConn::get() {
-        Ok(conn) => db::models::Send::purge(&conn).await,
-        Err(e) => error!("Error getting DB for scheduled send purge: {e:?}"),
+        Ok(conn) => {
+            db::models::Send::purge(&conn).await;
+            db::models::AuthRequest::purge_expired_auth_requests(&conn).await;
+        }
+        Err(e) => error!("Error getting DB for scheduled purge: {e:?}"),
     }
 }

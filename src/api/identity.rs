@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult, Form, Json, JsonResult,
+        AnonymousNotify, ApiResult, EmptyResult, Form, Json, JsonResult,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
             log_user_event,
@@ -20,12 +20,12 @@ use crate::{
     auth::{AuthMethod, ClientHeaders, ClientIp},
     db::{
         DbConn,
-        models::{Device, DeviceId, EventType, Invitation, TwoFactor, User, UserId},
+        models::{AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, TwoFactor, User, UserId},
     },
     util,
 };
 
-// SSO, API keys, login with device and two-step login are not ported yet.
+// SSO, API keys and two-step login are not ported yet.
 pub fn routes() -> Router {
     Router::new()
         .route("/connect/token", post(login))
@@ -142,6 +142,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
     let Some(mut user) = User::find_by_mail(username, conn).await else {
+        if data.auth_request.is_some() {
+            err!("Username or access code is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
+        }
         err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
     };
 
@@ -150,15 +153,35 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
 
     let password = data.password.as_ref().unwrap();
 
-    // Login with a device (auth requests) is not ported yet
-    if data.auth_request.is_some() {
-        err!(
-            "Username or access code is incorrect. Try again",
-            format!("IP: {}. Username: {log_username}.", ip.ip),
-            ErrorEvent {
-                event: EventType::UserFailedLogIn,
-            }
-        )
+    // If we get an auth request, we don't check the user's password, but the access code of the auth request.
+    // Return the same error message across all failure modes so callers cannot enumerate emails or request ownership.
+    if let Some(ref auth_request_id) = data.auth_request {
+        let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
+            err!(
+                "Username or access code is incorrect. Try again",
+                format!("IP: {}. Username: {log_username}. Auth request not found.", ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        };
+
+        if auth_request.user_uuid != user.uuid
+            || !auth_request.approved.unwrap_or(false)
+            || auth_request.authentication_date.is_some()
+            || auth_request.is_login_expired()
+            || data.device_identifier.as_ref() != Some(&auth_request.request_device_identifier)
+            || ip.ip.to_string() != auth_request.request_ip
+            || !auth_request.check_access_code(password)
+        {
+            err!(
+                "Username or access code is incorrect. Try again",
+                format!("IP: {}. Username: {log_username}.", ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        }
     } else if !user.check_valid_password(password).await {
         err!(
             "Username or password is incorrect. Try again",
@@ -185,9 +208,39 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         kdf_upgrade(&mut user, password, conn).await?;
     }
 
-    let mut device = get_device(&data, conn, &user).await?;
+    // Auth-request logins must match an existing device and never re-insert a device deleted by
+    // a concurrent security-stamp reset (`post_sstamp`).
+    let mut device = if data.auth_request.is_some() {
+        let device_id = data.device_identifier.as_ref().expect("No device id provided");
+        let Some(device) = Device::find_by_uuid_and_user(device_id, &user.uuid, conn).await else {
+            err!(
+                "Username or access code is incorrect. Try again",
+                format!("IP: {}. Username: {log_username}. Device missing during auth request login.", ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        };
+        device
+    } else {
+        get_device(&data, conn, &user).await?
+    };
 
     let twofactor_token = twofactor_auth(&user, conn).await?;
+
+    // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
+    if let Some(ref auth_request_id) = data.auth_request {
+        if !AuthRequest::set_authentication_date(auth_request_id, &user.uuid, conn).await? {
+            err!(
+                "Username or access code is incorrect. Try again",
+                format!("IP: {}. Username: {log_username}.", ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        }
+        AnonymousNotify::close_auth_request(auth_request_id).await;
+    }
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
@@ -420,7 +473,7 @@ struct ConnectData {
     device_type: Option<String>,
 
     #[serde(alias = "authrequest")]
-    auth_request: Option<String>,
+    auth_request: Option<AuthRequestId>,
 
     // Needed for grant_type = "send_access"
     #[serde(alias = "sendid")]

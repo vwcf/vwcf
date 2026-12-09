@@ -16,7 +16,7 @@ use crate::{
     api::{ApiResult, EmptyResult, UpdateType},
     db::{
         DbConn,
-        models::{Cipher, Device, Folder, PushId, Send as DbSend, User, UserId},
+        models::{AuthRequestId, Cipher, Device, Folder, PushId, Send as DbSend, User, UserId},
     },
     util::format_date,
 };
@@ -304,6 +304,22 @@ fn send_update_payload(ut: UpdateType, send: &DbSend, device: &Device) -> Option
     }))
 }
 
+fn auth_request_payload(ut: UpdateType, user_id: &UserId, auth_request_id: &AuthRequestId, device: &Device) -> Value {
+    json!({
+        "userId": user_id,
+        "organizationId": null,
+        "deviceId": device.push_uuid, // Unique UUID per user/device
+        "identifier": device.uuid,    // Acting device id (uuid per device/app)
+        "type": ut as i32,
+        "payload": {
+            "userId": user_id,
+            "id": auth_request_id,
+        },
+        "clientType": null,
+        "installationId": null
+    })
+}
+
 pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyResult {
     if !CONFIG.push_enabled() || !device.is_push_device() {
         return Ok(());
@@ -525,7 +541,39 @@ pub async fn push_send_update(
     schedule_push_if_user_has_device(user_id.clone(), device.has_registered_push_for(user_id), data, conn, ctx).await;
 }
 
-// Login-with-device (`push_auth_request`, `push_auth_response`) will be added when that feature is ported.
+pub async fn push_auth_request(
+    user_id: &UserId,
+    auth_request_id: &AuthRequestId,
+    device: &Device,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    schedule_push_if_user_has_device(
+        user_id.clone(),
+        device.has_registered_push_for(user_id),
+        auth_request_payload(UpdateType::AuthRequest, user_id, auth_request_id, device),
+        conn,
+        ctx,
+    )
+    .await;
+}
+
+pub async fn push_auth_response(
+    user_id: &UserId,
+    auth_request_id: &AuthRequestId,
+    device: &Device,
+    conn: &DbConn,
+    ctx: Option<&worker::Context>,
+) {
+    schedule_push_if_user_has_device(
+        user_id.clone(),
+        device.has_registered_push_for(user_id),
+        auth_request_payload(UpdateType::AuthRequestResponse, user_id, auth_request_id, device),
+        conn,
+        ctx,
+    )
+    .await;
+}
 
 async fn send_to_push_relay(notification_data: Value) {
     if !CONFIG.push_enabled() {
@@ -701,5 +749,18 @@ mod tests {
         assert_eq!(send_msg["payload"]["id"], send.uuid.to_string());
         assert_eq!(send_msg["payload"]["userId"], user.uuid.to_string());
         assert_eq!(send_msg["payload"]["revisionDate"], format_date(&send.revision_date));
+
+        let req_id = AuthRequestId::from("auth-req-1".to_owned());
+        let auth_req = auth_request_payload(UpdateType::AuthRequest, &user.uuid, &req_id, &device);
+        assert_eq!(auth_req["userId"], user.uuid.to_string());
+        assert_eq!(auth_req["deviceId"], "push-1");
+        assert_eq!(auth_req["identifier"], "dev-1");
+        assert_eq!(auth_req["type"], 15);
+        assert_eq!(auth_req["payload"]["id"], "auth-req-1");
+        assert_eq!(auth_req["payload"]["userId"], user.uuid.to_string());
+
+        let auth_resp = auth_request_payload(UpdateType::AuthRequestResponse, &user.uuid, &req_id, &device);
+        assert_eq!(auth_resp["type"], 16);
+        assert_eq!(auth_resp["payload"]["id"], "auth-req-1");
     }
 }

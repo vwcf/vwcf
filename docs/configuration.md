@@ -19,7 +19,7 @@ dashboard on every deploy.
 | `USER_ATTACHMENT_LIMIT` | | Max kilobytes of attachment storage per user. Set to `0` to disable attachments. |
 | `USER_SEND_LIMIT` | | Max kilobytes of file Send storage per user. Set to `0` to disable file Sends. |
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
-| `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub`). |
+| `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub` and `/notifications/anonymous-hub`). |
 | `PUSH_ENABLED` | `false` | Enable mobile push notifications through Bitwarden's push relay. Requires `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from [bitwarden.com/host](https://bitwarden.com/host/) (or [bitwarden.eu/host](https://bitwarden.eu/host/)). |
 | `PUSH_RELAY_URI` | `https://push.bitwarden.com` | Push relay base URL. Use `https://push.bitwarden.eu` for EU installation keys. |
 | `PUSH_IDENTITY_URI` | `https://identity.bitwarden.com` | Identity server base URL for push relay authentication. Use `https://identity.bitwarden.eu` for EU installation keys. |
@@ -47,7 +47,8 @@ encrypted blobs in Cloudflare R2:
    binding.
 
 Cloudflare Workers Free limits single HTTP request bodies to 100 MiB. Expired Sends past their
-deletion date are purged automatically every hour by the Worker's cron trigger.
+deletion date and expired auth requests are purged automatically every hour by the Worker's cron
+trigger.
 
 ## Secrets
 

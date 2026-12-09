@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::{NaiveDateTime, Utc};
 use data_encoding::BASE64URL;
 use derive_more::{AsRef, Display, From};
@@ -11,7 +13,7 @@ use crate::{
     util::{format_date, get_uuid},
 };
 
-use super::UserId;
+use super::{AuthRequest, UserId};
 
 #[derive(Deserialize)]
 pub struct Device {
@@ -103,21 +105,38 @@ impl Device {
             "object": "device",
         })
     }
+}
 
-    /// Upstream's `DeviceWithAuthRequest::to_json` shape (login with device is not ported yet).
-    pub fn to_json_with_pending_auth(&self) -> Value {
+pub struct DeviceWithAuthRequest {
+    pub device: Device,
+    pub pending_auth_request: Option<AuthRequest>,
+}
+
+impl DeviceWithAuthRequest {
+    pub fn to_json(&self) -> Value {
+        let auth_request = match &self.pending_auth_request {
+            Some(auth_request) => auth_request.to_json_for_pending_device(),
+            None => Value::Null,
+        };
         json!({
-            "id": self.uuid,
-            "name": self.name,
-            "type": self.atype,
-            "identifier": self.uuid,
-            "creationDate": format_date(&self.created_at),
-            "devicePendingAuthRequest": Value::Null,
+            "id": self.device.uuid,
+            "name": self.device.name,
+            "type": self.device.atype,
+            "identifier": self.device.uuid,
+            "creationDate": format_date(&self.device.created_at),
+            "devicePendingAuthRequest": auth_request,
             "isTrusted": false,
             "encryptedPublicKey": Value::Null,
             "encryptedUserKey": Value::Null,
             "object": "device",
         })
+    }
+
+    pub fn from(device: Device, pending_auth_request: Option<AuthRequest>) -> Self {
+        Self {
+            device,
+            pending_auth_request,
+        }
     }
 }
 
@@ -164,12 +183,61 @@ impl Device {
         Self::find_by_uuid_and_user_query(uuid, user_uuid, conn).first().await.ok().flatten()
     }
 
+    /// Finds a device matching `(uuid, atype)` owned by an enabled user with `email` in a single D1 query.
+    pub async fn find_by_uuid_type_and_enabled_mail(
+        uuid: &DeviceId,
+        atype: i32,
+        email: &str,
+        conn: &DbConn,
+    ) -> Option<Self> {
+        conn.query(
+            "SELECT d.* FROM devices d
+            INNER JOIN users u ON u.uuid = d.user_uuid
+            WHERE u.email = ?1 AND u.enabled = 1 AND d.uuid = ?2 AND d.atype = ?3",
+        )
+        .bind(email.to_lowercase())
+        .bind(uuid)
+        .bind(atype)
+        .first()
+        .await
+        .ok()
+        .flatten()
+    }
+
+    pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("SELECT * FROM devices WHERE user_uuid = ?").bind(user_uuid)
+    }
+
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
-        conn.query("SELECT * FROM devices WHERE user_uuid = ?")
-            .bind(user_uuid)
-            .all()
+        Self::find_by_user_query(user_uuid, conn).all().await.map_res("Error loading devices")
+    }
+
+    /// Loads all user devices together with each device's most recent unexpired pending auth
+    /// request in a single D1 batch (avoiding N+1 queries).
+    pub async fn find_with_auth_request_by_user(
+        user_uuid: &UserId,
+        conn: &DbConn,
+    ) -> ApiResult<Vec<DeviceWithAuthRequest>> {
+        let results = conn
+            .batch_results(vec![
+                Self::find_by_user_query(user_uuid, conn),
+                AuthRequest::find_pending_by_user_query(user_uuid, conn),
+            ])
             .await
-            .map_res("Error loading devices")
+            .map_res("Error loading devices")?;
+        let devices = rows::<Self>(&results[0])?;
+        // Ordered newest-first by `creation_date DESC`, so the first entry per device wins.
+        let mut pending_by_device: HashMap<DeviceId, AuthRequest> = HashMap::new();
+        for req in rows::<AuthRequest>(&results[1])? {
+            pending_by_device.entry(req.request_device_identifier.clone()).or_insert(req);
+        }
+        Ok(devices
+            .into_iter()
+            .map(|device| {
+                let pending = pending_by_device.remove(&device.uuid);
+                DeviceWithAuthRequest::from(device, pending)
+            })
+            .collect())
     }
 
     pub async fn find_by_refresh_token(refresh_token: &str, conn: &DbConn) -> Option<Self> {
@@ -509,7 +577,7 @@ mod tests {
         assert_eq!(single["type"], 10);
         assert_eq!(single["isTrusted"], false);
 
-        let list_item = device.to_json_with_pending_auth();
+        let list_item = DeviceWithAuthRequest::from(device, None).to_json();
         assert_eq!(list_item["devicePendingAuthRequest"], Value::Null);
         assert_eq!(list_item["encryptedPublicKey"], Value::Null);
         assert_eq!(list_item["encryptedUserKey"], Value::Null);
