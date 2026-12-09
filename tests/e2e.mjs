@@ -141,6 +141,16 @@ async function tokens(masterPasswordHash) {
   assert.deepEqual(pendingAuth.data, []);
   assert.equal(pendingAuth.object, 'list');
 
+  const cfg = await api('/api/config');
+  assert.equal(cfg.server.name, 'vwcf');
+  assert.equal(cfg.settings.suppressOnboardingInterstitials, true);
+
+  for (const path of ['/api/two-factor', '/api/emergency-access/trusted', '/api/emergency-access/granted']) {
+    const list = await api(path, { token: refreshed.access_token });
+    assert.deepEqual(list.data, []);
+    assert.equal(list.object, 'list');
+  }
+
   step('bulk move, archive, unarchive, trash, restore and delete');
   const folder = await api('/api/folders', { token: refreshed.access_token, json: { name: '2.bulk-folder' } });
   const mkCipher = (name) =>
@@ -464,6 +474,10 @@ async function accountManagement(initialPasswordHash, publicKey) {
   assert.equal(preloginAfterKdf.kdfIterations, newKdfIter);
 
   ({ token } = await loginWith(kdfHash));
+  const beforeRotate = await api('/api/sync', { token });
+  if (!beforeRotate.userDecryption.userKeyId) {
+    await api('/api/accounts/key-management/user-key-id', { token, json: { userKeyId: randomUUID() } });
+  }
   const rotFolder = await api('/api/folders', { token, json: { name: '2.rot-folder-old' } });
   const rotCipher = await api('/api/ciphers', {
     token,
@@ -534,8 +548,23 @@ async function accountManagement(initialPasswordHash, publicKey) {
   ({ token } = await loginWith(rotKeyHash));
   const afterRotate = await api('/api/sync', { token });
   assert.equal(afterRotate.profile.key, '2.rotated-user-key');
+  assert.equal(afterRotate.userDecryption.userKeyId, null);
   assert.equal(afterRotate.folders[0].name, '2.rot-folder-new');
   assert.equal(afterRotate.ciphers[0].name, '2.rot-cipher-new');
+
+  // Adding a cipher with a new key id after rotation succeeds (regression test for stale user.key_id)
+  const newUserKeyId = randomUUID();
+  await api('/api/accounts/key-management/user-key-id', { token, json: { userKeyId: newUserKeyId } });
+  await api('/api/ciphers', {
+    token,
+    json: {
+      type: 2,
+      name: '2.after-rotate-cipher',
+      encryptedFor: profile.id,
+      encryptedByKeyId: newUserKeyId,
+      secureNote: { type: 0 },
+    },
+  });
 
   // Security stamp deauthorizes sessions and deletes devices
   await api('/api/accounts/security-stamp', { token, json: { masterPasswordHash: rotKeyHash } });

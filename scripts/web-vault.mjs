@@ -112,7 +112,15 @@ function renderCss() {
     webauthn_2fa_supported: false,
     yubico_enabled: false,
   });
-  return sass.compileString(scss, { style: 'compressed' }).css;
+  // vwcf-specific overrides: hide Bitwarden onboarding checklist and unsupported organization creation
+  const vwcfOverrides = `
+app-vault-onboarding,
+li.filter-option:has(a[href="#/create-organization"]),
+a[routerlink="/create-organization"] {
+  display: none !important;
+}
+`;
+  return sass.compileString(scss + vwcfOverrides, { style: 'compressed' }).css;
 }
 
 // Port of upstream's `AppHeaders` fairing (src/util.rs) for the static files.

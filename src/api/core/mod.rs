@@ -29,7 +29,9 @@ pub fn routes() -> Router {
         .route("/version", get(version))
         .route("/config", get(config))
         .route("/webauthn", get(get_api_webauthn))
-        .route("/two-factor", get(get_twofactor));
+        .route("/two-factor", get(get_twofactor))
+        .route("/emergency-access/trusted", get(get_emergency_access_empty))
+        .route("/emergency-access/granted", get(get_emergency_access_empty));
 
     Router::new()
         .merge(accounts::routes())
@@ -153,6 +155,16 @@ async fn get_twofactor(_headers: Headers) -> Json<Value> {
 }
 
 #[worker::send]
+async fn get_emergency_access_empty(_headers: Headers) -> Json<Value> {
+    // Emergency access is not ported yet; return an empty list so password change and key rotation succeed.
+    Json(json!({
+        "data": [],
+        "continuationToken": null,
+        "object": "list"
+    }))
+}
+
+#[worker::send]
 async fn config() -> Json<Value> {
     let domain = CONFIG.domain();
     // Official available feature flags can be found here:
@@ -176,8 +188,8 @@ async fn config() -> Json<Value> {
         "version": "2026.6.0",
         "gitHash": option_env!("GIT_REV"),
         "server": {
-          "name": "Vaultwarden",
-          "url": "https://github.com/dani-garcia/vaultwarden"
+          "name": "vwcf",
+          "url": "https://github.com/vwcf/vwcf"
         },
         "settings": {
             "disableUserRegistration": CONFIG.is_signup_disabled(),
