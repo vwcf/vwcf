@@ -127,7 +127,7 @@ make_config! {
     /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
     password_hints_allowed: bool = true;
     /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
-    client_suppress_onboarding: bool = false;
+    client_suppress_onboarding: bool = true;
     /// Fill Assist Rules URL |> HTTPS URL for the server-wide Fill Assist rules feed base directory.
     fill_assist_rules_url:  String = "https://fillassist.bitwarden.com".to_owned();
     /// Icon service |> The predefined icon services are: bitwarden, duckduckgo, google.
@@ -404,7 +404,7 @@ mod tests {
             signups_domains_whitelist: String::new(),
             password_iterations: 100_000,
             password_hints_allowed: true,
-            client_suppress_onboarding: false,
+            client_suppress_onboarding: true,
             fill_assist_rules_url: "https://fillassist.bitwarden.com".to_owned(),
             icon_service: "bitwarden".to_owned(),
             icon_redirect_code: 302,

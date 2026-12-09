@@ -579,6 +579,8 @@ struct KeyData {
     account_keys: RotateAccountKeys,
     account_data: RotateAccountData,
     old_master_key_authentication_hash: String,
+    old_user_key_id: Option<KeyId>,
+    new_user_key_id: Option<KeyId>,
 }
 
 #[derive(Deserialize)]
@@ -599,8 +601,11 @@ struct MasterPasswordUnlockData {
     kdf_parallelism: Option<i32>,
     kdf_memory: Option<i32>,
     email: String,
+    master_password_salt: Option<String>,
     master_key_authentication_hash: String,
     master_key_encrypted_user_key: String,
+    master_password_hint: Option<String>,
+    contained_key_id: Option<KeyId>,
 }
 
 #[derive(Deserialize)]
@@ -625,13 +630,28 @@ fn validate_keydata(
     existing_folders: &[Folder],
     user: &User,
 ) -> EmptyResult {
-    if user.client_kdf_type != data.account_unlock_data.master_password_unlock_data.kdf_type
-        || user.client_kdf_iter != data.account_unlock_data.master_password_unlock_data.kdf_iterations
-        || user.client_kdf_memory != data.account_unlock_data.master_password_unlock_data.kdf_memory
-        || user.client_kdf_parallelism != data.account_unlock_data.master_password_unlock_data.kdf_parallelism
-        || user.email != data.account_unlock_data.master_password_unlock_data.email
+    let mp = &data.account_unlock_data.master_password_unlock_data;
+    let salt = mp.master_password_salt.as_ref().unwrap_or(&mp.email);
+    if user.client_kdf_type != mp.kdf_type
+        || user.client_kdf_iter != mp.kdf_iterations
+        || user.client_kdf_memory != mp.kdf_memory
+        || user.client_kdf_parallelism != mp.kdf_parallelism
+        || *salt != user.master_password_salt()
     {
         err!("Changing the kdf variant or email is not supported during key rotation");
+    }
+    if let (Some(current), Some(old)) = (&user.key_id, &data.old_user_key_id)
+        && current != old
+    {
+        err_code!(
+            "The user key being rotated is not the current user key. Sync and try again.",
+            StatusCode::CONFLICT.as_u16()
+        );
+    }
+    match (&mp.contained_key_id, &data.new_user_key_id) {
+        (None, None) => {}
+        (Some(contained), Some(new)) if contained == new => {}
+        _ => err!("Invalid user key sent in master-password unlock data."),
     }
     if user.public_key.as_ref() != Some(&data.account_keys.account_public_key) {
         err!("Changing the asymmetric keypair is not possible during key rotation")
@@ -731,9 +751,15 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         }
     }
 
+    let password_hint = clean_password_hint(data.account_unlock_data.master_password_unlock_data.master_password_hint.as_ref());
+    enforce_password_hint_setting(password_hint.as_ref())?;
+
     // Update user data and rotate device refresh tokens in the same atomic batch.
     let mut user = headers.user;
     user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
+    // The old id names a key that no longer exists, so it is replaced even when the new key has none.
+    user.key_id = data.new_user_key_id;
+    user.password_hint = password_hint;
     user.apply_password_change(
         &data.account_unlock_data.master_password_unlock_data.master_key_authentication_hash,
         Some(data.account_unlock_data.master_password_unlock_data.master_key_encrypted_user_key),

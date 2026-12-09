@@ -18,7 +18,7 @@ dashboard on every deploy.
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
 | `ICON_SERVICE` | `bitwarden` | Where website icons come from: `bitwarden`, `duckduckgo`, `google`, or a URL with `{}` in place of the domain, like `https://icons.example.com/{}.png`. |
 | `ICON_REDIRECT_CODE` | `302` | The HTTP redirect to the icon service: `301`, `302`, `307` or `308`. |
-| `CLIENT_SUPPRESS_ONBOARDING` | `false` | Hide the welcome dialogs, extension prompts and premium offers in the clients. |
+| `CLIENT_SUPPRESS_ONBOARDING` | `true` | Hide the welcome dialogs, extension prompts and premium offers in the clients. |
 | `FILL_ASSIST_RULES_URL` | `https://fillassist.bitwarden.com` | The source of autofill rules for websites. |
 | `EXPERIMENTAL_CLIENT_FEATURE_FLAGS` | | Comma-separated feature flags to enable in the clients. Only the [flags Vaultwarden supports](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/config.rs#L1497) apply. |
 | `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
