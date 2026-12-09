@@ -12,12 +12,13 @@ use crate::{
     },
     db::{DbConn, MAX_IN_PARAMS, Query, first_row, id_to_sql, placeholders, rows, sqlite},
     error::MapResult,
+    storage,
     util::LowerCase,
 };
 
-use super::{Archive, CollectionId, Favorite, FolderId, User, UserId};
+use super::{Archive, Attachment, CollectionId, Favorite, FolderId, User, UserId};
 
-// Organizations, collections and attachments are not ported yet. Every cipher here is owned
+// Organizations and collections are not ported yet. Every cipher here is owned
 // by a user, and the related upstream lookups return nothing.
 
 #[derive(Deserialize)]
@@ -100,7 +101,7 @@ impl Cipher {
 impl Cipher {
     pub async fn to_json(
         &self,
-        _host: &str,
+        host: &str,
         user_uuid: &UserId,
         cipher_sync_data: Option<&CipherSyncData>,
         sync_type: CipherSyncType,
@@ -116,21 +117,50 @@ impl Cipher {
             Cow::from(self.get_admin_collections())
         };
 
-        let user_state = if sync_type == CipherSyncType::User {
-            Some(if let Some(cipher_sync_data) = cipher_sync_data {
-                (
+        let (user_state, attachments) = if sync_type == CipherSyncType::User {
+            if let Some(cipher_sync_data) = cipher_sync_data {
+                let state = (
                     cipher_sync_data.cipher_folders.get(&self.uuid).cloned(),
                     cipher_sync_data.cipher_favorites.contains(&self.uuid),
                     cipher_sync_data.cipher_archives.get(&self.uuid).copied(),
-                )
+                );
+                let atts = cipher_sync_data
+                    .cipher_attachments
+                    .get(&self.uuid)
+                    .map_or(Cow::Borrowed(&[][..]), |a| Cow::Borrowed(a.as_slice()));
+                (Some(state), atts)
             } else {
-                self.load_user_state(user_uuid, conn).await?
-            })
+                let (folder_id, is_favorite, archived_at, atts) = self.load_user_state(user_uuid, conn).await?;
+                (Some((folder_id, is_favorite, archived_at)), Cow::Owned(atts))
+            }
         } else {
-            None
+            let atts = if let Some(cipher_sync_data) = cipher_sync_data {
+                cipher_sync_data
+                    .cipher_attachments
+                    .get(&self.uuid)
+                    .map_or(Cow::Borrowed(&[][..]), |a| Cow::Borrowed(a.as_slice()))
+            } else {
+                Cow::Owned(
+                    Attachment::find_by_cipher_query(&self.uuid, conn)
+                        .all()
+                        .await
+                        .map_res("Error loading attachments")?,
+                )
+            };
+            (None, atts)
         };
 
-        self.to_json_with_state(user_uuid, &sync_type, user_state, &collection_ids)
+        let attachments_json = if attachments.is_empty() {
+            Value::Null
+        } else {
+            let mut attachments_json_vec = Vec::with_capacity(attachments.len());
+            for attachment in attachments.iter() {
+                attachments_json_vec.push(attachment.to_json(host).await?);
+            }
+            Value::Array(attachments_json_vec)
+        };
+
+        self.to_json_with_state(user_uuid, &sync_type, user_state, &collection_ids, &attachments_json)
     }
 
     fn to_json_with_state(
@@ -139,11 +169,9 @@ impl Cipher {
         sync_type: &CipherSyncType,
         user_state: Option<(Option<FolderId>, bool, Option<NaiveDateTime>)>,
         collection_ids: &[CollectionId],
+        attachments_json: &Value,
     ) -> Result<Value, crate::Error> {
         use crate::util::{format_date, validate_and_format_date};
-
-        // Attachments are not ported yet
-        let attachments_json: Value = Value::Null;
 
         // We don't need these values at all for Organizational syncs
         // Skip any other database calls if this is the case and just return false.
@@ -705,9 +733,15 @@ impl Cipher {
         queries
     }
 
-    /// Deletes all personal ciphers (`organization_uuid IS NULL`) and folders for a user in a single atomic D1 batch.
+    /// Deletes all personal ciphers (`organization_uuid IS NULL`) and folders for a user in a single atomic D1 batch,
+    /// then removes any stored R2 attachment blobs.
     pub async fn purge_personal_vault(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        conn.batch(vec![
+        let capture_r2 = storage::is_configured();
+        let mut queries = Vec::with_capacity(9);
+        if capture_r2 {
+            queries.push(Attachment::find_keys_by_personal_user_query(user_uuid, conn));
+        }
+        queries.extend([
             conn.query(
                 "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) OR cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL)",
             )
@@ -732,14 +766,24 @@ impl Cipher {
             conn.query("DELETE FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL").bind(user_uuid),
             conn.query("DELETE FROM folders WHERE user_uuid = ?").bind(user_uuid),
             User::update_revision_query(user_uuid, conn),
-        ])
-        .await
-        .map_res("Error purging personal vault")
+        ]);
+        let results = conn.batch_results(queries).await.map_res("Error purging personal vault")?;
+        if capture_r2 {
+            let keys = Attachment::keys_from_result(&results[0])?;
+            if let Err(e) = storage::delete_keys(&keys).await {
+                warn!("Error deleting R2 attachments after vault purge: {e:?}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         // Upstream deletes the cipher's folder, collection, attachment and favorite rows first
-        let mut queries = Vec::with_capacity(6);
+        let capture_r2 = storage::is_configured();
+        let mut queries = Vec::with_capacity(8);
+        if capture_r2 {
+            queries.push(Attachment::find_keys_by_cipher_query(&self.uuid, conn));
+        }
         if let Some(ref user_uuid) = self.user_uuid {
             queries.push(User::update_revision_query(user_uuid, conn));
         }
@@ -748,9 +792,17 @@ impl Cipher {
             conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM attachments WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM favorites WHERE cipher_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM archives WHERE cipher_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM ciphers WHERE uuid = ?").bind(&self.uuid),
         ]);
-        conn.batch(queries).await.map_res("Error deleting cipher")
+        let results = conn.batch_results(queries).await.map_res("Error deleting cipher")?;
+        if capture_r2 {
+            let keys = Attachment::keys_from_result(&results[0])?;
+            if let Err(e) = storage::delete_keys(&keys).await {
+                warn!("Error deleting R2 attachments for cipher {}: {e:?}", self.uuid);
+            }
+        }
+        Ok(())
     }
 
     pub fn move_to_folder_queries<'a>(
@@ -861,7 +913,17 @@ impl Cipher {
         if cipher_uuids.is_empty() {
             return Ok(());
         }
-        let mut queries = vec![User::update_revision_query(user_uuid, conn)];
+        let capture_r2 = storage::is_configured();
+        let mut queries = Vec::new();
+        let key_query_count = if capture_r2 {
+            let key_queries = Attachment::find_keys_by_ciphers_queries(cipher_uuids, conn);
+            let count = key_queries.len();
+            queries.extend(key_queries);
+            count
+        } else {
+            0
+        };
+        queries.push(User::update_revision_query(user_uuid, conn));
         for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
             let ph = placeholders(chunk.len());
             for sql in [
@@ -869,6 +931,7 @@ impl Cipher {
                 format!("DELETE FROM ciphers_collections WHERE cipher_uuid IN ({ph})"),
                 format!("DELETE FROM attachments WHERE cipher_uuid IN ({ph})"),
                 format!("DELETE FROM favorites WHERE cipher_uuid IN ({ph})"),
+                format!("DELETE FROM archives WHERE cipher_uuid IN ({ph})"),
                 format!("DELETE FROM ciphers WHERE uuid IN ({ph})"),
             ] {
                 let mut q = conn.query(sql);
@@ -878,7 +941,17 @@ impl Cipher {
                 queries.push(q);
             }
         }
-        conn.batch(queries).await.map_res("Error deleting ciphers")
+        let results = conn.batch_results(queries).await.map_res("Error deleting ciphers")?;
+        if capture_r2 {
+            let mut keys = Vec::new();
+            for res in &results[..key_query_count] {
+                keys.extend(Attachment::keys_from_result(res)?);
+            }
+            if let Err(e) = storage::delete_keys(&keys).await {
+                warn!("Error deleting R2 attachments after bulk cipher delete: {e:?}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn restore_many(
@@ -986,12 +1059,12 @@ impl Cipher {
         Archive::delete_by_cipher(user_uuid, &self.uuid, conn).await
     }
 
-    /// Loads per-user folder, favorite, and archive state for a single cipher in one D1 round trip.
+    /// Loads per-user folder, favorite, archive, and attachment state for a single cipher in one D1 round trip.
     async fn load_user_state(
         &self,
         user_uuid: &UserId,
         conn: &DbConn,
-    ) -> ApiResult<(Option<FolderId>, bool, Option<NaiveDateTime>)> {
+    ) -> ApiResult<(Option<FolderId>, bool, Option<NaiveDateTime>, Vec<Attachment>)> {
         #[derive(Deserialize)]
         struct FolderRow {
             folder_uuid: FolderId,
@@ -1019,6 +1092,7 @@ impl Cipher {
                 conn.query("SELECT archived_at FROM archives WHERE cipher_uuid = ? AND user_uuid = ?")
                     .bind(&self.uuid)
                     .bind(user_uuid),
+                Attachment::find_by_cipher_query(&self.uuid, conn),
             ])
             .await
             .map_res("Error loading cipher state")?;
@@ -1026,7 +1100,8 @@ impl Cipher {
         let folder_id = first_row::<FolderRow>(&results[0])?.map(|r| r.folder_uuid);
         let is_favorite = first_row::<FavRow>(&results[1])?.is_some();
         let archived_at = first_row::<ArchRow>(&results[2])?.map(|r| r.archived_at);
-        Ok((folder_id, is_favorite, archived_at))
+        let attachments = rows::<Attachment>(&results[3])?;
+        Ok((folder_id, is_favorite, archived_at, attachments))
     }
 
     pub async fn find_by_uuid(uuid: &CipherId, conn: &DbConn) -> Option<Self> {
@@ -1162,6 +1237,7 @@ mod tests {
                 &CipherSyncType::User,
                 Some((Some(FolderId::from("folder-1".to_owned())), true, Some(dt))),
                 &[],
+                &Value::Null,
             )
             .unwrap();
 

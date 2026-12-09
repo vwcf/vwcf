@@ -15,6 +15,9 @@ dashboard on every deploy.
 | `SIGNUPS_ALLOWED` | `true` | Whether anyone can create an account. Set it to `false` once you have created yours. |
 | `SIGNUPS_DOMAINS_WHITELIST` | | Comma-separated email domains, like `example.com,example.org`. When set, only addresses from these domains can create an account, even when `SIGNUPS_ALLOWED` is `false`. |
 | `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
+| `SENDS_ALLOWED` | `true` | Whether users can create or edit Bitwarden Sends. Existing Sends can still be deleted. |
+| `USER_ATTACHMENT_LIMIT` | | Max kilobytes of attachment storage per user. Set to `0` to disable attachments. |
+| `USER_SEND_LIMIT` | | Max kilobytes of file Send storage per user. Set to `0` to disable file Sends. |
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
 | `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub`). |
 | `PUSH_ENABLED` | `false` | Enable mobile push notifications through Bitwarden's push relay. Requires `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from [bitwarden.com/host](https://bitwarden.com/host/) (or [bitwarden.eu/host](https://bitwarden.eu/host/)). |
@@ -28,9 +31,23 @@ dashboard on every deploy.
 | `EXPERIMENTAL_CLIENT_FEATURE_FLAGS` | | Comma-separated feature flags to enable in the clients. Only the [flags Vaultwarden supports](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/config.rs#L1497) apply. |
 | `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
 
-`SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `ICON_SERVICE`, and `PASSWORD_HINTS_ALLOWED`
-also change the web vault's static CSS or headers. For that part, set them in `wrangler.jsonc`
-and deploy.
+`SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `ICON_SERVICE`, `PASSWORD_HINTS_ALLOWED`,
+and `SENDS_ALLOWED` also change the web vault's static CSS or headers. For that part, set them
+in `wrangler.jsonc` and deploy.
+
+## File storage (R2)
+
+Text Sends are stored in D1 and work without extra setup. File attachments and file Sends store
+encrypted blobs in Cloudflare R2:
+
+1. Enable **R2 Object Storage** in the Cloudflare dashboard (includes a 10 GB/month free tier;
+   Cloudflare requires a payment method on file to activate R2).
+2. Uncomment the `r2_buckets` section in `wrangler.jsonc` (binding `STORAGE`, bucket `vwcf`) and
+   run `pnpm run deploy`. Keep `r2_buckets` in `wrangler.jsonc` so subsequent deploys preserve the
+   binding.
+
+Cloudflare Workers Free limits single HTTP request bodies to 100 MiB. Expired Sends past their
+deletion date are purged automatically every hour by the Worker's cron trigger.
 
 ## Secrets
 

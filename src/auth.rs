@@ -3,6 +3,9 @@
 // Tokens are RS256 like upstream. The key is the `RSA_KEY` secret, the contents of a
 // Vaultwarden `rsa_key.pem`. Tokens are signed with WebCrypto, which runs natively, and
 // verified with jsonwebtoken, like upstream.
+mod send;
+pub use send::{SendHeaders, SendTokens};
+
 use std::{
     future::Future,
     net::IpAddr,
@@ -25,7 +28,9 @@ use crate::{
     api::ApiResult,
     db::{
         DbConn, first_row,
-        models::{Device, DeviceId, DeviceType, User, UserId, UserStampException},
+        models::{
+            AttachmentId, CipherId, Device, DeviceId, DeviceType, SendFileId, SendId, User, UserId, UserStampException,
+        },
     },
     error::Error,
     util::header_str,
@@ -45,6 +50,9 @@ pub static DEFAULT_ACCESS_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeD
 const JWT_HEADER: &str = r#"{"typ":"JWT","alg":"RS256"}"#;
 
 pub static JWT_LOGIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|login", CONFIG.domain_origin()));
+pub(crate) static JWT_SEND_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|send", CONFIG.domain_origin()));
+static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
+    LazyLock::new(|| format!("{}|file_download", CONFIG.domain_origin()));
 static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
 
@@ -176,6 +184,14 @@ pub fn decode_login(token: &str) -> Result<LoginJwtClaims, Error> {
     decode_jwt(token, JWT_LOGIN_ISSUER.to_string())
 }
 
+pub fn decode_send(token: &str) -> Result<BasicJwtClaims, Error> {
+    decode_jwt(token, JWT_SEND_ISSUER.to_string())
+}
+
+pub fn decode_file_download(token: &str) -> Result<FileDownloadClaims, Error> {
+    decode_jwt(token, JWT_FILE_DOWNLOAD_ISSUER.to_string())
+}
+
 pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyClaims, Error> {
     decode_jwt(token, JWT_REGISTER_VERIFY_ISSUER.to_string())
 }
@@ -274,6 +290,63 @@ impl LoginJwtClaims {
 
     pub fn expires_in(&self) -> i64 {
         self.exp - Utc::now().timestamp()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FileDownloadClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: CipherId,
+
+    pub file_id: AttachmentId,
+}
+
+pub fn generate_file_download_claims(cipher_id: CipherId, file_id: AttachmentId) -> FileDownloadClaims {
+    let time_now = Utc::now();
+    FileDownloadClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + TimeDelta::try_minutes(1).unwrap()).timestamp(),
+        iss: JWT_FILE_DOWNLOAD_ISSUER.to_string(),
+        sub: cipher_id,
+        file_id,
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BasicJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+}
+
+impl BasicJwtClaims {
+    pub fn expires_in(&self) -> i64 {
+        self.exp - Utc::now().timestamp()
+    }
+
+    pub async fn token(&self) -> String {
+        encode_jwt(&self).await
+    }
+}
+
+pub fn generate_send_claims(send_id: &SendId, file_id: &SendFileId) -> BasicJwtClaims {
+    let time_now = Utc::now();
+    BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: (time_now + TimeDelta::try_minutes(2).unwrap()).timestamp(),
+        iss: JWT_SEND_ISSUER.to_string(),
+        sub: format!("{send_id}/{file_id}"),
     }
 }
 

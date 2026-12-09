@@ -132,6 +132,16 @@ impl ToSql for i32 {
     }
 }
 
+impl ToSql for i64 {
+    fn to_sql(&self) -> JsValue {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "SQLite integer sizes here are well within f64's 2^53 exact range"
+        )]
+        JsValue::from_f64(*self as f64)
+    }
+}
+
 impl ToSql for bool {
     fn to_sql(&self) -> JsValue {
         JsValue::from_f64(if *self {
@@ -215,5 +225,10 @@ pub mod sqlite {
     /// Booleans are stored as 0 and 1.
     pub fn bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
         Ok(i64::deserialize(deserializer)? != 0)
+    }
+
+    /// Optional booleans are stored as NULL, 0, or 1.
+    pub fn opt_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+        Ok(Option::<i64>::deserialize(deserializer)?.map(|v| v != 0))
     }
 }

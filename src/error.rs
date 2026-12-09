@@ -165,6 +165,12 @@ impl Error {
         self.silent = true;
         self
     }
+
+    #[must_use]
+    pub const fn with_silent(mut self, silent: bool) -> Self {
+        self.silent = silent;
+        self
+    }
 }
 
 pub trait MapResult<S> {

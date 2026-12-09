@@ -4,31 +4,35 @@ use axum::{
     Router,
     extract::Query,
     http::StatusCode,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use chrono::{NaiveDateTime, Utc};
 use serde_json::Value;
+use worker::send::SendFuture;
 
 use crate::{
     CONFIG,
     api::{
-        self, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{folders::FolderData, log_event},
+        self, ApiResult, EmptyResult, Json, JsonResult, Multipart, Notify, PasswordOrOtpData, UpdateType,
+        core::{SIZE_525_MB, folders::FolderData, log_event},
     },
     auth::{ClientVersion, Headers},
+    crypto,
     db::{
         DbConn,
         models::{
-            Archive, ArchiveRow, ArchiveUpdate, Cipher, CipherId, CollectionId, EventType, Favorite, FavoriteCipherRow,
-            Folder, FolderCipher, FolderId, KeyId, RepromptType, TwoFactor, User, UserId,
+            Archive, ArchiveRow, ArchiveUpdate, Attachment, AttachmentId, Cipher, CipherId, CollectionId, EventType,
+            Favorite, FavoriteCipherRow, Folder, FolderCipher, FolderId, KeyId, RepromptType, Send as DbSend,
+            TwoFactor, User, UserId,
         },
         rows,
     },
     error::MapResult,
-    util::deser_opt_nonempty_str,
+    storage::{self, StagedUpload},
+    util::{NumberOrString, deser_opt_nonempty_str},
 };
 
-// Organizations, collections, attachments and sends are not ported yet.
+// Organizations and collections are not ported yet.
 pub fn routes() -> Router {
     Router::new()
         .route("/sync", get(sync))
@@ -48,6 +52,17 @@ pub fn routes() -> Router {
         .route("/ciphers/{cipher_id}/restore", put(restore_cipher_put))
         .route("/ciphers/{cipher_id}/archive", put(archive_cipher_put))
         .route("/ciphers/{cipher_id}/unarchive", put(unarchive_cipher_put))
+        .route("/ciphers/{cipher_id}/attachment/v2", post(post_attachment_v2))
+        .route(
+            "/ciphers/{cipher_id}/attachment/{attachment_id}",
+            get(get_attachment).post(post_attachment_v2_data).delete(delete_attachment),
+        )
+        .route("/ciphers/{cipher_id}/attachment", post(post_attachment))
+        .route("/ciphers/{cipher_id}/attachment-admin", post(post_attachment_admin))
+        .route("/ciphers/{cipher_id}/attachment/{attachment_id}/share", post(post_attachment_share))
+        .route("/ciphers/{cipher_id}/attachment/{attachment_id}/delete", post(delete_attachment_post))
+        .route("/ciphers/{cipher_id}/attachment/{attachment_id}/delete-admin", post(delete_attachment_post_admin))
+        .route("/ciphers/{cipher_id}/attachment/{attachment_id}/admin", delete(delete_attachment_admin))
 }
 
 #[derive(Deserialize, Default)]
@@ -72,6 +87,8 @@ async fn sync(
             FolderCipher::find_by_user_query(&headers.user.uuid, &conn),
             Favorite::get_all_cipher_uuid_by_user_query(&headers.user.uuid, &conn),
             Archive::find_by_user_query(&headers.user.uuid, &conn),
+            Attachment::find_all_by_user_query(&headers.user.uuid, &conn),
+            DbSend::find_by_user_query(&headers.user.uuid, &conn),
         ])
         .await
         .map_res("Error syncing vault")?;
@@ -97,6 +114,7 @@ async fn sync(
         rows::<FolderCipher>(&results[3])?,
         rows::<FavoriteCipherRow>(&results[4])?,
         rows::<ArchiveRow>(&results[5])?,
+        rows::<Attachment>(&results[6])?,
     );
 
     // Lets generate the ciphers_json using all the gathered info
@@ -107,12 +125,12 @@ async fn sync(
         );
     }
 
-    // Collections, sends and organization policies are not ported yet
+    // Collections and organization policies are not ported yet
     let collections_json: Vec<Value> = Vec::new();
 
     let folders_json: Vec<Value> = rows::<Folder>(&results[2])?.iter().map(Folder::to_json).collect();
 
-    let sends_json: Vec<Value> = Vec::new();
+    let sends_json: Vec<Value> = rows::<DbSend>(&results[7])?.iter().map(DbSend::to_json).collect();
 
     let policies_json: Vec<Value> = Vec::new();
 
@@ -170,6 +188,7 @@ async fn get_ciphers(headers: Headers, conn: DbConn) -> JsonResult {
             FolderCipher::find_by_user_query(&headers.user.uuid, &conn),
             Favorite::get_all_cipher_uuid_by_user_query(&headers.user.uuid, &conn),
             Archive::find_by_user_query(&headers.user.uuid, &conn),
+            Attachment::find_all_by_user_query(&headers.user.uuid, &conn),
         ])
         .await
         .map_res("Error loading ciphers")?;
@@ -179,6 +198,7 @@ async fn get_ciphers(headers: Headers, conn: DbConn) -> JsonResult {
         rows::<FolderCipher>(&results[1])?,
         rows::<FavoriteCipherRow>(&results[2])?,
         rows::<ArchiveRow>(&results[3])?,
+        rows::<Attachment>(&results[4])?,
     );
 
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
@@ -262,6 +282,12 @@ pub struct CipherData {
 
     pub password_history: Option<Value>,
 
+    // These are used during key rotation
+    // 'Attachments' is unused, contains map of {id: filename}
+    #[allow(dead_code, reason = "Part of upstream CipherData schema")]
+    attachments: Option<Value>,
+    pub attachments2: Option<HashMap<AttachmentId, Attachments2Data>>,
+
     // The revision datetime (in ISO 8601 format) of the client's local copy
     // of the cipher. This is used to prevent a client from updating a cipher
     // when it doesn't have the latest version, as that can result in data
@@ -278,6 +304,13 @@ pub struct PartialCipherData {
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
     folder_id: Option<FolderId>,
     favorite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachments2Data {
+    pub file_name: String,
+    pub key: String,
 }
 
 /// Called when creating a new org-owned cipher, or cloning a cipher (whether
@@ -343,6 +376,7 @@ pub(crate) struct CipherUserState {
     pub favorite: Option<bool>,
     pub archive: ArchiveUpdate,
     pub transfer_cipher: bool,
+    pub attachments2: Option<HashMap<AttachmentId, Attachments2Data>>,
 }
 
 /// Validates and applies `CipherData` fields to `cipher` in memory without executing DB writes.
@@ -457,6 +491,7 @@ pub(crate) fn apply_cipher_data(
         favorite: data.favorite,
         archive,
         transfer_cipher,
+        attachments2: data.attachments2,
     })
 }
 
@@ -477,9 +512,46 @@ pub async fn update_cipher_from_data(
 
     let state = apply_cipher_data(cipher, data, &headers.user.uuid, ut != UpdateType::None, None)?;
 
-    cipher
-        .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archive, conn)
-        .await?;
+    // Modify attachments name and keys when rotating, batched atomically with the cipher update.
+    let mut updated_attachments = Vec::new();
+    if let Some(attachments) = state.attachments2
+        && !attachments.is_empty()
+    {
+        let mut cipher_atts: HashMap<String, Attachment> = Attachment::find_by_cipher(&cipher.uuid, conn)
+            .await?
+            .into_iter()
+            .map(|a| (a.id.to_lowercase(), a))
+            .collect();
+        for (id, attachment) in attachments {
+            let Some(mut saved_att) = cipher_atts.remove(&id.to_lowercase()) else {
+                // Warn and continue here: missing attachments mean removed on another client, or
+                // stale attachment metadata carried over when cloning a cipher.
+                warn!("Attachment {} doesn't exist on cipher", id.escape_debug());
+                continue;
+            };
+            saved_att.akey = Some(attachment.key);
+            saved_att.file_name = attachment.file_name;
+            updated_attachments.push(saved_att);
+        }
+    }
+
+    if updated_attachments.is_empty() {
+        cipher
+            .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archive, conn)
+            .await?;
+    } else {
+        let mut queries = Vec::with_capacity(6 + updated_attachments.len());
+        queries.push(User::update_revision_query(&headers.user.uuid, conn));
+        queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, conn));
+        queries.extend(cipher.save_with_user_state_queries(
+            &headers.user.uuid,
+            state.folder_id.as_ref(),
+            state.favorite,
+            state.archive,
+            conn,
+        ));
+        conn.batch(queries).await.map_res("Error saving cipher")?;
+    }
 
     if ut != UpdateType::None {
         // Only log events for organizational ciphers
@@ -746,6 +818,597 @@ async fn share_cipher_by_uuid(
     update_cipher_from_data(&mut cipher, data.cipher, headers, Some(shared_to_collections), conn, nt, ut).await?;
 
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
+}
+
+/// v2 API for downloading an attachment. This just redirects the client to
+/// the actual location of an attachment.
+#[worker::send]
+async fn get_attachment(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not accessible")
+    }
+
+    match Attachment::find_by_id(&attachment_id, &conn).await {
+        Some(attachment) if cipher_id == attachment.cipher_uuid => Ok(Json(attachment.to_json(&headers.host).await?)),
+        Some(_) => err!("Attachment doesn't belong to cipher"),
+        None => err!("Attachment doesn't exist"),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttachmentRequestData {
+    key: String,
+    file_name: String,
+    file_size: NumberOrString,
+    admin_request: Option<bool>, // true when attaching from an org vault view
+}
+
+enum FileUploadType {
+    Direct = 0,
+}
+
+/// Returns the configured user attachment limit in bytes (or `None` when unlimited).
+fn attachment_max_bytes(cipher: &Cipher) -> ApiResult<Option<i64>> {
+    if cipher.organization_uuid.is_some() {
+        return Ok(None);
+    }
+    if cipher.user_uuid.is_some() {
+        let Some(limit_kb) = CONFIG.user_attachment_limit() else {
+            return Ok(None);
+        };
+        if limit_kb == 0 {
+            err!("Attachments are disabled")
+        }
+        let Some(limit_bytes) = limit_kb.checked_mul(1024) else {
+            err!("Attachment size overflow");
+        };
+        Ok(Some(limit_bytes))
+    } else {
+        err!("Cipher is neither owned by a user nor an organization");
+    }
+}
+
+/// Remaining attachment storage in bytes for the cipher's owner, `None` when unlimited.
+/// `size_adjust` credits a v2 or replaced attachment whose record currently counts as used.
+async fn attachment_size_limit(cipher: &Cipher, size_adjust: i64, conn: &DbConn) -> ApiResult<Option<i64>> {
+    let Some(limit_bytes) = attachment_max_bytes(cipher)? else {
+        return Ok(None);
+    };
+    let Some(ref user_id) = cipher.user_uuid else {
+        return Ok(None);
+    };
+    let already_used = Attachment::size_by_user(user_id, conn).await?;
+
+    let Some(left) = limit_bytes.checked_sub(already_used).and_then(|l| l.checked_add(size_adjust)) else {
+        err!("Attachment size overflow");
+    };
+
+    if left <= 0 {
+        err!("Attachment storage limit reached! Delete some attachments to free up space")
+    }
+
+    Ok(Some(left))
+}
+
+/// v2 API for creating an attachment associated with a cipher.
+#[worker::send]
+async fn post_attachment_v2(
+    cipher_id: CipherId,
+    data: Json<AttachmentRequestData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    // Fail before creating a DB record when the optional R2 bucket isn't bound
+    storage::require_configured()?;
+
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not write accessible")
+    }
+
+    let data: AttachmentRequestData = data.into_inner();
+    let file_size = data.file_size.into_i64()?;
+
+    if file_size < 0 {
+        err!("Attachment size can't be negative")
+    }
+    if file_size > SIZE_525_MB {
+        err!("Max file size is 525 MB.")
+    }
+
+    let max_bytes = attachment_max_bytes(&cipher)?;
+    if let Some(limit) = max_bytes
+        && file_size > limit
+    {
+        err!("Attachment storage limit exceeded with this file");
+    }
+
+    let attachment_id = crypto::generate_attachment_id();
+    let attachment =
+        Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
+    if !attachment.insert_for_user(&headers.user.uuid, max_bytes, None, &conn).await? {
+        if max_bytes.is_some() {
+            // Re-check remaining space to distinguish a completely full quota from a file too large.
+            attachment_size_limit(&cipher, 0, &conn).await?;
+            err!("Attachment storage limit exceeded with this file");
+        }
+        err!("Cipher doesn't exist");
+    }
+    notify_attachment_created(&cipher, &headers, &conn, &nt).await;
+
+    let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
+    let response_key = match data.admin_request {
+        Some(true) => "cipherMiniResponse",
+        _ => "cipherResponse",
+    };
+
+    Ok(Json(json!({ // AttachmentUploadDataResponseModel
+        "object": "attachment-fileUpload",
+        "attachmentId": attachment_id,
+        "url": url,
+        "fileUploadType": FileUploadType::Direct as i32,
+        response_key: cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?,
+    })))
+}
+
+/// Saves the data content of an attachment to R2. Shared between the v2, legacy, and share APIs.
+/// For v2 uploads, any failure cleans up an un-uploaded DB row, bumps the user revision, and
+/// notifies clients — without deleting an already-committed R2 object from a concurrent request.
+async fn save_attachment(
+    mut attachment: Option<Attachment>,
+    replace_attachment: Option<Attachment>,
+    cipher: Cipher,
+    multipart: Multipart,
+    headers: &Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> Result<(Cipher, DbConn), crate::error::Error> {
+    if let Err(e) =
+        save_attachment_data(attachment.as_mut(), replace_attachment.as_ref(), &cipher, multipart, headers, &conn, &nt)
+            .await
+    {
+        if let Some(ref att) = attachment {
+            // Only remove the v2 row if no committed R2 blob exists (protects a concurrent upload
+            // that succeeded while this duplicate request failed).
+            let blob_exists = match storage::bucket() {
+                Ok(bucket) => storage::exists(&bucket, &att.storage_key()).await.unwrap_or(true),
+                Err(_) => false,
+            };
+            if !blob_exists {
+                let mut queries = Vec::with_capacity(2);
+                queries.push(att.delete_query(&conn));
+                if let Some(ref user_uuid) = cipher.user_uuid {
+                    queries.push(User::update_revision_query(user_uuid, &conn));
+                }
+                conn.batch(queries).await.ok();
+                nt.send_cipher_update(
+                    UpdateType::SyncCipherUpdate,
+                    &cipher,
+                    &cipher.user_uuids(),
+                    &headers.device,
+                    None,
+                    &conn,
+                )
+                .await;
+            }
+        }
+        return Err(e);
+    }
+
+    Ok((cipher, conn))
+}
+
+async fn save_attachment_data(
+    mut attachment: Option<&mut Attachment>,
+    replace_attachment: Option<&Attachment>,
+    cipher: &Cipher,
+    multipart: Multipart,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+) -> EmptyResult {
+    let bucket = storage::bucket()?;
+
+    // In the v2 API, the attachment record has already been created; in share/replace, the old
+    // attachment will be removed atomically once the replacement succeeds.
+    let size_adjust =
+        attachment.as_ref().map_or_else(|| replace_attachment.map_or(0, |a| a.file_size), |a| a.file_size);
+
+    let max_bytes = attachment_max_bytes(cipher)?;
+    let size_limit = attachment_size_limit(cipher, size_adjust, conn).await?;
+
+    let file_id = attachment.as_ref().map_or_else(crypto::generate_attachment_id, |a| a.id.clone());
+
+    // Upstream allows +/- 1 MiB deviation from the size declared in v2.
+    let v2_bounds = if let Some(ref att) = attachment {
+        const LEEWAY: i64 = 1024 * 1024;
+        let Some(max_size) = att.file_size.checked_add(LEEWAY) else {
+            err!("Invalid attachment size max")
+        };
+        let Some(min_size) = att.file_size.checked_sub(LEEWAY) else {
+            err!("Invalid attachment size min")
+        };
+        Some((min_size, max_size))
+    } else {
+        None
+    };
+
+    let effective_max_i64 = match (v2_bounds, size_limit) {
+        (Some((_, max_leeway)), Some(limit)) => max_leeway.min(limit).min(SIZE_525_MB),
+        (Some((_, max_leeway)), None) => max_leeway.min(SIZE_525_MB),
+        (None, Some(limit)) => limit.min(SIZE_525_MB),
+        (None, None) => SIZE_525_MB,
+    };
+    let effective_max = u64::try_from(effective_max_i64.max(0)).unwrap_or(0);
+
+    let mut multipart = multipart.into_stream(&["key", "data"], effective_max);
+    let key = storage::attachment_key(&cipher.uuid, &file_id);
+    let mut legacy_key: Option<String> = None;
+    let mut encrypted_filename: Option<String> = None;
+    let mut staged: Option<StagedUpload> = None;
+
+    while let Some(mut field) = match multipart.next_field().await {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(prev) = staged {
+                prev.abort().await;
+            }
+            return Err(e);
+        }
+    } {
+        match field.name() {
+            Some("key") => match SendFuture::new(field.text()).await {
+                Ok(text) => legacy_key = Some(text),
+                Err(e) => {
+                    if let Some(prev) = staged {
+                        prev.abort().await;
+                    }
+                    err!("Error reading attachment key", e.to_string());
+                }
+            },
+            Some("data") => {
+                if let Some(prev) = staged {
+                    prev.abort().await;
+                    err!("Multiple file fields provided");
+                }
+                encrypted_filename = field.file_name().map(str::to_owned);
+                if attachment.is_none() && encrypted_filename.is_none() {
+                    err!("No filename provided");
+                }
+                let upload = if attachment.is_some() {
+                    StagedUpload::new_create_only(bucket.clone(), key.clone(), effective_max)
+                } else {
+                    StagedUpload::new(bucket.clone(), key.clone(), effective_max)
+                };
+                if let Some(done) = storage::stream_multipart_field(&mut field, upload).await? {
+                    staged = Some(done);
+                } else {
+                    if let Some(limit) = size_limit
+                        && effective_max_i64 == limit
+                    {
+                        err!("Attachment storage limit exceeded with this file");
+                    }
+                    if let Some((min_size, max_size)) = v2_bounds
+                        && effective_max_i64 == max_size
+                    {
+                        err!(format!(
+                            "Attachment size mismatch (expected within [{min_size}, {max_size}], exceeded limit)"
+                        ));
+                    }
+                    err!("Max file size is 525 MB.");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(staged) = staged else {
+        err!("No attachment data provided")
+    };
+
+    let Ok(size) = i64::try_from(staged.total_bytes()) else {
+        staged.abort().await;
+        err!("Attachment data size overflow");
+    };
+
+    if let Some((min_size, max_size)) = v2_bounds
+        && !(min_size <= size && size <= max_size)
+    {
+        staged.abort().await;
+        err!(format!("Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"));
+    }
+
+    if attachment.is_none() && legacy_key.is_none() {
+        staged.abort().await;
+        err!("No attachment key provided")
+    }
+
+    staged.finish().await?;
+
+    if let Some(att) = &mut attachment {
+        let size_changed = size != att.file_size;
+        match att.confirm_v2_upload(cipher.user_uuid.as_ref(), size, max_bytes, conn).await {
+            Ok(true) => {
+                if size_changed {
+                    nt.send_cipher_update(
+                        UpdateType::SyncCipherUpdate,
+                        cipher,
+                        &cipher.user_uuids(),
+                        &headers.device,
+                        None,
+                        conn,
+                    )
+                    .await;
+                }
+            }
+            Ok(false) => {
+                storage::delete_key(&key).await.ok();
+                if size_changed && max_bytes.is_some() {
+                    err!("Attachment storage limit exceeded with this file");
+                }
+                err!("Attachment doesn't exist");
+            }
+            Err(e) => {
+                storage::delete_key(&key).await.ok();
+                return Err(e);
+            }
+        }
+    } else {
+        let new_att =
+            Attachment::new(file_id.clone(), cipher.uuid.clone(), encrypted_filename.unwrap(), size, legacy_key);
+        let replace_id = replace_attachment.map(|a| &a.id);
+        match new_att.insert_for_user(&headers.user.uuid, max_bytes, replace_id, conn).await {
+            Ok(true) => {}
+            Ok(false) => {
+                storage::delete_key(&key).await.ok();
+                if max_bytes.is_some() {
+                    err!("Attachment storage limit exceeded with this file");
+                }
+                err!("Cipher doesn't exist");
+            }
+            Err(e) => {
+                storage::delete_key(&key).await.ok();
+                return Err(e);
+            }
+        }
+        if let Some(old_att) = replace_attachment
+            && let Err(e) = storage::delete_key(&old_att.storage_key()).await
+        {
+            warn!("Error deleting replaced R2 attachment '{}': {e:?}", old_att.storage_key());
+        }
+        notify_attachment_created(cipher, headers, conn, nt).await;
+    }
+
+    Ok(())
+}
+
+/// Sends the cipher update to the clients and logs the attachment event.
+async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &DbConn, nt: &Notify) {
+    nt.send_cipher_update(UpdateType::SyncCipherUpdate, cipher, &cipher.user_uuids(), &headers.device, None, conn)
+        .await;
+
+    if let Some(org_id) = &cipher.organization_uuid {
+        log_event(
+            EventType::CipherAttachmentCreated,
+            &cipher.uuid,
+            org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            conn,
+        )
+        .await;
+    }
+}
+
+/// v2 API for uploading the actual data content of an attachment.
+#[worker::send]
+async fn post_attachment_v2_data(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    multipart: Multipart,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    let bucket = storage::bucket()?;
+
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not write accessible")
+    }
+
+    let attachment = match Attachment::find_by_id(&attachment_id, &conn).await {
+        Some(attachment) if cipher_id == attachment.cipher_uuid => attachment,
+        Some(_) => err!("Attachment doesn't belong to cipher"),
+        None => err!("Attachment doesn't exist"),
+    };
+
+    // Guard against duplicate uploads/retries so an already-uploaded attachment is never deleted on error.
+    if storage::exists(&bucket, &attachment.storage_key()).await? {
+        err!("Attachment data already exists");
+    }
+
+    save_attachment(Some(attachment), None, cipher, multipart, &headers, conn, nt).await?;
+
+    Ok(())
+}
+
+/// Legacy API for creating an attachment associated with a cipher.
+#[worker::send]
+async fn post_attachment(
+    cipher_id: CipherId,
+    headers: Headers,
+    multipart: Multipart,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher is not write accessible")
+    }
+
+    let (cipher, conn) = save_attachment(None, None, cipher, multipart, &headers, conn, nt).await?;
+    let cipher_json = cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?;
+    Ok(Json(cipher_json))
+}
+
+#[worker::send]
+async fn post_attachment_admin(
+    cipher_id: CipherId,
+    headers: Headers,
+    multipart: Multipart,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    post_attachment(cipher_id, headers, multipart, conn, nt).await
+}
+
+#[worker::send]
+async fn post_attachment_share(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    multipart: Multipart,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    storage::require_configured()?;
+
+    let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
+        err!("Cipher doesn't exist")
+    };
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher cannot be deleted by user")
+    }
+
+    let Some(old_attachment) = Attachment::find_by_id(&attachment_id, &conn).await else {
+        err!("Attachment doesn't exist")
+    };
+    if old_attachment.cipher_uuid != cipher_id {
+        err!("Attachment from other cipher")
+    }
+
+    // Upload and validate the replacement before removing the existing attachment so a failed
+    // replacement request leaves the original attachment intact.
+    let (cipher, conn) = save_attachment(None, Some(old_attachment), cipher, multipart, &headers, conn, nt).await?;
+    let cipher_json = cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?;
+    Ok(Json(cipher_json))
+}
+
+#[worker::send]
+async fn delete_attachment_post_admin(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    delete_attachment(cipher_id, attachment_id, headers, conn, nt).await
+}
+
+#[worker::send]
+async fn delete_attachment_post(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    delete_attachment(cipher_id, attachment_id, headers, conn, nt).await
+}
+
+#[worker::send]
+async fn delete_attachment(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await
+}
+
+#[worker::send]
+async fn delete_attachment_admin(
+    cipher_id: CipherId,
+    attachment_id: AttachmentId,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify,
+) -> JsonResult {
+    delete_cipher_attachment_by_id(&cipher_id, &attachment_id, &headers, &conn, &nt).await
+}
+
+async fn delete_cipher_attachment_by_id(
+    cipher_id: &CipherId,
+    attachment_id: &AttachmentId,
+    headers: &Headers,
+    conn: &DbConn,
+    nt: &Notify,
+) -> JsonResult {
+    let Some(cipher) = Cipher::find_by_uuid(cipher_id, conn).await else {
+        err!("Cipher doesn't exist")
+    };
+
+    if !cipher.is_write_accessible_to_user(&headers.user.uuid) {
+        err!("Cipher cannot be deleted by user")
+    }
+
+    let Some(attachment) = Attachment::find_by_id(attachment_id, conn).await else {
+        err!("Attachment doesn't exist")
+    };
+
+    if &attachment.cipher_uuid != cipher_id {
+        err!("Attachment from other cipher")
+    }
+
+    let mut queries = Vec::with_capacity(2);
+    queries.push(attachment.delete_query(conn));
+    if let Some(ref user_uuid) = cipher.user_uuid {
+        queries.push(User::update_revision_query(user_uuid, conn));
+    }
+    conn.batch(queries).await.map_res("Error deleting attachment")?;
+    if let Err(e) = storage::delete_key(&attachment.storage_key()).await {
+        warn!("Error deleting R2 attachment '{}': {e:?}", attachment.storage_key());
+    }
+
+    nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)
+        .await;
+
+    if let Some(ref org_id) = cipher.organization_uuid {
+        log_event(
+            EventType::CipherAttachmentDeleted,
+            &cipher.uuid,
+            org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            conn,
+        )
+        .await;
+    }
+
+    let cipher_json = cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?;
+    Ok(Json(json!({ "cipher": cipher_json })))
 }
 
 #[worker::send]
@@ -1281,6 +1944,7 @@ pub struct CipherSyncData {
     pub cipher_favorites: HashSet<CipherId>,
     pub cipher_collections: HashMap<CipherId, Vec<CollectionId>>,
     pub cipher_archives: HashMap<CipherId, NaiveDateTime>,
+    pub cipher_attachments: HashMap<CipherId, Vec<Attachment>>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -1289,25 +1953,36 @@ pub enum CipherSyncType {
 }
 
 impl CipherSyncData {
-    pub fn from_rows(folders: Vec<FolderCipher>, favorites: Vec<FavoriteCipherRow>, archives: Vec<ArchiveRow>) -> Self {
+    pub fn from_rows(
+        folders: Vec<FolderCipher>,
+        favorites: Vec<FavoriteCipherRow>,
+        archives: Vec<ArchiveRow>,
+        attachments: Vec<Attachment>,
+    ) -> Self {
+        let mut cipher_attachments: HashMap<CipherId, Vec<Attachment>> = HashMap::new();
+        for att in attachments {
+            cipher_attachments.entry(att.cipher_uuid.clone()).or_default().push(att);
+        }
         Self {
             cipher_folders: folders.into_iter().map(|fc| (fc.cipher_uuid, fc.folder_uuid)).collect(),
             cipher_favorites: favorites.into_iter().map(|f| f.cipher_uuid).collect(),
             // Organizations and collections are not ported yet
             cipher_collections: HashMap::new(),
             cipher_archives: archives.into_iter().map(|a| (a.cipher_uuid, a.archived_at)).collect(),
+            cipher_attachments,
         }
     }
 
     pub async fn new(user_id: &UserId, sync_type: CipherSyncType, conn: &DbConn) -> ApiResult<Self> {
         match sync_type {
-            // User Sync supports Folders, Favorites, and Archives, loaded in one D1 round trip
+            // User Sync supports Folders, Favorites, Archives, and Attachments, loaded in one D1 round trip
             CipherSyncType::User => {
                 let results = conn
                     .batch_results(vec![
                         FolderCipher::find_by_user_query(user_id, conn),
                         Favorite::get_all_cipher_uuid_by_user_query(user_id, conn),
                         Archive::find_by_user_query(user_id, conn),
+                        Attachment::find_all_by_user_query(user_id, conn),
                     ])
                     .await
                     .map_res("Error loading cipher sync data")?;
@@ -1315,6 +1990,7 @@ impl CipherSyncData {
                     rows::<FolderCipher>(&results[0])?,
                     rows::<FavoriteCipherRow>(&results[1])?,
                     rows::<ArchiveRow>(&results[2])?,
+                    rows::<Attachment>(&results[3])?,
                 ))
             }
         }
