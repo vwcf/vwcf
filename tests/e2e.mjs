@@ -4170,6 +4170,18 @@ async function smtpMockApi(path, method = 'GET') {
   return res.json();
 }
 
+async function waitForSmtpMessages(minCount, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { messages } = await smtpMockApi('/__mock/messages');
+    if (messages.length >= minCount) return messages;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${minCount} SMTP message(s), got ${messages.length}`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 async function verifyEmailSmtp() {
   step('SMTP email sending: signup verification, welcome, new-device login, hint, Email 2FA, OTP, email change, delete recovery');
   await smtpMockApi('/__mock/reset', 'POST');
@@ -4184,7 +4196,7 @@ async function verifyEmailSmtp() {
   });
   assert.equal(verifyReq.status, 204, `expected 204 when SIGNUPS_VERIFY=true, got ${verifyReq.status} ${verifyReq.text}`);
 
-  let { messages } = await smtpMockApi('/__mock/messages');
+  let messages = await waitForSmtpMessages(1);
   assert.equal(messages.length, 1);
   const regMail = messages[0];
   assert.equal(regMail.authenticated, true);
@@ -4249,6 +4261,7 @@ async function verifyEmailSmtp() {
     json: { email: mailEmail, name: 'Dup' },
   });
   assert.equal(dupReg.status, 204);
+  await new Promise((r) => setTimeout(r, 150));
   ({ messages } = await smtpMockApi('/__mock/messages'));
   assert.equal(messages.length, 0);
 
@@ -4291,16 +4304,17 @@ async function verifyEmailSmtp() {
 
   // 3. Password hint email + anti-enumeration for unknown user
   await api('/api/accounts/password-hint', { json: { email: mailEmail } });
-  ({ messages } = await smtpMockApi('/__mock/messages'));
+  messages = await waitForSmtpMessages(1);
   assert.equal(messages.length, 1);
   assert.ok(messages[0].text.includes(hint), `expected hint in email body:\n${messages[0].text}`);
 
   await smtpMockApi('/__mock/reset', 'POST');
   await api('/api/accounts/password-hint', { json: { email: `nobody-${randomUUID()}@example.com` } });
+  await new Promise((r) => setTimeout(r, 150));
   ({ messages } = await smtpMockApi('/__mock/messages'));
   assert.equal(messages.length, 0);
 
-  // 4. Email 2FA setup, login, remember device, and recovery code email
+  // 4. Email 2FA setup (including attempt limit), login, remember device, and recovery code email
   const email2faTarget = `mfa-${randomUUID()}@example.com`;
   const getEmail2fa = await api('/api/two-factor/get-email', { token, json: { masterPasswordHash } });
   assert.equal(getEmail2fa.email.enabled, false);
@@ -4316,18 +4330,38 @@ async function verifyEmailSmtp() {
   const setupCodeMatch = messages[0].text.match(/\b(\d{6})\b/);
   assert.ok(setupCodeMatch, `missing 6-digit setup code in:\n${messages[0].text}`);
   const setupCode = setupCodeMatch[1];
+  const wrongSetupCode = setupCode === '000000' ? '111111' : '000000';
 
-  // Wrong code rejected; valid code enables Email 2FA
-  const badSetup = await apiRaw('/api/two-factor/email', {
-    method: 'PUT',
-    token,
-    json: { email: email2faTarget, token: '000000', userVerificationToken: getEmail2fa.userVerificationToken },
-  });
-  assert.equal(badSetup.status, 400);
-  await api('/api/two-factor/email', {
+  // Exhausting EMAIL_ATTEMPTS_LIMIT (3) wrong setup codes invalidates the challenge
+  for (let i = 0; i < 3; i++) {
+    const badSetup = await apiRaw('/api/two-factor/email', {
+      method: 'PUT',
+      token,
+      json: { email: email2faTarget, token: wrongSetupCode, userVerificationToken: getEmail2fa.userVerificationToken },
+    });
+    assert.equal(badSetup.status, 400);
+  }
+  const exhaustedSetup = await apiRaw('/api/two-factor/email', {
     method: 'PUT',
     token,
     json: { email: email2faTarget, token: setupCode, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+  assert.equal(exhaustedSetup.status, 400, 'setup challenge must be invalidated after attempt limit');
+
+  // Re-send setup code and complete with the valid code
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/two-factor/send-email', {
+    token,
+    json: { email: email2faTarget, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const setupCode2 = messages[0].text.match(/\b(\d{6})\b/)?.[1];
+  assert.ok(setupCode2, 'missing second 6-digit setup code');
+  await api('/api/two-factor/email', {
+    method: 'PUT',
+    token,
+    json: { email: email2faTarget, token: setupCode2, userVerificationToken: getEmail2fa.userVerificationToken },
   });
 
   // Login without 2FA returns provider 1 with obscured email
@@ -4544,7 +4578,7 @@ async function verifyEmailSmtp() {
   // 8. Delete account recovery via email
   await smtpMockApi('/__mock/reset', 'POST');
   await api('/api/accounts/delete-recover', { json: { email: newEmail } });
-  ({ messages } = await smtpMockApi('/__mock/messages'));
+  messages = await waitForSmtpMessages(1);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].envelopeTo, newEmail);
   const delLink = messages[0].text.match(/#\/verify-recover-delete\/?\?([^\s]+)/);
@@ -4588,6 +4622,7 @@ async function verifyEmailBinding() {
   await api('/api/accounts/verify-email', { method: 'POST', token });
   await api('/api/accounts/password-hint', { json: { email } });
   await api('/api/accounts/request-otp', { method: 'POST', token });
+  await new Promise((r) => setTimeout(r, 200));
 }
 
 if (BASE_URL) {

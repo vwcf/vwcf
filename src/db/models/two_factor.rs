@@ -178,6 +178,33 @@ impl TwoFactor {
         Ok(updated.is_some())
     }
 
+    /// Atomically updates `data` and `last_used` only if `data` still matches `expected_data`.
+    pub async fn compare_and_swap_data_and_last_used(
+        &self,
+        expected_data: &str,
+        new_data: &str,
+        new_last_used: i64,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        let updated: Option<TwoFactorIdRow> = conn
+            .query(
+                "UPDATE twofactor
+                SET data = ?1, last_used = ?2
+                WHERE uuid = ?3 AND user_uuid = ?4 AND atype = ?5 AND data = ?6
+                RETURNING uuid",
+            )
+            .bind(new_data)
+            .bind(new_last_used)
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .bind(self.atype)
+            .bind(expected_data)
+            .first()
+            .await
+            .map_res("Error updating twofactor")?;
+        Ok(updated.is_some())
+    }
+
     /// Atomically deletes this row only if `data` still matches `expected_data`.
     pub fn delete_if_data_matches_query<'a>(&self, expected_data: &str, conn: &'a DbConn) -> Query<'a> {
         conn.query(
@@ -243,20 +270,32 @@ impl TwoFactor {
         .bind(expected_recover)
     }
 
-    /// Removes abandoned WebAuthn, email verification, and protected-action challenge rows whose
-    /// creation timestamp (`last_used`) is older than `cutoff_timestamp` (including imported rows with `last_used = 0`).
-    pub async fn purge_expired_challenges(cutoff_timestamp: i64, conn: &DbConn) {
+    /// Removes abandoned WebAuthn register/login challenge rows whose creation timestamp (`last_used`)
+    /// is older than `cutoff_timestamp` (including imported rows with `last_used = 0`).
+    pub async fn purge_expired_webauthn_challenges(cutoff_timestamp: i64, conn: &DbConn) {
         if let Err(e) = conn
-            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2, ?3, ?4) AND last_used < ?5")
+            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2) AND last_used < ?3")
             .bind(TwoFactorType::WebauthnRegisterChallenge as i32)
             .bind(TwoFactorType::WebauthnLoginChallenge as i32)
+            .bind(cutoff_timestamp)
+            .execute()
+            .await
+        {
+            error!("Error purging expired WebAuthn challenges: {e:?}");
+        }
+    }
+
+    /// Removes abandoned email-verification and protected-action OTP challenge rows older than `cutoff_timestamp`.
+    pub async fn purge_expired_email_challenges(cutoff_timestamp: i64, conn: &DbConn) {
+        if let Err(e) = conn
+            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2) AND last_used < ?3")
             .bind(TwoFactorType::EmailVerificationChallenge as i32)
             .bind(TwoFactorType::ProtectedActions as i32)
             .bind(cutoff_timestamp)
             .execute()
             .await
         {
-            error!("Error purging expired twofactor challenges: {e:?}");
+            error!("Error purging expired email challenges: {e:?}");
         }
     }
 }

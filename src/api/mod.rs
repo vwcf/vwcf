@@ -88,6 +88,25 @@ async fn not_found(parts: Parts) -> Response {
 #[derive(Clone)]
 struct RequestBody(Arc<Mutex<Option<SendWrapper<worker::Body>>>>);
 
+/// Extractor providing access to the Worker's `Context` (for `wait_until` background tasks).
+pub struct WorkerCtx(Option<Arc<worker::Context>>);
+
+impl WorkerCtx {
+    pub fn wait_until<F: Future<Output = ()> + 'static>(&self, fut: F) {
+        if let Some(ctx) = &self.0 {
+            ctx.wait_until(fut);
+        }
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WorkerCtx {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<Arc<worker::Context>>().cloned()))
+    }
+}
+
 /// Takes the raw streaming `worker::Body` out of request extensions.
 fn take_raw_body(parts: &Parts) -> ApiResult<worker::Body> {
     let body = parts.extensions.get::<RequestBody>().and_then(|b| b.0.lock().ok()?.take());

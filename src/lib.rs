@@ -98,14 +98,15 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             db::models::Send::purge(&conn).await;
             db::models::AuthRequest::purge_expired_auth_requests(&conn).await;
             db::models::TwoFactorDuoContext::purge_expired_duo_contexts(&conn).await;
-            let email_ttl = if config_ready {
-                i64::from(CONFIG.email_expiration_time())
-            } else {
-                600
-            };
-            let challenge_ttl = api::core::two_factor::webauthn::WEBAUTHN_CHALLENGE_TTL_SECS.max(email_ttl);
-            let challenge_cutoff = chrono::Utc::now().timestamp() - challenge_ttl;
-            db::models::TwoFactor::purge_expired_challenges(challenge_cutoff, &conn).await;
+            let now = chrono::Utc::now().timestamp();
+            db::models::TwoFactor::purge_expired_webauthn_challenges(
+                now - api::core::two_factor::webauthn::WEBAUTHN_CHALLENGE_TTL_SECS,
+                &conn,
+            )
+            .await;
+            if let Some(email_ttl) = config::email_expiration_time_for_scheduled() {
+                db::models::TwoFactor::purge_expired_email_challenges(now - email_ttl, &conn).await;
+            }
             if config_ready {
                 api::core::two_factor::send_incomplete_2fa_notifications(&conn).await;
             }

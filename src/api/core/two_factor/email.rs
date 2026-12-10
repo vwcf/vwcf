@@ -157,17 +157,25 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
     send_token(&user.uuid, &conn).await
 }
 
+const MAX_CAS_RETRIES: usize = 8;
+
 /// Generate the token, save the data for later verification and send email to user
 pub async fn send_token(user_id: &UserId, conn: &DbConn) -> EmptyResult {
-    let mut twofactor =
+    let twofactor =
         TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await?.map_res("Two factor not found")?;
 
+    let expected_data = twofactor.data.clone();
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
 
-    let mut twofactor_data = EmailTokenData::from_json(&twofactor.data)?;
+    let mut twofactor_data = EmailTokenData::from_json(&expected_data)?;
     twofactor_data.set_token(generated_token);
-    twofactor.data = twofactor_data.to_json();
-    twofactor.save(conn).await?;
+    let updated_data = twofactor_data.to_json();
+
+    // Conditional UPDATE (never upsert): cannot resurrect a concurrently disabled Email 2FA row
+    // and ensures at most one concurrent request wins and mails the active token.
+    if !twofactor.compare_and_swap_data(&expected_data, &updated_data, conn).await? {
+        err!("Email two-factor state changed concurrently, please try again");
+    }
 
     mail::send_token(&twofactor_data.email, &twofactor_data.last_token.map_res("Token is empty")?).await?;
 
@@ -259,51 +267,78 @@ async fn email(data: Json<EmailData>, headers: Headers, conn: DbConn) -> JsonRes
         err!("Email 2FA is disabled")
     }
 
-    let challenge = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::EmailVerificationChallenge, &conn)
-        .await?
-        .map_res("Two factor not found")?;
-
-    let mut email_data = EmailTokenData::from_json(&challenge.data)?;
-    if !email_data.email.eq_ignore_ascii_case(data.email.trim()) {
-        err!("Email does not match verification challenge")
-    }
-
-    let Some(issued_token) = &email_data.last_token else {
-        err!("No token available")
-    };
-
-    if !crypto::ct_eq(issued_token, &data.token) {
-        err!("Token is invalid")
-    }
-
+    let attempts_limit = u64::from(CONFIG.email_attempts_limit());
     let max_time = i64::from(CONFIG.email_expiration_time());
-    if let Some(dt) = DateTime::from_timestamp(email_data.token_sent, 0)
-        && dt.naive_utc() + TimeDelta::seconds(max_time) < Utc::now().naive_utc()
-    {
-        drop(challenge.delete_if_data_matches_query(&challenge.data, &conn).execute().await);
-        err!("Token has expired")
+
+    for _ in 0..MAX_CAS_RETRIES {
+        let challenge = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::EmailVerificationChallenge, &conn)
+            .await?
+            .map_res("Two factor not found")?;
+        let expected_data = challenge.data.clone();
+        let mut email_data = EmailTokenData::from_json(&expected_data)?;
+
+        if !email_data.email.eq_ignore_ascii_case(data.email.trim()) {
+            err!("Email does not match verification challenge")
+        }
+
+        if email_data.attempts >= attempts_limit {
+            drop(challenge.delete_if_data_matches_query(&expected_data, &conn).execute().await);
+            err!("Token has expired")
+        }
+
+        let Some(issued_token) = &email_data.last_token else {
+            err!("No token available")
+        };
+
+        if let Some(dt) = DateTime::from_timestamp(email_data.token_sent, 0)
+            && dt.naive_utc() + TimeDelta::seconds(max_time) < Utc::now().naive_utc()
+        {
+            drop(challenge.delete_if_data_matches_query(&expected_data, &conn).execute().await);
+            err!("Token has expired")
+        }
+
+        if !crypto::ct_eq(issued_token, &data.token) {
+            email_data.add_attempt();
+            let recorded = if email_data.attempts >= attempts_limit {
+                challenge
+                    .delete_if_data_matches_query(&expected_data, &conn)
+                    .first::<serde_json::Value>()
+                    .await
+                    .map_res("Error updating email verification challenge")?
+                    .is_some()
+            } else {
+                let updated = email_data.to_json();
+                challenge.compare_and_swap_data(&expected_data, &updated, &conn).await?
+            };
+            if recorded {
+                err!("Token is invalid")
+            }
+            continue;
+        }
+
+        email_data.reset_token();
+        let active_tf = TwoFactor::new(user.uuid.clone(), TwoFactorType::Email, email_data.to_json());
+
+        // Atomically consume the verification challenge, persist the active Email 2FA row, and ensure
+        // a recovery code is created in one D1 transaction.
+        let results = conn
+            .batch_results(vec![
+                challenge.delete_if_data_matches_query(&expected_data, &conn),
+                active_tf.save_query(&conn),
+                generate_recover_code_query(&user, &conn),
+            ])
+            .await
+            .map_res("Error saving email twofactor")?;
+        if !TwoFactor::row_affected(&results[0])? {
+            err!("Token is invalid")
+        }
+
+        log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+
+        return Ok(Json(json!({})));
     }
 
-    email_data.reset_token();
-    let active_tf = TwoFactor::new(user.uuid.clone(), TwoFactorType::Email, email_data.to_json());
-
-    // Atomically consume the verification challenge, persist the active Email 2FA row, and ensure
-    // a recovery code is created in one D1 transaction.
-    let results = conn
-        .batch_results(vec![
-            challenge.delete_if_data_matches_query(&challenge.data, &conn),
-            active_tf.save_query(&conn),
-            generate_recover_code_query(&user, &conn),
-        ])
-        .await
-        .map_res("Error saving email twofactor")?;
-    if !TwoFactor::row_affected(&results[0])? {
-        err!("Token is invalid")
-    }
-
-    log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
-    Ok(Json(json!({})))
+    err!("Token is invalid")
 }
 
 #[worker::send]
@@ -340,68 +375,77 @@ async fn disable_email(data: Json<VerificationTokenData>, headers: Headers, conn
 pub async fn validate_email_code_str(
     user_id: &UserId,
     token: &str,
-    data: &str,
+    _data: &str,
     ip: &IpAddr,
     conn: &DbConn,
 ) -> ApiResult<String> {
-    let mut email_data = EmailTokenData::from_json(data)?;
-    let twofactor =
-        TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn).await?.map_res("Two factor not found")?;
-    let expected_data = twofactor.data.clone();
-    // Re-parse the freshest DB row in case a newer token was issued since the login snapshot.
-    if expected_data != data {
-        email_data = EmailTokenData::from_json(&expected_data)?;
-    }
+    let attempts_limit = u64::from(CONFIG.email_attempts_limit());
 
-    let Some(issued_token) = &email_data.last_token else {
-        err!(
-            format!("No token available! IP: {ip}"),
-            ErrorEvent {
-                event: EventType::UserFailedLogIn2fa
+    for _ in 0..MAX_CAS_RETRIES {
+        let twofactor = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Email, conn)
+            .await?
+            .map_res("Two factor not found")?;
+        let expected_data = twofactor.data.clone();
+        let mut email_data = EmailTokenData::from_json(&expected_data)?;
+
+        let Some(issued_token) = &email_data.last_token else {
+            err!(
+                format!("No token available! IP: {ip}"),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        };
+
+        if !crypto::ct_eq(issued_token, token) {
+            email_data.add_attempt();
+            if email_data.attempts >= attempts_limit {
+                email_data.reset_token();
             }
-        )
-    };
-
-    if !crypto::ct_eq(issued_token, token) {
-        email_data.add_attempt();
-        if email_data.attempts >= u64::from(CONFIG.email_attempts_limit()) {
-            email_data.reset_token();
+            let updated = email_data.to_json();
+            if twofactor.compare_and_swap_data(&expected_data, &updated, conn).await? {
+                err!(
+                    format!("Token is invalid! IP: {ip}"),
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                )
+            }
+            continue;
         }
+
+        let sent_at = email_data.token_sent;
+        email_data.reset_token();
         let updated = email_data.to_json();
-        let _ = twofactor.compare_and_swap_data(&expected_data, &updated, conn).await?;
+        if !twofactor.compare_and_swap_data(&expected_data, &updated, conn).await? {
+            err!(
+                format!("Token is invalid! IP: {ip}"),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
 
-        err!(
-            format!("Token is invalid! IP: {ip}"),
-            ErrorEvent {
-                event: EventType::UserFailedLogIn2fa
-            }
-        )
+        let dt = DateTime::from_timestamp(sent_at, 0).expect("Email token timestamp invalid.").naive_utc();
+        let max_time = i64::from(CONFIG.email_expiration_time());
+        if dt + TimeDelta::try_seconds(max_time).unwrap() < Utc::now().naive_utc() {
+            err!(
+                "Token has expired",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
+
+        return Ok(updated);
     }
 
-    let sent_at = email_data.token_sent;
-    email_data.reset_token();
-    let updated = email_data.to_json();
-    if !twofactor.compare_and_swap_data(&expected_data, &updated, conn).await? {
-        err!(
-            format!("Token is invalid! IP: {ip}"),
-            ErrorEvent {
-                event: EventType::UserFailedLogIn2fa
-            }
-        )
-    }
-
-    let dt = DateTime::from_timestamp(sent_at, 0).expect("Email token timestamp invalid.").naive_utc();
-    let max_time = i64::from(CONFIG.email_expiration_time());
-    if dt + TimeDelta::try_seconds(max_time).unwrap() < Utc::now().naive_utc() {
-        err!(
-            "Token has expired",
-            ErrorEvent {
-                event: EventType::UserFailedLogIn2fa
-            }
-        )
-    }
-
-    Ok(updated)
+    err!(
+        format!("Token is invalid! IP: {ip}"),
+        ErrorEvent {
+            event: EventType::UserFailedLogIn2fa
+        }
+    )
 }
 
 /// Data stored in the TwoFactor table in the db

@@ -415,16 +415,25 @@ pub struct RegisterVerifyClaims {
     pub verified: bool,
 }
 
-pub fn generate_register_verify_claims(email: String, name: Option<String>, verified: bool) -> RegisterVerifyClaims {
+pub fn generate_register_verify_claims(
+    email: String,
+    name: Option<String>,
+    verified: bool,
+) -> Result<RegisterVerifyClaims, Error> {
     let time_now = Utc::now();
-    RegisterVerifyClaims {
+    let exp = if verified {
+        calculate_invite_expire_hours(&time_now)?
+    } else {
+        time_now + TimeDelta::try_minutes(30).unwrap()
+    };
+    Ok(RegisterVerifyClaims {
         nbf: time_now.timestamp(),
-        exp: (time_now + TimeDelta::try_minutes(30).unwrap()).timestamp(),
+        exp: exp.timestamp(),
         iss: JWT_REGISTER_VERIFY_ISSUER.to_string(),
         sub: email,
         name,
         verified,
-    }
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]

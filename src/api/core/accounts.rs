@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData,
+        AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData, WorkerCtx,
         core::{
             SendData,
             ciphers::{CipherData, apply_cipher_data},
@@ -34,10 +34,7 @@ use crate::{
     },
     error::MapResult,
     mail, storage,
-    util::{
-        NumberOrString, deser_opt_nonempty_str, format_date, get_uuid, header_str, is_valid_email, query_param_ci,
-        sleep_random_anti_enumeration,
-    },
+    util::{NumberOrString, deser_opt_nonempty_str, format_date, get_uuid, header_str, is_valid_email, query_param_ci},
 };
 
 pub fn routes() -> Router {
@@ -1023,7 +1020,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
         err!("Invalid email address");
     }
 
-    let mut user = headers.user;
+    let user = headers.user;
 
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
@@ -1055,9 +1052,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     let token = crypto::generate_email_token(6);
 
     if CONFIG.mail_enabled() {
-        if let Err(e) = mail::send_change_email(&new_email, &token).await {
-            error!("Error sending change-email email: {e:#?}");
-        }
+        mail::send_change_email(&new_email, &token).await?;
     } else {
         debug!(
             "Email change request for user ({}) to email ({}) with token ({token})",
@@ -1066,9 +1061,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
         );
     }
 
-    user.email_new = Some(new_email);
-    user.email_new_token = Some(token);
-    user.save(&conn).await
+    User::set_email_change_pending(&user.uuid, &new_email, &token, &conn).await
 }
 
 #[derive(Deserialize)]
@@ -1104,17 +1097,17 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
         err!("Email already in use");
     }
 
-    if let Some(ref val) = user.email_new {
-        if !val.eq_ignore_ascii_case(&new_email) {
-            err!("Email change mismatch");
-        }
-    } else {
+    let Some(expected_email_new) = user.email_new.clone() else {
         err!("No email change pending")
+    };
+    if !expected_email_new.eq_ignore_ascii_case(&new_email) {
+        err!("Email change mismatch");
     }
+    let expected_email_new_token = user.email_new_token.clone();
 
     if CONFIG.mail_enabled() {
         // Only check the token if we sent out an email...
-        if let Some(ref val) = user.email_new_token {
+        if let Some(ref val) = expected_email_new_token {
             if !crypto::ct_eq(val, data.token.into_string()) {
                 err!("Token mismatch");
             }
@@ -1132,10 +1125,27 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 
     user.apply_password_change(&data.new_master_password_hash, Some(data.key), true, None).await?;
 
-    let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
-    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
-    queries.push(user.save_query(&conn)?);
-    conn.batch(queries).await.map_res("Error saving email change")?;
+    // Guard device rotation, auth-request cleanup, and user update on the pending token still
+    // matching so concurrent email-change submissions cannot both succeed.
+    let mut queries = Device::rotate_refresh_tokens_if_email_change_matches_queries(
+        &user.uuid,
+        &expected_email_new,
+        expected_email_new_token.as_deref(),
+        &conn,
+    )
+    .await?;
+    queries.push(AuthRequest::delete_all_by_user_if_email_change_matches_query(
+        &user.uuid,
+        &expected_email_new,
+        expected_email_new_token.as_deref(),
+        &conn,
+    ));
+    let user_update_idx = queries.len();
+    queries.push(user.apply_email_change_query(&expected_email_new, expected_email_new_token.as_deref(), &conn)?);
+    let results = conn.batch_results(queries).await.map_res("Error saving email change")?;
+    if !User::was_row_updated(&results[user_update_idx], "Error saving email change")? {
+        err!("No email change pending")
+    }
 
     nt.send_logout(&user, None, &conn).await;
 
@@ -1150,11 +1160,7 @@ async fn post_verify_email(headers: Headers) -> EmptyResult {
         err!("Cannot verify email address");
     }
 
-    if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
-        error!("Error sending verify_email email: {e:#?}");
-    }
-
-    Ok(())
+    mail::send_verify_email(&user.email, &user.uuid).await
 }
 
 #[derive(Deserialize)]
@@ -1170,7 +1176,7 @@ async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, ip: ClientIp,
 
     let data: VerifyEmailTokenData = data.into_inner();
 
-    let Some(mut user) = User::find_by_uuid(&data.user_id, &conn).await else {
+    let Some(user) = User::find_by_uuid(&data.user_id, &conn).await else {
         err!("User doesn't exist")
     };
 
@@ -1180,14 +1186,7 @@ async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, ip: ClientIp,
     if claims.sub != *user.uuid {
         err!("Invalid claim");
     }
-    user.verified_at = Some(Utc::now().naive_utc());
-    user.last_verifying_at = None;
-    user.login_verify_count = 0;
-    if let Err(e) = user.save(&conn).await {
-        error!("Error saving email verification: {e:#?}");
-    }
-
-    Ok(())
+    User::mark_email_verified(&user.uuid, Utc::now().naive_utc(), &conn).await
 }
 
 #[derive(Deserialize)]
@@ -1197,16 +1196,19 @@ struct DeleteRecoverData {
 }
 
 #[worker::send]
-async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
+async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: DbConn, ctx: WorkerCtx) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
     let data: DeleteRecoverData = data.into_inner();
 
     if CONFIG.mail_enabled() {
-        if let Some(user) = User::find_by_mail(&data.email, &conn).await
-            && let Err(e) = mail::send_delete_account(&user.email, &user.uuid).await
-        {
-            error!("Error sending delete account email: {e:#?}");
+        if let Some(user) = User::find_by_mail(&data.email, &conn).await {
+            // Dispatch asynchronously so known and unknown addresses take equivalent response paths.
+            ctx.wait_until(async move {
+                if let Err(e) = mail::send_delete_account(&user.email, &user.uuid).await {
+                    error!("Error sending delete account email: {e:#?}");
+                }
+            });
         }
         Ok(())
     } else {
@@ -1314,7 +1316,7 @@ struct PasswordHintData {
 }
 
 #[worker::send]
-async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
+async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn, ctx: WorkerCtx) -> EmptyResult {
     const NO_HINT: &str = "Sorry, you have no password hint...";
 
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
@@ -1328,9 +1330,8 @@ async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn)
 
     match User::find_by_mail(email, &conn).await {
         None => {
-            // To prevent user enumeration, act as if the user exists.
+            // To prevent user enumeration, return the same response as for an existing user.
             if CONFIG.mail_enabled() {
-                sleep_random_anti_enumeration().await;
                 Ok(())
             } else {
                 err!(NO_HINT);
@@ -1339,7 +1340,14 @@ async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn)
         Some(user) => {
             let hint: Option<String> = user.password_hint;
             if CONFIG.mail_enabled() {
-                mail::send_password_hint(&user.email, hint).await?;
+                // Dispatch asynchronously and log delivery failures internally so neither timing
+                // nor recipient-dependent transport errors expose account existence.
+                let address = user.email;
+                ctx.wait_until(async move {
+                    if let Err(e) = mail::send_password_hint(&address, hint).await {
+                        error!("Error sending password hint email: {e:#?}");
+                    }
+                });
                 Ok(())
             } else if let Some(hint) = hint {
                 err_silent!(format!("Your password hint is: {hint}"));

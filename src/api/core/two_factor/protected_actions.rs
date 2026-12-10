@@ -61,6 +61,8 @@ impl ProtectedActionData {
     }
 }
 
+const MAX_CAS_RETRIES: usize = 8;
+
 #[worker::send]
 async fn request_otp(headers: Headers, conn: DbConn) -> EmptyResult {
     if !CONFIG.mail_enabled() {
@@ -70,23 +72,38 @@ async fn request_otp(headers: Headers, conn: DbConn) -> EmptyResult {
     }
 
     let user = headers.user;
+    let delay = 30;
+    let now_ts = Utc::now().timestamp();
+    let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
+    let pa_data = ProtectedActionData::new(generated_token);
+    let new_data = pa_data.to_json();
 
-    // Only one Protected Action per user is allowed to take place, enforce 30s cooldown before replacing
+    // Conditionally claim the single Protected Actions OTP slot so concurrent requests cannot
+    // bypass the 30s cooldown or send an email for a token overwritten by another request.
     if let Some(pa) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::ProtectedActions, &conn).await? {
-        let pa_data = ProtectedActionData::from_json(&pa.data)?;
-        let elapsed = pa_data.time_since_sent().num_seconds();
-        let delay = 30;
+        let existing_data = pa.data.clone();
+        let existing = ProtectedActionData::from_json(&existing_data)?;
+        let elapsed = existing.time_since_sent().num_seconds();
         if elapsed < delay {
             err!(format!("Please wait {} seconds before requesting another code.", (delay - elapsed)));
         }
+
+        if !pa.compare_and_swap_data_and_last_used(&existing_data, &new_data, now_ts, &conn).await? {
+            err!(format!("Please wait {delay} seconds before requesting another code."));
+        }
+    } else {
+        let mut twofactor = TwoFactor::new(user.uuid, TwoFactorType::ProtectedActions, new_data);
+        twofactor.last_used = now_ts;
+        let inserted = twofactor
+            .insert_new_query(&conn)
+            .first::<serde_json::Value>()
+            .await
+            .map_res("Error saving protected action token")?
+            .is_some();
+        if !inserted {
+            err!(format!("Please wait {delay} seconds before requesting another code."));
+        }
     }
-
-    let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
-    let pa_data = ProtectedActionData::new(generated_token);
-
-    let mut twofactor = TwoFactor::new(user.uuid, TwoFactorType::ProtectedActions, pa_data.to_json());
-    twofactor.last_used = Utc::now().timestamp();
-    twofactor.save(&conn).await?;
 
     mail::send_protected_action_token(&user.email, &pa_data.token).await?;
 
@@ -122,43 +139,51 @@ pub async fn validate_protected_action_otp(
     delete_if_valid: bool,
     conn: &DbConn,
 ) -> EmptyResult {
-    let pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
-        .await?
-        .map_res("Protected action token not found, try sending the code again or restart the process")?;
-    let expected_data = pa.data.clone();
-    let mut pa_data = ProtectedActionData::from_json(&expected_data)?;
-
-    // Fail after x attempts if the token has been used too many times.
-    // Don't delete it, as we use it to keep track of attempts.
-    if pa_data.attempts >= u64::from(CONFIG.email_attempts_limit()) {
-        err!("Token has expired")
-    }
-
-    // Check if the token has expired (Using the email 2fa expiration time)
+    let attempts_limit = u64::from(CONFIG.email_attempts_limit());
     let max_time = i64::from(CONFIG.email_expiration_time());
-    if pa_data.time_since_sent().num_seconds() > max_time {
-        drop(pa.delete_if_data_matches_query(&expected_data, conn).execute().await);
-        err!("Token has expired")
-    }
 
-    if !crypto::ct_eq(&pa_data.token, otp) {
-        pa_data.add_attempt();
-        let updated = pa_data.to_json();
-        let _ = pa.compare_and_swap_data(&expected_data, &updated, conn).await?;
-        err!("Token is invalid")
-    }
+    for _ in 0..MAX_CAS_RETRIES {
+        let pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
+            .await?
+            .map_res("Protected action token not found, try sending the code again or restart the process")?;
+        let expected_data = pa.data.clone();
+        let mut pa_data = ProtectedActionData::from_json(&expected_data)?;
 
-    if delete_if_valid {
-        let deleted = pa
-            .delete_if_data_matches_query(&expected_data, conn)
-            .first::<serde_json::Value>()
-            .await
-            .map_res("Error deleting protected action token")?
-            .is_some();
-        if !deleted {
-            err!("Token is invalid")
+        // Fail after x attempts if the token has been used too many times.
+        // Don't delete it, as we use it to keep track of attempts.
+        if pa_data.attempts >= attempts_limit {
+            err!("Token has expired")
         }
+
+        // Check if the token has expired (Using the email 2fa expiration time)
+        if pa_data.time_since_sent().num_seconds() > max_time {
+            drop(pa.delete_if_data_matches_query(&expected_data, conn).execute().await);
+            err!("Token has expired")
+        }
+
+        if !crypto::ct_eq(&pa_data.token, otp) {
+            pa_data.add_attempt();
+            let updated = pa_data.to_json();
+            if pa.compare_and_swap_data(&expected_data, &updated, conn).await? {
+                err!("Token is invalid")
+            }
+            continue;
+        }
+
+        if delete_if_valid {
+            let deleted = pa
+                .delete_if_data_matches_query(&expected_data, conn)
+                .first::<serde_json::Value>()
+                .await
+                .map_res("Error deleting protected action token")?
+                .is_some();
+            if !deleted {
+                err!("Token is invalid")
+            }
+        }
+
+        return Ok(());
     }
 
-    Ok(())
+    err!("Token is invalid")
 }

@@ -4,13 +4,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use serde_json::Value;
 
 use crate::{
     CONFIG,
     api::{
-        AnonymousNotify, ApiResult, EmptyResult, Form, Json, JsonResult,
+        AnonymousNotify, ApiResult, EmptyResult, Form, Json, JsonResult, WorkerCtx,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
             log_user_event,
@@ -218,23 +218,16 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
 
     let now = Utc::now().naive_utc();
     if user.verified_at.is_none() && CONFIG.mail_enabled() && CONFIG.signups_verify() {
-        if user.last_verifying_at.is_none()
-            || now.signed_duration_since(user.last_verifying_at.unwrap()).num_seconds()
-                > i64::from(CONFIG.signups_verify_resend_time())
-        {
-            let resend_limit = i32::from(CONFIG.signups_verify_resend_limit());
-            if resend_limit == 0 || user.login_verify_count < resend_limit {
-                user.last_verifying_at = Some(now);
-                user.login_verify_count += 1;
-
-                if let Err(e) = user.save(conn).await {
-                    error!("Error updating user: {e:#?}");
-                }
-
+        let resend_cutoff = now - TimeDelta::seconds(i64::from(CONFIG.signups_verify_resend_time()));
+        let resend_limit = i32::from(CONFIG.signups_verify_resend_limit());
+        match User::record_login_verify_email_sent(&user.uuid, now, resend_cutoff, resend_limit, conn).await {
+            Ok(true) => {
                 if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
                     error!("Error auto-sending email verification email: {e:#?}");
                 }
             }
+            Ok(false) => {}
+            Err(e) => error!("Error updating user verification resend state: {e:#?}"),
         }
 
         err!(
@@ -247,8 +240,9 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     }
 
     // Auth-request logins must match an existing device and never re-insert a device deleted by
-    // a concurrent security-stamp reset (`post_sstamp`).
-    let mut device = if data.auth_request.is_some() {
+    // a concurrent security-stamp reset (`post_sstamp`). Brand-new password-login devices stay in
+    // memory until 2FA and required new-device email notifications succeed.
+    let (mut device, device_persisted) = if data.auth_request.is_some() {
         let device_id = data.device_identifier.as_ref().expect("No device id provided");
         let Some(device) = Device::find_by_uuid_and_user_query(device_id, &user.uuid, conn)
             .first()
@@ -263,22 +257,33 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
                 }
             )
         };
-        device
+        (device, true)
     } else {
-        get_device(&data, conn, &user).await?
+        get_device(&data, conn, &user).await
     };
 
     let twofactor_remember = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_remember, data.auth_request.as_ref(), conn, ip)
-        .await
+    authenticated_response(
+        &user,
+        &mut device,
+        device_persisted,
+        auth_tokens,
+        twofactor_remember,
+        data.auth_request.as_ref(),
+        conn,
+        ip,
+    )
+    .await
 }
 
+#[expect(clippy::too_many_arguments, reason = "Carries login state from password_login")]
 async fn authenticated_response(
     user: &User,
     device: &mut Device,
+    device_persisted: bool,
     auth_tokens: auth::AuthTokens,
     twofactor_remember: Option<RememberTokenGuard>,
     auth_request_id: Option<&AuthRequestId>,
@@ -290,19 +295,28 @@ async fn authenticated_response(
     let refresh_token = auth_tokens.refresh_token().await;
     let was_new = device.is_new();
 
-    if CONFIG.mail_enabled() && was_new {
-        let now = Utc::now().naive_utc();
-        if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
-            error!("Error sending new device email: {e:#?}");
+    if was_new {
+        if CONFIG.mail_enabled() {
+            let now = Utc::now().naive_utc();
+            if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
+                error!("Error sending new device email: {e:#?}");
 
-            if CONFIG.require_device_email() {
-                err!(
-                    "Could not send login notification email. Please contact your administrator.",
-                    ErrorEvent {
-                        event: EventType::UserFailedLogIn
-                    }
-                )
+                if CONFIG.require_device_email() {
+                    err!(
+                        "Could not send login notification email. Please contact your administrator.",
+                        ErrorEvent {
+                            event: EventType::UserFailedLogIn
+                        }
+                    )
+                }
             }
+        } else if CONFIG.require_device_email() {
+            err!(
+                "Could not send login notification email. Please contact your administrator.",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn
+                }
+            )
         }
     }
 
@@ -335,6 +349,21 @@ async fn authenticated_response(
         let persisted = Device::persisted_remember_token(&results[0])?;
         device.twofactor_remember.clone_from(&persisted);
         AnonymousNotify::close_auth_request(auth_request_id).await;
+        twofactor_remember
+            .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
+            .map(|guard| guard.new_token)
+    } else if !device_persisted {
+        // Atomically insert the brand-new device (if not inserted concurrently) and advance
+        // `updated_at` + optional `twofactor_remember` after 2FA and device email checks pass.
+        let results = conn
+            .batch_results(vec![
+                device.insert_if_missing_query(conn),
+                device.touch_with_remember_query(twofactor_remember.as_ref(), None, conn),
+            ])
+            .await
+            .map_res("Error saving new device")?;
+        let persisted = Device::persisted_remember_token(&results[1])?;
+        device.twofactor_remember.clone_from(&persisted);
         twofactor_remember
             .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
             .map(|guard| guard.new_token)
@@ -416,21 +445,18 @@ async fn authenticated_response(
     Ok(Json(result))
 }
 
-async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
+async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> (Device, bool) {
     // On iOS, device_type sends "iOS", on others it sends a number
     // When unknown or unable to parse, return 14, which is 'Unknown Browser'
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
     let device_id = data.device_identifier.clone().expect("No device id provided");
     let device_name = data.device_name.clone().expect("No device name provided");
 
-    // Find device or create new
+    // Find device or construct an unsaved one; new devices are persisted only once login completes.
     if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
-        Ok(device)
+        (device, true)
     } else {
-        let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
-        // save device without updating `device.updated_at`
-        device.save(false, conn).await?;
-        Ok(device)
+        (Device::new(device_id, user.uuid.clone(), device_name, device_type), false)
     }
 }
 
@@ -778,6 +804,7 @@ async fn register_verification_email(
     accept: HeaderMap,
     ip: ClientIp,
     conn: DbConn,
+    ctx: WorkerCtx,
 ) -> ApiResult<RegisterVerificationResponse> {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
@@ -792,15 +819,20 @@ async fn register_verification_email(
 
     let should_send_mail = CONFIG.mail_enabled() && CONFIG.signups_verify();
 
-    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), should_send_mail);
+    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), should_send_mail)?;
     let token = auth::encode_jwt(&token_claims).await;
 
     if should_send_mail {
         let user = User::find_by_mail(&data.email, &conn).await;
-        if user.as_ref().is_some_and(|u| u.private_key.is_some() || !u.password_hash.is_empty()) {
-            util::sleep_random_anti_enumeration().await;
-        } else {
-            mail::send_register_verify_email(&data.email, &token).await?;
+        if !user.as_ref().is_some_and(|u| u.private_key.is_some() || !u.password_hash.is_empty()) {
+            // Dispatch asynchronously and log delivery failures internally so neither timing nor
+            // recipient-dependent transport errors reveal whether an account already exists.
+            let target_email = data.email;
+            ctx.wait_until(async move {
+                if let Err(e) = mail::send_register_verify_email(&target_email, &token).await {
+                    error!("Error sending registration verification email: {e:#?}");
+                }
+            });
         }
 
         Ok(RegisterVerificationResponse::NoContent)

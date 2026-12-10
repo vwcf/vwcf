@@ -55,6 +55,19 @@ pub fn init_for_scheduled() -> Result<bool, Error> {
     Ok(true)
 }
 
+/// Reads `EMAIL_EXPIRATION_TIME` for scheduled challenge purging even when `DOMAIN` is unset.
+/// Returns `None` if the configured env var is invalid so email challenges are not purged early.
+pub fn email_expiration_time_for_scheduled() -> Option<i64> {
+    if let Some(items) = CONFIG.items.get() {
+        return Some(i64::from(items.email_expiration_time));
+    }
+    match get_env::<u32>(crate::env(), "email_expiration_time") {
+        Ok(Some(v)) if v >= 1 => Some(i64::from(v)),
+        Ok(None) => Some(600),
+        Ok(Some(_)) | Err(_) => None,
+    }
+}
+
 fn finalize_and_store_config(mut items: ConfigItems) -> Result<(), Error> {
     items.domain.truncate(items.domain.trim_end_matches('/').len());
     items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();

@@ -313,17 +313,6 @@ pub fn format_naive_datetime_local(dt: &NaiveDateTime, fmt: &str) -> String {
     dt.and_utc().format(fmt).to_string()
 }
 
-/// Randomized delay (900..=1100 ms) used to mitigate timing side channels when an email
-/// would otherwise be skipped for an unknown or already-registered address.
-pub async fn sleep_random_anti_enumeration() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let raw = u16::from_be_bytes(crate::crypto::get_random_bytes::<2>());
-        let sleep_ms = 900 + u64::from(raw) % 201;
-        worker::Delay::from(std::time::Duration::from_millis(sleep_ms)).await;
-    }
-}
-
 /// Validates and formats a RFC3339 timestamp
 /// If parsing fails it will return the start of the unix datetime
 pub fn validate_and_format_date(dt: &str) -> String {

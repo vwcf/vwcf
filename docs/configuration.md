@@ -17,7 +17,7 @@ dashboard on every deploy.
 | `SIGNUPS_VERIFY` | `false` | Require email verification during registration and before logging in (when email is configured). |
 | `SIGNUPS_VERIFY_RESEND_TIME` | `3600` | Minimum seconds between automatic verification email resends on unverified login attempts. |
 | `SIGNUPS_VERIFY_RESEND_LIMIT` | `6` | Maximum automatic verification emails resent on unverified login attempts (`0` means no limit). |
-| `INVITATION_EXPIRATION_HOURS` | `120` | Hours before email verification and account deletion recovery links expire (at least `1`). |
+| `INVITATION_EXPIRATION_HOURS` | `120` | Hours before signup/account email verification links and account deletion recovery links expire (at least `1`). |
 | `EMAIL_CHANGE_ALLOWED` | `true` | Whether users can change their account email address. |
 | `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
 | `SHOW_PASSWORD_HINT` | `false` | When email is disabled, return the user's password hint directly in the API response instead of emailing it. |
