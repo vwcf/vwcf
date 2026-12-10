@@ -243,18 +243,20 @@ impl TwoFactor {
         .bind(expected_recover)
     }
 
-    /// Removes abandoned WebAuthn register/login challenge rows whose creation timestamp (`last_used`)
-    /// is older than `cutoff_timestamp` (including imported rows with `last_used = 0`).
+    /// Removes abandoned WebAuthn, email verification, and protected-action challenge rows whose
+    /// creation timestamp (`last_used`) is older than `cutoff_timestamp` (including imported rows with `last_used = 0`).
     pub async fn purge_expired_challenges(cutoff_timestamp: i64, conn: &DbConn) {
         if let Err(e) = conn
-            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2) AND last_used < ?3")
+            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2, ?3, ?4) AND last_used < ?5")
             .bind(TwoFactorType::WebauthnRegisterChallenge as i32)
             .bind(TwoFactorType::WebauthnLoginChallenge as i32)
+            .bind(TwoFactorType::EmailVerificationChallenge as i32)
+            .bind(TwoFactorType::ProtectedActions as i32)
             .bind(cutoff_timestamp)
             .execute()
             .await
         {
-            error!("Error purging expired WebAuthn challenges: {e:?}");
+            error!("Error purging expired twofactor challenges: {e:?}");
         }
     }
 }

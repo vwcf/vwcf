@@ -268,6 +268,15 @@ impl NumberOrString {
 // String util methods
 //
 #[inline]
+pub fn upcase_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        None => String::new(),
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+    }
+}
+
+#[inline]
 pub fn lcase_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -296,6 +305,23 @@ where
 /// responses with "date" fields (`CreationDate`, `RevisionDate`, etc.).
 pub fn format_date(dt: &NaiveDateTime) -> String {
     dt.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// Formats a UTC `NaiveDateTime` with the given `strftime` format string.
+/// Workers always run in UTC, so `%Z` formats as `UTC`.
+pub fn format_naive_datetime_local(dt: &NaiveDateTime, fmt: &str) -> String {
+    dt.and_utc().format(fmt).to_string()
+}
+
+/// Randomized delay (900..=1100 ms) used to mitigate timing side channels when an email
+/// would otherwise be skipped for an unknown or already-registered address.
+pub async fn sleep_random_anti_enumeration() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let raw = u16::from_be_bytes(crate::crypto::get_random_bytes::<2>());
+        let sleep_ms = 900 + u64::from(raw) % 201;
+        worker::Delay::from(std::time::Duration::from_millis(sleep_ms)).await;
+    }
 }
 
 /// Validates and formats a RFC3339 timestamp

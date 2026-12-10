@@ -1,9 +1,10 @@
 use axum::{
     Router,
-    http::{HeaderMap, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use chrono::Utc;
 use serde_json::Value;
 
 use crate::{
@@ -13,7 +14,7 @@ use crate::{
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
             log_user_event,
-            two_factor::{authenticator, duo_oidc, is_twofactor_provider_usable, webauthn, yubikey},
+            two_factor::{authenticator, duo_oidc, email, is_twofactor_provider_usable, webauthn, yubikey},
         },
         identity_master_password_policy, register_push_device,
     },
@@ -24,11 +25,11 @@ use crate::{
         DbConn,
         models::{
             AuthRequest, AuthRequestGuard, AuthRequestId, Device, DeviceId, EventType, Invitation, RememberTokenGuard,
-            TwoFactor, TwoFactorSnapshot, TwoFactorType, User, UserId,
+            TwoFactor, TwoFactorIncomplete, TwoFactorSnapshot, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
-    util,
+    mail, util,
 };
 
 // SSO and API key login are not ported yet.
@@ -38,6 +39,7 @@ pub fn routes() -> Router {
         .route("/accounts/prelogin", post(post_prelogin))
         .route("/accounts/prelogin/password", post(prelogin_password))
         .route("/accounts/register/send-verification-email", post(register_verification_email))
+        .route("/accounts/register/verification-email-clicked", post(register_verification_email_clicked))
         .route("/accounts/register/finish", post(register_finish))
 }
 
@@ -214,6 +216,36 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         kdf_upgrade(&mut user, password, conn).await?;
     }
 
+    let now = Utc::now().naive_utc();
+    if user.verified_at.is_none() && CONFIG.mail_enabled() && CONFIG.signups_verify() {
+        if user.last_verifying_at.is_none()
+            || now.signed_duration_since(user.last_verifying_at.unwrap()).num_seconds()
+                > i64::from(CONFIG.signups_verify_resend_time())
+        {
+            let resend_limit = i32::from(CONFIG.signups_verify_resend_limit());
+            if resend_limit == 0 || user.login_verify_count < resend_limit {
+                user.last_verifying_at = Some(now);
+                user.login_verify_count += 1;
+
+                if let Err(e) = user.save(conn).await {
+                    error!("Error updating user: {e:#?}");
+                }
+
+                if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
+                    error!("Error auto-sending email verification email: {e:#?}");
+                }
+            }
+        }
+
+        err!(
+            "Please verify your email before trying again.",
+            format!("IP: {}. Username: {log_username}.", ip.ip),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
     // Auth-request logins must match an existing device and never re-insert a device deleted by
     // a concurrent security-stamp reset (`post_sstamp`).
     let mut device = if data.auth_request.is_some() {
@@ -258,12 +290,28 @@ async fn authenticated_response(
     let refresh_token = auth_tokens.refresh_token().await;
     let was_new = device.is_new();
 
+    if CONFIG.mail_enabled() && was_new {
+        let now = Utc::now().naive_utc();
+        if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
+            error!("Error sending new device email: {e:#?}");
+
+            if CONFIG.require_device_email() {
+                err!(
+                    "Could not send login notification email. Please contact your administrator.",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn
+                    }
+                )
+            }
+        }
+    }
+
     let twofactor_token = if let Some(auth_request_id) = auth_request_id {
         // Like upstream, an auth request can be used for one login only (marked after 2FA).
         // Guard the device touch/remember update on the same unconsumed auth-request predicate
         // before marking it consumed in one D1 transaction, so an invalid/replayed auth request
         // never mutates the device and a DB failure never consumes the approval alone.
-        let now = chrono::Utc::now().naive_utc();
+        let now = Utc::now().naive_utc();
         let auth_guard = AuthRequestGuard {
             auth_request_id,
             min_response_date: AuthRequest::login_cutoff(now),
@@ -411,6 +459,8 @@ async fn twofactor_auth(
         return Ok(None);
     }
 
+    TwoFactorIncomplete::mark_incomplete(&user.uuid, &device.uuid, &device.name, device.atype, ip, conn).await?;
+
     let twofactor_ids: Vec<_> = twofactors
         .iter()
         .filter_map(|tf| {
@@ -486,6 +536,14 @@ async fn twofactor_auth(
             )
             .await?;
         }
+        Some(TwoFactorType::Email) => {
+            let provider_data = selected_data(selected_twofactor)?;
+            let updated_data =
+                email::validate_email_code_str(&user.uuid, twofactor_code, &provider_data, &ip.ip, conn).await?;
+            if let Some(snapshot) = factor_snapshots.iter_mut().find(|s| s.atype == TwoFactorType::Email as i32) {
+                snapshot.data = updated_data;
+            }
+        }
         Some(TwoFactorType::Remember) => {
             match device.twofactor_remember.clone() {
                 // When a 2FA Remember token is used, check and validate this JWT token; if valid, continue.
@@ -549,6 +607,15 @@ async fn twofactor_auth(
             device.delete_twofactor_remember();
 
             log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
+            TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
+
+            if CONFIG.mail_enabled()
+                && let Err(e) =
+                    mail::send_recover_twofactor(&user.email, &ip.ip.to_string(), &Utc::now().naive_utc()).await
+            {
+                error!("Error sending two-step login recovered email: {e:#?}");
+            }
+
             // All 2FA providers are now disabled, so do not issue a remember token.
             return Ok(None);
         }
@@ -559,6 +626,8 @@ async fn twofactor_auth(
             }
         ),
     }
+
+    TwoFactorIncomplete::mark_complete(&user.uuid, &device.uuid, conn).await?;
 
     let remember = data.two_factor_remember.unwrap_or(0);
     let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 {
@@ -623,10 +692,20 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 });
             }
 
+            Some(tf_type @ TwoFactorType::Email) => {
+                let Some(twofactor) = TwoFactor::find_by_user_and_type(user_id, tf_type, conn).await? else {
+                    err!("No twofactor email registered")
+                };
+
+                let email_data = email::EmailTokenData::from_json(&twofactor.data)?;
+                result["TwoFactorProviders2"][provider.to_string()] = json!({
+                    "Email": email::obscure_email(&email_data.email),
+                });
+            }
+
             None
             | Some(
                 TwoFactorType::Authenticator
-                | TwoFactorType::Email
                 | TwoFactorType::EmailVerificationChallenge
                 | TwoFactorType::OrganizationDuo
                 | TwoFactorType::ProtectedActions
@@ -663,7 +742,15 @@ struct RegisterVerificationData {
     // receiveMarketingEmails: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisterVerificationEmailClickedData {
+    email: String,
+    email_verification_token: String,
+}
+
 enum RegisterVerificationResponse {
+    NoContent,
     Token(Json<String>),
     PlainToken(String),
 }
@@ -671,6 +758,7 @@ enum RegisterVerificationResponse {
 impl IntoResponse for RegisterVerificationResponse {
     fn into_response(self) -> Response {
         match self {
+            Self::NoContent => StatusCode::NO_CONTENT.into_response(),
             Self::Token(token) => token.into_response(),
             Self::PlainToken(token) => token.into_response(),
         }
@@ -702,17 +790,51 @@ async fn register_verification_email(
         err!("Registration not allowed or user already exists")
     }
 
-    // Email is not ported yet, so the token is returned directly
-    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), false);
+    let should_send_mail = CONFIG.mail_enabled() && CONFIG.signups_verify();
+
+    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), should_send_mail);
     let token = auth::encode_jwt(&token_claims).await;
 
-    // If email verification is not required, return the token directly
-    // the clients will use this token to finish the registration
-    Ok(if accepts_json(&accept) {
-        RegisterVerificationResponse::Token(Json(token))
+    if should_send_mail {
+        let user = User::find_by_mail(&data.email, &conn).await;
+        if user.as_ref().is_some_and(|u| u.private_key.is_some() || !u.password_hash.is_empty()) {
+            util::sleep_random_anti_enumeration().await;
+        } else {
+            mail::send_register_verify_email(&data.email, &token).await?;
+        }
+
+        Ok(RegisterVerificationResponse::NoContent)
     } else {
-        RegisterVerificationResponse::PlainToken(token)
-    })
+        // If email verification is not required, return the token directly
+        // the clients will use this token to finish the registration
+        Ok(if accepts_json(&accept) {
+            RegisterVerificationResponse::Token(Json(token))
+        } else {
+            RegisterVerificationResponse::PlainToken(token)
+        })
+    }
+}
+
+#[worker::send]
+async fn register_verification_email_clicked(
+    data: Json<RegisterVerificationEmailClickedData>,
+    ip: ClientIp,
+    conn: DbConn,
+) -> EmptyResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+
+    let data = data.into_inner();
+    let token_valid = auth::decode_register_verify(&data.email_verification_token)
+        .is_ok_and(|claims| claims.verified && claims.sub.eq_ignore_ascii_case(&data.email));
+    let user_exists = User::find_by_mail(&data.email, &conn)
+        .await
+        .is_some_and(|user| !user.password_hash.is_empty() || user.private_key.is_some());
+
+    if !token_valid || user_exists {
+        err!("Expired link. Please restart registration or try logging in. You may already have an account")
+    }
+
+    Ok(())
 }
 
 #[worker::send]

@@ -531,6 +531,21 @@ impl User {
     pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
         Self::find_by_uuid_query(uuid, conn).first().await.ok().flatten()
     }
+
+    pub async fn find_by_device_for_email2fa(device_uuid: &super::DeviceId, conn: &DbConn) -> Option<Self> {
+        conn.query(
+            "SELECT users.* FROM twofactor_incomplete
+             INNER JOIN users ON users.uuid = twofactor_incomplete.user_uuid
+             WHERE twofactor_incomplete.device_uuid = ?1
+             ORDER BY twofactor_incomplete.login_time DESC
+             LIMIT 1",
+        )
+        .bind(device_uuid)
+        .first()
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 impl Invitation {

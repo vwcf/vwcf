@@ -56,6 +56,12 @@ pub struct YubikeyClaims {
     pub keys: Vec<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmailClaims {
+    pub email: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DuoData {
     pub host: String, // Duo API hostname
@@ -168,6 +174,26 @@ pub fn validate_duo(token: &str, user_id: &UserId, data: Option<&DuoData>, enabl
     Ok(())
 }
 
+pub async fn email_token(user_id: UserId, email: Option<String>, enabled: bool) -> String {
+    token(
+        user_id,
+        enabled,
+        EmailClaims {
+            email,
+        },
+    )
+    .await
+}
+
+// When disabling we check that it's the correct `email`
+pub fn validate_email(token: &str, user_id: &UserId, email: &str, enabled: bool) -> EmptyResult {
+    let claims = validate::<EmailClaims>(token, user_id, enabled)?;
+    if enabled && claims.email.as_deref() != Some(email) {
+        err!("Invalid verification token: Invalid email");
+    }
+    Ok(())
+}
+
 pub async fn webauthn_token(user_id: UserId, keys: Vec<i32>, enabled: bool) -> String {
     token(
         user_id,
@@ -238,6 +264,9 @@ mod tests {
             test_token(YubikeyClaims {
                 keys: Vec::new(),
             }),
+            test_token(EmailClaims {
+                email: None,
+            }),
         ];
         for (issued, token) in tokens.iter().enumerate() {
             let parsed = [
@@ -245,6 +274,7 @@ mod tests {
                 from_value::<TwoFactorClaims<DuoClaims>>(token.clone()).is_ok(),
                 from_value::<TwoFactorClaims<WebauthnClaims>>(token.clone()).is_ok(),
                 from_value::<TwoFactorClaims<YubikeyClaims>>(token.clone()).is_ok(),
+                from_value::<TwoFactorClaims<EmailClaims>>(token.clone()).is_ok(),
             ];
             for (checked, ok) in parsed.into_iter().enumerate() {
                 assert_eq!(ok, issued == checked, "token {issued} parsed as {checked}");

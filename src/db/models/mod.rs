@@ -10,6 +10,7 @@ mod folder;
 mod send;
 mod two_factor;
 mod two_factor_duo_context;
+mod two_factor_incomplete;
 mod user;
 
 pub use self::archive::{Archive, ArchiveRow};
@@ -30,4 +31,5 @@ pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::send::{Send, SendFileId, SendId, SendType};
 pub use self::two_factor::{TwoFactor, TwoFactorId, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
+pub use self::two_factor_incomplete::TwoFactorIncomplete;
 pub use self::user::{Invitation, KeyId, User, UserId, UserKdfType, UserStampException};

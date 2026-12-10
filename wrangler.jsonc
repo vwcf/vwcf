@@ -28,6 +28,13 @@
   //     "bucket_name": "vwcf"
   //   }
   // ],
+  // Optional: uncomment to send email via Cloudflare Email Service instead of SMTP
+  // (sending to arbitrary recipients requires Workers Paid; also set `SMTP_FROM`).
+  // "send_email": [
+  //   {
+  //     "name": "EMAIL"
+  //   }
+  // ],
   "durable_objects": {
     "bindings": [
       {

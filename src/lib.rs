@@ -17,6 +17,7 @@ mod auth;
 mod config;
 mod crypto;
 mod db;
+mod mail;
 mod ratelimit;
 mod storage;
 mod util;
@@ -84,14 +85,30 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         env
     });
 
+    let config_ready = match config::init_for_scheduled() {
+        Ok(ready) => ready,
+        Err(e) => {
+            error!("Error initializing config for scheduled run: {e:?}");
+            false
+        }
+    };
+
     match db::DbConn::get() {
         Ok(conn) => {
             db::models::Send::purge(&conn).await;
             db::models::AuthRequest::purge_expired_auth_requests(&conn).await;
             db::models::TwoFactorDuoContext::purge_expired_duo_contexts(&conn).await;
-            let challenge_cutoff =
-                chrono::Utc::now().timestamp() - api::core::two_factor::webauthn::WEBAUTHN_CHALLENGE_TTL_SECS;
+            let email_ttl = if config_ready {
+                i64::from(CONFIG.email_expiration_time())
+            } else {
+                600
+            };
+            let challenge_ttl = api::core::two_factor::webauthn::WEBAUTHN_CHALLENGE_TTL_SECS.max(email_ttl);
+            let challenge_cutoff = chrono::Utc::now().timestamp() - challenge_ttl;
             db::models::TwoFactor::purge_expired_challenges(challenge_cutoff, &conn).await;
+            if config_ready {
+                api::core::two_factor::send_incomplete_2fa_notifications(&conn).await;
+            }
         }
         Err(e) => error!("Error getting DB for scheduled purge: {e:?}"),
     }

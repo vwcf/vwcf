@@ -410,16 +410,21 @@ pub struct PasswordOrOtpData {
 }
 
 impl PasswordOrOtpData {
-    pub async fn validate(&self, user: &User, _delete_if_valid: bool, _conn: &DbConn) -> EmptyResult {
+    pub async fn validate(&self, user: &User, delete_if_valid: bool, conn: &DbConn) -> EmptyResult {
         match (self.master_password_hash.as_deref(), self.otp.as_deref()) {
             (Some(pw_hash), None) => {
                 if !user.check_valid_password(pw_hash).await {
                     err!("Invalid password");
                 }
             }
-            (None, Some(_otp)) => {
-                // Protected action OTP (email) is not ported yet
-                err!("Protected action OTP is not supported yet");
+            (None, Some(otp)) => {
+                core::two_factor::protected_actions::validate_protected_action_otp(
+                    otp,
+                    &user.uuid,
+                    delete_if_valid,
+                    conn,
+                )
+                .await?;
             }
             _ => err!("No validation provided"),
         }

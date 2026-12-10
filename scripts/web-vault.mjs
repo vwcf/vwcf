@@ -8,7 +8,7 @@ import { join, relative } from 'node:path';
 import Handlebars from 'handlebars';
 import * as sass from 'sass';
 import semver from 'semver';
-import { CACHE, ROOT, download, envBool, readPin, readWranglerVars, run } from './lib.mjs';
+import { CACHE, ROOT, download, envBool, readPin, readWranglerConfig, run } from './lib.mjs';
 
 const MAX_ASSET_SIZE = 25 * 1024 * 1024; // Workers static assets limit per file
 const TARGET = join(ROOT, 'web-vault');
@@ -16,7 +16,8 @@ const STAMP = join(CACHE, 'web-vault-installed.json');
 
 const { webVault } = readPin();
 const version = webVault.version.replace(/^v/, '');
-const vars = readWranglerVars();
+const wranglerConfig = readWranglerConfig();
+const vars = wranglerConfig.vars ?? {};
 
 if (!isInstalled()) await install();
 mkdirSync(join(TARGET, 'css'), { recursive: true });
@@ -105,14 +106,18 @@ function renderCss() {
     }
   })();
   const yubicoClientId = String(process.env.YUBICO_CLIENT_ID ?? vars.YUBICO_CLIENT_ID ?? '').trim();
+  const smtpHost = String(process.env.SMTP_HOST ?? vars.SMTP_HOST ?? '').trim();
+  const hasEmailBinding = Array.isArray(wranglerConfig.send_email) && wranglerConfig.send_email.some((b) => b?.name === 'EMAIL');
+  const mailEnabled = envBool(vars, '_ENABLE_SMTP', true) && (Boolean(smtpHost) || hasEmailBinding);
+  const mail2faEnabled = envBool(vars, '_ENABLE_EMAIL_2FA', mailEnabled);
 
   const template = hbs.compile(readFileSync(join(dir, 'vaultwarden.scss.hbs'), 'utf8'), { noEscape: true });
   const scss = template({
-    email_change_allowed: false,
+    email_change_allowed: envBool(vars, 'EMAIL_CHANGE_ALLOWED', true),
     emergency_access_allowed: false,
     load_user_scss: true,
-    mail_2fa_enabled: false,
-    mail_enabled: false,
+    mail_2fa_enabled: mail2faEnabled,
+    mail_enabled: mailEnabled,
     sends_allowed: envBool(vars, 'SENDS_ALLOWED', true),
     remember_2fa_disabled: envBool(vars, 'DISABLE_2FA_REMEMBER', false),
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),

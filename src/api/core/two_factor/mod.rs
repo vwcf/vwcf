@@ -2,6 +2,7 @@ use axum::{
     Router,
     routing::{get, post},
 };
+use chrono::{TimeDelta, Utc};
 use data_encoding::BASE32;
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,14 +15,16 @@ use crate::{
     crypto,
     db::{
         DbConn, Query,
-        models::{TwoFactor, TwoFactorType, User},
+        models::{DeviceType, TwoFactor, TwoFactorIncomplete, TwoFactorType, User},
     },
+    mail,
 };
 
 pub mod authenticator;
 pub mod duo;
 pub mod duo_oidc;
-// Email 2FA and Protected Actions OTP are not ported yet (require Email).
+pub mod email;
+pub mod protected_actions;
 pub mod webauthn;
 pub mod yubikey;
 
@@ -67,6 +70,8 @@ pub fn routes() -> Router {
         .route("/two-factor/get-device-verification-settings", get(get_device_verification_settings))
         .merge(authenticator::routes())
         .merge(duo::routes())
+        .merge(email::routes())
+        .merge(protected_actions::routes())
         .merge(webauthn::routes())
         .merge(yubikey::routes())
 }
@@ -115,6 +120,62 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 pub(super) fn generate_recover_code_query<'a>(user: &User, conn: &'a DbConn) -> Query<'a> {
     let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
     User::ensure_totp_recover_query(&user.uuid, &totp_recover, conn)
+}
+
+pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
+    debug!("Sending notifications for incomplete 2FA logins");
+
+    if CONFIG.incomplete_2fa_time_limit() == 0 || !CONFIG.mail_enabled() {
+        return;
+    }
+
+    let now = Utc::now().naive_utc();
+    let Some(time_limit) = TimeDelta::try_minutes(i64::from(CONFIG.incomplete_2fa_time_limit())) else {
+        error!("Failed to calculate the time limit for sending incomplete 2fa attempts");
+        return;
+    };
+    let Some(time_before) = now.checked_sub_signed(time_limit) else {
+        error!("Failed to calculate the timestamp for sending incomplete 2fa attempts");
+        return;
+    };
+
+    let incomplete_logins = match TwoFactorIncomplete::find_logins_before(&time_before, conn).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            error!("Error loading incomplete 2FA logins: {e:?}");
+            return;
+        }
+    };
+
+    for login in incomplete_logins {
+        let Some(user) = User::find_by_uuid(&login.user_uuid, conn).await else {
+            error!("User '{}', not found!", login.user_uuid);
+            drop(login.delete(conn).await);
+            continue;
+        };
+        info!(
+            "User {} did not complete a 2FA login within the configured time limit. IP: {}",
+            user.email, login.ip_address
+        );
+        match mail::send_incomplete_2fa_login(
+            &user.email,
+            &login.ip_address,
+            &login.login_time,
+            &login.device_name,
+            &DeviceType::from_i32(login.device_type).to_string(),
+        )
+        .await
+        {
+            Ok(()) => {
+                if let Err(e) = login.delete(conn).await {
+                    error!("Error deleting incomplete 2FA record: {e:#?}");
+                }
+            }
+            Err(e) => {
+                error!("Error sending incomplete 2FA email: {e:#?}");
+            }
+        }
+    }
 }
 
 // Note: Remembered-device invalidation (`Device::clear_twofactor_remember_if_factor_matches_query`)

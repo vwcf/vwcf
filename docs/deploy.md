@@ -74,6 +74,19 @@ Text Sends work out of the box in D1. To enable cipher attachments and file Send
 2. Uncomment `r2_buckets` in `wrangler.jsonc` and run `pnpm run deploy`. Wrangler creates the
    `vwcf` R2 bucket automatically.
 
+## Optional: email sending
+
+To enable verification emails, login notifications, email two-step login, password hint emails and
+account deletion recovery, configure either:
+
+- **SMTP:** set `SMTP_HOST`, `SMTP_FROM` (and `SMTP_USERNAME` / secret `SMTP_PASSWORD`) in Worker
+  variables and secrets. Works on Workers Free and Paid plans (ports `587` and `465`).
+- **Cloudflare Email Service:** onboard your sending domain in the Cloudflare dashboard, uncomment
+  `send_email` in `wrangler.jsonc` (binding `EMAIL`), set `SMTP_FROM`, and run `pnpm run deploy`.
+  Sending to arbitrary recipients requires Workers Paid.
+
+See [configuration](configuration.md#email) for all email settings.
+
 ## Removing vwcf
 
 ```sh
