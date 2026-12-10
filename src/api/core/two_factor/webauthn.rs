@@ -451,6 +451,11 @@ fn verify_passkey_registration(
     let Ok(attest_format) = AttestationFormat::try_from(fmt.as_str()) else {
         err!("Unsupported WebAuthn attestation format");
     };
+    if matches!(attest_format, AttestationFormat::AndroidSafetyNet) {
+        err!("Unsupported WebAuthn attestation format");
+    }
+    // We always request `attestation: "none"` with no attestation CA verification; enforce empty
+    // `attStmt` for `none` and store `AttestationFormat::None` for any self/unverified statements.
     if matches!(attest_format, AttestationFormat::None) && !att_stmt.is_empty() {
         err!("Invalid WebAuthn none attestation statement");
     }
@@ -560,7 +565,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let state = if let Some(tf) =
         TwoFactor::take_by_user_and_type(&user.uuid, TwoFactorType::WebauthnRegisterChallenge, &conn).await?
     {
-        if tf.last_used > 0 && Utc::now().timestamp() - tf.last_used > WEBAUTHN_CHALLENGE_TTL_SECS {
+        if tf.last_used <= 0 || Utc::now().timestamp() - tf.last_used > WEBAUTHN_CHALLENGE_TTL_SECS {
             err!("WebAuthn registration challenge has expired");
         }
         serde_json::from_str::<PasskeyRegistration>(&tf.data)?
@@ -824,6 +829,22 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
     Ok(Json(serde_json::to_value(response.public_key)?))
 }
 
+/// Returns `true` when two serialized WebAuthn registration lists contain the exact same key IDs
+/// and credential IDs (so only counters or backup flags changed, not the set of registered keys).
+pub fn same_registration_keys(before_json: &str, after_json: &str) -> bool {
+    let (Ok(before), Ok(after)) = (
+        serde_json::from_str::<Vec<WebauthnRegistration>>(before_json),
+        serde_json::from_str::<Vec<WebauthnRegistration>>(after_json),
+    ) else {
+        return false;
+    };
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after.iter())
+            .all(|(a, b)| a.id == b.id && ct_eq(a.credential.cred_id(), b.credential.cred_id()))
+}
+
 /// Validates a WebAuthn login assertion and persists any sign-counter or backup-flag update via
 /// optimistic CAS so concurrent key additions/deletions cannot be overwritten or resurrected.
 /// Returns `Ok(Some(updated_data))` when the stored `twofactor.data` JSON was updated.
@@ -835,7 +856,7 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     let mut state = if let Some(tf) =
         TwoFactor::take_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn).await?
     {
-        if tf.last_used > 0 && Utc::now().timestamp() - tf.last_used > WEBAUTHN_CHALLENGE_TTL_SECS {
+        if tf.last_used <= 0 || Utc::now().timestamp() - tf.last_used > WEBAUTHN_CHALLENGE_TTL_SECS {
             err!(
                 "WebAuthn login challenge has expired",
                 ErrorEvent {
@@ -853,7 +874,11 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
         )
     };
 
-    let rsp: PublicKeyCredentialCopy = serde_json::from_str(response)?;
+    let rsp: PublicKeyCredentialCopy = serde_json::from_str(response).map_err(|e| {
+        Error::from(e).with_event(crate::error::ErrorEvent {
+            event: EventType::UserFailedLogIn2fa,
+        })
+    })?;
     let rsp: PublicKeyCredential = rsp.into();
     let backup_flags = rsp
         .response
@@ -1233,12 +1258,28 @@ mod tests {
             id: 0,
             name: "Key".to_owned(),
             migrated: false,
-            credential: passkey,
+            credential: passkey.clone(),
         }];
+        let before_json = serde_json::to_string(&regs).unwrap();
         assert!(check_and_update_backup_eligible(&assertion, &mut regs, &mut auth_state).unwrap());
         let auth_res = wa.webauthn.finish_passkey_authentication(&assertion, &auth_state).unwrap();
         assert_eq!(auth_res.cred_id().as_slice(), cred_id);
         assert!(auth_res.backup_eligible());
         assert!(auth_res.backup_state());
+
+        // Counter/backup-flag update keeps same_registration_keys true; key removal makes it false.
+        regs[0].credential.update_credential(&auth_res);
+        let after_update_json = serde_json::to_string(&regs).unwrap();
+        assert!(same_registration_keys(&before_json, &after_update_json));
+
+        let mut two_keys = regs.clone();
+        two_keys.push(WebauthnRegistration {
+            id: 1,
+            name: "Key 2".to_owned(),
+            migrated: false,
+            credential: passkey,
+        });
+        let two_keys_json = serde_json::to_string(&two_keys).unwrap();
+        assert!(!same_registration_keys(&two_keys_json, &after_update_json));
     }
 }

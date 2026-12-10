@@ -244,10 +244,10 @@ impl TwoFactor {
     }
 
     /// Removes abandoned WebAuthn register/login challenge rows whose creation timestamp (`last_used`)
-    /// is older than `cutoff_timestamp`.
+    /// is older than `cutoff_timestamp` (including imported rows with `last_used = 0`).
     pub async fn purge_expired_challenges(cutoff_timestamp: i64, conn: &DbConn) {
         if let Err(e) = conn
-            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2) AND last_used > 0 AND last_used < ?3")
+            .query("DELETE FROM twofactor WHERE atype IN (?1, ?2) AND last_used < ?3")
             .bind(TwoFactorType::WebauthnRegisterChallenge as i32)
             .bind(TwoFactorType::WebauthnLoginChallenge as i32)
             .bind(cutoff_timestamp)

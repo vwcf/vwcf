@@ -56,7 +56,7 @@ impl TwoFactorDuoContext {
 
     pub async fn purge_expired_duo_contexts(conn: &DbConn) {
         let now = Utc::now().timestamp();
-        if let Err(e) = conn.query("DELETE FROM twofactor_duo_ctx WHERE exp < ?").bind(now).execute().await {
+        if let Err(e) = conn.query("DELETE FROM twofactor_duo_ctx WHERE exp <= ?").bind(now).execute().await {
             error!("Error purging expired Duo authentication contexts: {e:?}");
         }
     }

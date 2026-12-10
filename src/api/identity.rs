@@ -467,6 +467,7 @@ async fn twofactor_auth(
         Some(TwoFactorType::Webauthn) => {
             if let Some(updated_data) = webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?
                 && let Some(snapshot) = factor_snapshots.iter_mut().find(|s| s.atype == TwoFactorType::Webauthn as i32)
+                && webauthn::same_registration_keys(&snapshot.data, &updated_data)
             {
                 snapshot.data = updated_data;
             }

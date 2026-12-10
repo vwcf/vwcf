@@ -120,6 +120,13 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
 
     two_factor::validate_duo(&data.user_verification_token, &user.uuid, None, false)?;
 
+    let existing = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Duo, &conn).await?;
+    if let Some(ref existing_tf) = existing
+        && !matches!(to_user_duo_data(existing_tf), DuoStatus::Disabled(_))
+    {
+        err!("Duo 2FA is already enabled");
+    }
+
     let (data, data_str) = if check_duo_fields_custom(&data) {
         let data_req: DuoData = data.into();
         if !is_valid_duo_host(&data_req.host) {
@@ -134,10 +141,24 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
         err!("Global Duo credentials are not configured");
     };
 
-    let twofactor = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, data_str);
-    conn.batch(vec![twofactor.save_query(&conn), generate_recover_code_query(&user, &conn)])
+    // Never overwrite an active Duo configuration with a stale `enabled: false` token; only insert
+    // fresh or replace an already-disabled stale row via CAS, batched with recovery code generation.
+    let results = if let Some(existing_tf) = existing {
+        conn.batch_results(vec![
+            existing_tf.compare_and_swap_data_query(&existing_tf.data, &data_str, &conn),
+            generate_recover_code_query(&user, &conn),
+        ])
         .await
-        .map_res("Error saving Duo twofactor")?;
+        .map_res("Error saving Duo twofactor")?
+    } else {
+        let twofactor = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, data_str);
+        conn.batch_results(vec![twofactor.insert_new_query(&conn), generate_recover_code_query(&user, &conn)])
+            .await
+            .map_res("Error saving Duo twofactor")?
+    };
+    if !TwoFactor::row_affected(&results[0])? {
+        err!("Duo 2FA is already enabled");
+    }
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -162,13 +183,13 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Duo, &conn).await? {
         // Apply the same transformation as in `get_duo` to check we are disabling the correct one
-        let duo = match to_user_duo_data(&twofactor) {
-            DuoStatus::Global(_) => Some(DuoData::secret()),
-            DuoStatus::User(data) => Some(data.obscure()),
-            DuoStatus::Disabled(_) => None,
+        let (enabled, duo) = match to_user_duo_data(&twofactor) {
+            DuoStatus::Global(_) => (true, Some(DuoData::secret())),
+            DuoStatus::User(data) => (true, Some(data.obscure())),
+            DuoStatus::Disabled(_) => (false, None),
         };
 
-        two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
+        two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), enabled)?;
 
         let results = conn
             .batch_results(vec![
@@ -182,9 +203,10 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
             ])
             .await
             .map_res("Error deleting Duo twofactor")?;
-        if TwoFactor::row_affected(&results[1])? {
-            log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+        if !TwoFactor::row_affected(&results[1])? {
+            err!("Duo configuration changed concurrently, please try again");
         }
+        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
     } else {
         two_factor::validate_duo(&data.user_verification_token, &user.uuid, None, false)?;
     }
@@ -245,7 +267,15 @@ async fn get_user_duo_data(user_id: &UserId, conn: &DbConn) -> ApiResult<DuoStat
 }
 
 fn to_user_duo_data(twofactor: &TwoFactor) -> DuoStatus {
-    // If the user has the required values, we use those
+    // Only empty `data` rows opt into global Duo credentials; invalid non-empty per-user rows
+    // must never silently fall back to global credentials.
+    if twofactor.data.is_empty() {
+        return match DuoData::global() {
+            Some(global) => DuoStatus::Global(global),
+            None => DuoStatus::Disabled(false),
+        };
+    }
+
     if let Ok(mut data) = serde_json::from_str::<DuoData>(&twofactor.data)
         && is_valid_duo_host(&data.host)
         && !data.ik.is_empty()
@@ -255,13 +285,7 @@ fn to_user_duo_data(twofactor: &TwoFactor) -> DuoStatus {
         return DuoStatus::User(data);
     }
 
-    // Otherwise, we try to use the globals
-    if let Some(global) = DuoData::global() {
-        return DuoStatus::Global(global);
-    }
-
-    // If there are no globals configured, just disable it
-    DuoStatus::Disabled(false)
+    DuoStatus::Disabled(DuoData::global().is_some())
 }
 
 pub(crate) async fn get_duo_keys_email(email: &str, conn: &DbConn) -> ApiResult<(String, String, String)> {

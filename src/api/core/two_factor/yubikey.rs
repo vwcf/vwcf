@@ -82,7 +82,7 @@ pub struct YubikeyMetadata {
 
 fn parse_yubikeys(data: &EnableYubikeyData) -> Vec<String> {
     let data_keys = [&data.key1, &data.key2, &data.key3, &data.key4, &data.key5];
-    data_keys.into_iter().flatten().filter(|e| !e.is_empty()).cloned().collect()
+    data_keys.into_iter().flatten().map(|e| e.trim()).filter(|e| !e.is_empty()).map(str::to_owned).collect()
 }
 
 fn jsonify_yubikeys(yubikeys: Vec<String>) -> Value {
@@ -174,12 +174,16 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
         Vec::new()
     };
 
-    // Ensure newly submitted keys are valid OTPs; already-registered 12-char key IDs can be kept as-is.
+    // Ensure newly submitted keys are valid 44-char OTPs (matching `validate_yubikey_login`);
+    // already-registered 12-char key IDs can be kept as-is.
     for yubikey in &yubikeys {
         if yubikey.is_empty()
             || (yubikey.is_ascii() && yubikey.len() == 12 && existing_keys.iter().any(|k| k == yubikey))
         {
             continue;
+        }
+        if !yubikey.is_ascii() || yubikey.len() != 44 {
+            err!("Invalid Yubikey OTP length");
         }
 
         verify_yubikey_otp(yubikey.to_owned()).await.map_res("Invalid Yubikey OTP provided")?;

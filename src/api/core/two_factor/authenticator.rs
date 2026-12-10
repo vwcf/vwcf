@@ -293,10 +293,10 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
                 ])
                 .await
                 .map_res("Error deleting authenticator twofactor")?;
-            if TwoFactor::row_affected(&results[1])? {
-                log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn)
-                    .await;
+            if !TwoFactor::row_affected(&results[1])? {
+                err!("Authenticator configuration changed concurrently, please try again");
             }
+            log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
         } else {
             err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));
         }

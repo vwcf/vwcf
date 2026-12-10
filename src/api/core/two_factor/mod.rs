@@ -40,12 +40,11 @@ pub fn is_twofactor_provider_usable(provider_type: TwoFactorType, provider_data:
     match provider_type {
         TwoFactorType::Authenticator | TwoFactorType::RecoveryCode => true,
         TwoFactorType::Email => CONFIG._enable_email_2fa(),
-        TwoFactorType::Duo | TwoFactorType::OrganizationDuo => {
-            provider_data
-                .and_then(|raw| serde_json::from_str::<DuoProviderData>(raw).ok())
-                .is_some_and(|duo| is_valid_duo_host(&duo.host) && !duo.ik.is_empty() && !duo.sk.is_empty())
-                || has_global_duo_credentials()
-        }
+        TwoFactorType::Duo | TwoFactorType::OrganizationDuo => match provider_data {
+            Some("") | None => has_global_duo_credentials(),
+            Some(raw) => serde_json::from_str::<DuoProviderData>(raw)
+                .is_ok_and(|duo| is_valid_duo_host(&duo.host) && !duo.ik.is_empty() && !duo.sk.is_empty()),
+        },
         TwoFactorType::YubiKey => {
             CONFIG._enable_yubico() && CONFIG.yubico_client_id().is_some() && CONFIG.yubico_secret_key().is_some()
         }

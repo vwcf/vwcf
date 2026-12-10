@@ -104,29 +104,37 @@ async function fetchBytes(url, method = 'GET') {
 }
 
 // Production wrangler.jsonc enforces LOGIN_RATELIMIT = 10 password grants per 60s per IP.
-// When testing a deployed Worker (VWCF_URL without VWCF_LOCAL_E2E), pace password grants so
-// the suite stays under the production limit instead of failing with HTTP 429.
+// When testing a deployed Worker (VWCF_URL without VWCF_LOCAL_E2E), serialize and pace password
+// grants so the suite stays under the production limit instead of failing with HTTP 429.
 const passwordGrantTimestamps = [];
-async function pacePasswordGrant() {
-  if (LOCAL_E2E) return;
-  const windowMs = 62_000;
-  const now = Date.now();
-  while (passwordGrantTimestamps.length > 0 && now - passwordGrantTimestamps[0] >= windowMs) {
-    passwordGrantTimestamps.shift();
-  }
-  if (passwordGrantTimestamps.length >= 9) {
-    const waitMs = windowMs - (now - passwordGrantTimestamps[0]);
-    if (waitMs > 0) {
-      step(`waiting ${Math.ceil(waitMs / 1000)}s for remote LOGIN_RATELIMIT window`);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+let paceQueue = Promise.resolve();
+function pacePasswordGrant(slots = 1) {
+  if (LOCAL_E2E) return Promise.resolve();
+  const run = async () => {
+    const windowMs = 62_000;
+    const limit = 9;
+    for (;;) {
+      const now = Date.now();
+      while (passwordGrantTimestamps.length > 0 && now - passwordGrantTimestamps[0] >= windowMs) {
+        passwordGrantTimestamps.shift();
+      }
+      if (passwordGrantTimestamps.length + slots <= limit) break;
+      const dropIdx = passwordGrantTimestamps.length + slots - limit - 1;
+      const waitMs = windowMs - (now - passwordGrantTimestamps[dropIdx]);
+      if (waitMs > 0) {
+        step(`waiting ${Math.ceil(waitMs / 1000)}s for remote LOGIN_RATELIMIT window`);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
     }
-    passwordGrantTimestamps.shift();
-  }
-  passwordGrantTimestamps.push(Date.now());
+    const ts = Date.now();
+    for (let i = 0; i < slots; i++) passwordGrantTimestamps.push(ts);
+  };
+  paceQueue = paceQueue.then(run, run);
+  return paceQueue;
 }
 
-async function apiRaw(path, { method, form, json, token, headers = {} } = {}) {
-  if (path === '/identity/connect/token' && form?.grant_type === 'password') {
+async function apiRaw(path, { method, form, json, token, headers = {}, skipPace = false } = {}) {
+  if (!skipPace && path === '/identity/connect/token' && form?.grant_type === 'password') {
     await pacePasswordGrant();
   }
   const init = {
@@ -2181,13 +2189,6 @@ async function twoFactor(masterPasswordHash) {
   assert.ok(!cssText.includes('.providers-2fa-7'), 'WebAuthn 2FA should be visible in static CSS');
 
   // 1. Authenticator (TOTP) setup + replay guard + Remember Device + Bitwarden CLI 2FA login
-  // Wait briefly if near the end of a 30s TOTP boundary so T-1, T, T+1 stay stable across steps.
-  const secInStep = Math.floor(Date.now() / 1000) % 30;
-  if (secInStep >= 26) {
-    await new Promise((r) => setTimeout(r, (30 - secInStep) * 1000 + 250));
-  }
-  const nowSec = Math.floor(Date.now() / 1000);
-
   // Wrong password rejected on get-authenticator
   const badPwAuth = await apiRaw('/api/two-factor/get-authenticator', {
     token,
@@ -2212,14 +2213,28 @@ async function twoFactor(masterPasswordHash) {
   assert.notEqual(staleAuthSetup.authenticator.key, authSetup.authenticator.key);
 
   const totpKey = authSetup.authenticator.key;
-  const codePrev = generateTotp(totpKey, nowSec - 30);
-  const codeCurr = generateTotp(totpKey, nowSec);
-  const codeNext = generateTotp(totpKey, nowSec + 30);
+
+  // Reserve 4 remote pacing slots BEFORE sampling TOTP time so remote pacing never sleeps mid-window.
+  await pacePasswordGrant(4);
+  const secInStep = Math.floor(Date.now() / 1000) % 30;
+  if (secInStep >= 25) {
+    await new Promise((r) => setTimeout(r, (30 - secInStep) * 1000 + 250));
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currStep = Math.floor(nowSec / 30);
+  const codePrev = generateTotp(totpKey, (currStep - 1) * 30);
+  const codeCurr = generateTotp(totpKey, currStep * 30);
+  const codeNext = generateTotp(totpKey, (currStep + 1) * 30);
+  const validCodes = new Set([codePrev, codeCurr, codeNext]);
+  let invalidTotp = '000000';
+  while (validCodes.has(invalidTotp)) {
+    invalidTotp = String((Number(invalidTotp) + 1) % 1_000_000).padStart(6, '0');
+  }
 
   // Invalid TOTP code rejected during activation
   const badActivate = await apiRaw('/api/two-factor/authenticator', {
     token,
-    json: { key: totpKey, token: '000000', userVerificationToken: authSetup.userVerificationToken },
+    json: { key: totpKey, token: invalidTotp, userVerificationToken: authSetup.userVerificationToken },
   });
   assert.equal(badActivate.status, 400);
 
@@ -2236,7 +2251,7 @@ async function twoFactor(masterPasswordHash) {
     token,
     json: {
       key: staleAuthSetup.authenticator.key,
-      token: generateTotp(staleAuthSetup.authenticator.key, nowSec),
+      token: generateTotp(staleAuthSetup.authenticator.key, currStep * 30),
       userVerificationToken: staleAuthSetup.userVerificationToken,
     },
   });
@@ -2266,6 +2281,7 @@ async function twoFactor(masterPasswordHash) {
 
   // Password login without 2FA returns 400 with TwoFactorProviders: ["0"]
   const promptRes = await apiRaw('/identity/connect/token', {
+    skipPace: true,
     form: {
       grant_type: 'password',
       username: email,
@@ -2285,6 +2301,7 @@ async function twoFactor(masterPasswordHash) {
 
   // Replaying the T-1 code used during activation must fail
   const replayPrev = await apiRaw('/identity/connect/token', {
+    skipPace: true,
     form: {
       grant_type: 'password',
       username: email,
@@ -2302,6 +2319,7 @@ async function twoFactor(masterPasswordHash) {
 
   // Login with current TOTP step + twoFactorRemember=1 succeeds and returns TwoFactorToken
   const totpLogin = await api('/identity/connect/token', {
+    skipPace: true,
     form: {
       grant_type: 'password',
       username: email,
@@ -2320,9 +2338,11 @@ async function twoFactor(masterPasswordHash) {
   assert.ok(totpLogin.TwoFactorToken, 'twoFactorRemember=1 must return TwoFactorToken');
   const rememberToken = totpLogin.TwoFactorToken;
   token = totpLogin.access_token;
+  const totpLastUsedStep = currStep;
 
   // Replaying codeCurr immediately must fail
   const replayCurr = await apiRaw('/identity/connect/token', {
+    skipPace: true,
     form: {
       grant_type: 'password',
       username: email,
@@ -2374,14 +2394,19 @@ async function twoFactor(masterPasswordHash) {
   assert.equal(rememberOtherDevice.status, 400);
   assert.deepEqual(JSON.parse(rememberOtherDevice.text).TwoFactorProviders, ['0']);
 
-  // Official Bitwarden CLI login with TOTP (--method 0 --code <codeNext>)
+  // Official Bitwarden CLI login with TOTP (--method 0 --code <fresh unused step>)
   {
     const { bw, cleanup } = bitwardenCli();
     try {
       step('Bitwarden CLI: log in with TOTP two-step login');
       bw(['config', 'server', BASE_URL]);
       await pacePasswordGrant();
-      const cliSession = bw(['login', email, password, '--method', '0', '--code', codeNext, '--raw']);
+      const cliStep = Math.max(Math.floor(Date.now() / 1000 / 30), totpLastUsedStep + 1);
+      while (cliStep > Math.floor(Date.now() / 1000 / 30) + 1) {
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      const cliCode = generateTotp(totpKey, cliStep * 30);
+      const cliSession = bw(['login', email, password, '--method', '0', '--code', cliCode, '--raw']);
       assert.ok(cliSession.length > 0);
       bw(['sync', '--force', '--session', cliSession]);
     } finally {
@@ -2531,6 +2556,82 @@ async function twoFactor(masterPasswordHash) {
   });
   assert.equal(waReplay.status, 400);
 
+  // WebAuthn bad signature and counter rollback (clone detection) must fail
+  const waBadSigPrompt = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  const waBadSigChallenge = JSON.parse(waBadSigPrompt.text).TwoFactorProviders2['7'].challenge;
+  const wrongWaKeyPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const waBadSigAssertion = createSyntheticWebauthnAssertion(
+    rpId,
+    rpOrigin,
+    waBadSigChallenge,
+    wrongWaKeyPair,
+    waCredId,
+    3,
+  );
+  const waBadSigRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '7',
+      twoFactorToken: JSON.stringify(waBadSigAssertion),
+    },
+  });
+  assert.equal(waBadSigRes.status, 400);
+
+  const waRollbackPrompt = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  const waRollbackChallenge = JSON.parse(waRollbackPrompt.text).TwoFactorProviders2['7'].challenge;
+  const waRollbackAssertion = createSyntheticWebauthnAssertion(
+    rpId,
+    rpOrigin,
+    waRollbackChallenge,
+    waKeyPair,
+    waCredId,
+    1,
+  );
+  const waRollbackRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '7',
+      twoFactorToken: JSON.stringify(waRollbackAssertion),
+    },
+  });
+  assert.equal(waRollbackRes.status, 400);
+
   // 3. Login with Device + 2FA: approved auth request prompts 2FA without consuming the auth request
   const lwdCode = randomBytes(16).toString('base64');
   const lwdReq = await api('/api/auth-requests/', {
@@ -2581,14 +2682,45 @@ async function twoFactor(masterPasswordHash) {
   assert.ok(lwdDone.access_token);
   token = lwdDone.access_token;
 
-  // Deleting the WebAuthn key clears remembered device tokens across the user's devices
+  // Register a second WebAuthn key, delete key 0 via DELETE /webauthn (clearing remembered tokens),
+  // then clear the remaining key via DELETE /webauthn/all.
+  const waChallenge2 = await api('/api/two-factor/get-webauthn-challenge', {
+    token,
+    json: { userVerificationToken: waInfoAfter.userVerificationToken },
+  });
+  const waKeyPair2 = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const waCredId2 = randomBytes(32);
+  const waRegResp2 = createSyntheticWebauthnCredential(
+    rpId,
+    rpOrigin,
+    waChallenge2.options.challenge,
+    waKeyPair2,
+    waCredId2,
+    1,
+  );
+  const waActivated2 = await api('/api/two-factor/webauthn', {
+    token,
+    json: {
+      id: 1,
+      name: 'E2E Passkey 2',
+      deviceResponse: waRegResp2,
+      userVerificationToken: waInfoAfter.userVerificationToken,
+    },
+  });
+  assert.equal(waActivated2.webAuthn.keys.length, 2);
+
+  const waInfoTwoKeys = await api('/api/two-factor/get-webauthn', {
+    token,
+    json: { masterPasswordHash },
+  });
   const waDel = await api('/api/two-factor/webauthn', {
     method: 'DELETE',
     token,
-    json: { id: 0, userVerificationToken: waInfoAfter.userVerificationToken },
+    json: { id: 0, userVerificationToken: waInfoTwoKeys.userVerificationToken },
   });
-  assert.equal(waDel.webAuthn.enabled, false);
-  assert.deepEqual(waDel.webAuthn.keys, []);
+  assert.equal(waDel.webAuthn.enabled, true);
+  assert.equal(waDel.webAuthn.keys.length, 1);
+  assert.equal(waDel.webAuthn.keys[0].id, 1);
 
   const rememberAfterDel = await apiRaw('/identity/connect/token', {
     form: {
@@ -2605,7 +2737,19 @@ async function twoFactor(masterPasswordHash) {
     },
   });
   assert.equal(rememberAfterDel.status, 400);
-  assert.deepEqual(JSON.parse(rememberAfterDel.text).TwoFactorProviders, ['0']);
+  assert.deepEqual(JSON.parse(rememberAfterDel.text).TwoFactorProviders, ['0', '7']);
+
+  const waInfoOneKey = await api('/api/two-factor/get-webauthn', {
+    token,
+    json: { masterPasswordHash },
+  });
+  const waDelAll = await api('/api/two-factor/webauthn/all', {
+    method: 'DELETE',
+    token,
+    json: { userVerificationToken: waInfoOneKey.userVerificationToken },
+  });
+  assert.equal(waDelAll.webAuthn.enabled, false);
+  assert.deepEqual(waDelAll.webAuthn.keys, []);
 
   // 4. YubiKey OTP end-to-end against local mock Yubico server (when configured)
   if (YUBICO_MOCK_URL) {
@@ -2621,10 +2765,23 @@ async function twoFactor(masterPasswordHash) {
     const ykOtpActivate = `${ykId}defghijklnrtuvcbdefghijklnrtuvcb`;
     const ykOtpActivate2 = `${ykId2}defghijklnrtuvcbdefghijklnrtuvcb`;
     const ykOtpLogin = `${ykId}efghijklnrtuvcbdefghijklnrtuvcbc`;
+
+    // Non-44-char YubiKey OTPs must be rejected during activation
+    const ykShort = await apiRaw('/api/two-factor/yubikey', {
+      token,
+      json: {
+        key1: `${ykId}shortotp`,
+        nfc: true,
+        userVerificationToken: ykInfo.userVerificationToken,
+      },
+    });
+    assert.equal(ykShort.status, 400);
+
+    // Leading/trailing whitespace around a valid 44-char OTP is trimmed before extracting the 12-char ID
     const ykActivated = await api('/api/two-factor/yubikey', {
       token,
       json: {
-        key1: ykOtpActivate,
+        key1: `  ${ykOtpActivate}  `,
         key2: ykOtpActivate2,
         nfc: true,
         userVerificationToken: ykInfo.userVerificationToken,
@@ -2742,7 +2899,15 @@ async function twoFactor(masterPasswordHash) {
   });
   assert.equal(duoInfo.duo.enabled, false);
   assert.ok(duoInfo.userVerificationToken);
-  for (const host of ['https://evil.example.com/path', 'evil.example.com', 'internal.corp', 'duosecurity.com']) {
+  for (const host of [
+    'https://evil.example.com/path',
+    'evil.example.com',
+    'internal.corp',
+    'duosecurity.com',
+    'api-\r\n1234.duosecurity.com',
+    'api\t1234.duosecurity.com',
+    'api%2d1234.duosecurity.com',
+  ]) {
     const badDuoHost = await apiRaw('/api/two-factor/duo', {
       token,
       json: {
@@ -2754,6 +2919,43 @@ async function twoFactor(masterPasswordHash) {
     });
     assert.equal(badDuoHost.status, 400, `Duo host '${host}' should be rejected`);
   }
+
+  // Disable Authenticator via DELETE /two-factor/authenticator, verify 2FA is off, then re-enable
+  // a fresh authenticator key (verifying existing recoveryCode is preserved).
+  const authBeforeDel = await api('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(authBeforeDel.authenticator.enabled, true);
+  await api('/api/two-factor/authenticator', {
+    method: 'DELETE',
+    token,
+    json: {
+      key: authBeforeDel.authenticator.key,
+      userVerificationToken: authBeforeDel.userVerificationToken,
+    },
+  });
+  assert.deepEqual((await api('/api/two-factor', { token })).data, []);
+  assert.equal((await api('/api/accounts/profile', { token })).twoFactorEnabled, false);
+
+  const authReSetup = await api('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(authReSetup.authenticator.enabled, false);
+  await api('/api/two-factor/authenticator', {
+    token,
+    json: {
+      key: authReSetup.authenticator.key,
+      token: generateTotp(authReSetup.authenticator.key, Math.floor(Date.now() / 1000)),
+      userVerificationToken: authReSetup.userVerificationToken,
+    },
+  });
+  assert.equal(
+    (await api('/api/two-factor/get-recover', { token, json: { masterPasswordHash } })).code,
+    recoveryCode,
+    're-enabling 2FA must preserve the existing recovery code',
+  );
 
   // 6. Recovery code (with spaces & lowercase) is single-use even under concurrent logins,
   // disables all remaining 2FA providers, and clears totp_recover
@@ -2790,9 +2992,10 @@ async function twoFactor(masterPasswordHash) {
     twoFactorToken: spacedRecovery,
     twoFactorRemember: '1',
   };
+  await pacePasswordGrant(2);
   const [recA, recB] = await Promise.all([
-    apiRaw('/identity/connect/token', { form: recoveryForm }),
-    apiRaw('/identity/connect/token', { form: recoveryForm }),
+    apiRaw('/identity/connect/token', { form: recoveryForm, skipPace: true }),
+    apiRaw('/identity/connect/token', { form: recoveryForm, skipPace: true }),
   ]);
   const recStatuses = [recA.status, recB.status].sort((a, b) => a - b);
   assert.deepEqual(recStatuses, [200, 400], 'concurrent recovery logins must allow exactly one to succeed');

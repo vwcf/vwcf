@@ -479,6 +479,7 @@ fn validate_https_or_loopback_uri(name: &str, value: &str) -> Result<(), Error> 
         || url.query().is_some()
         || url.fragment().is_some()
         || value.trim() != value
+        || value.bytes().any(|b| b.is_ascii_control())
     {
         err!(format!("Invalid URL format for `{name}`."))
     }
@@ -486,18 +487,13 @@ fn validate_https_or_loopback_uri(name: &str, value: &str) -> Result<(), Error> 
 }
 
 /// Validates a Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`, matching Duo's
-/// documented API domains and the web vault's CSP, without scheme, port, path, or userinfo).
+/// documented API domains and the web vault's CSP, without scheme, port, path, userinfo,
+/// control characters, or percent-encoding).
 pub fn is_valid_duo_host(host: &str) -> bool {
     if host.is_empty()
-        || !host.is_ascii()
-        || host.trim() != host
-        || host.contains('/')
-        || host.contains('?')
-        || host.contains('#')
-        || host.contains('@')
-        || host.contains('\\')
-        || host.contains(':')
+        || host.len() > 253
         || host.ends_with('.')
+        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
     {
         return false;
     }
@@ -507,7 +503,8 @@ pub fn is_valid_duo_host(host: &str) -> bool {
     let Some(domain) = url.domain() else {
         return false;
     };
-    if url.port().is_some()
+    if !domain.eq_ignore_ascii_case(host)
+        || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
         || url.path() != "/"
@@ -776,6 +773,12 @@ mod tests {
         yubi_bad_server.yubico_server = Some("http://api.yubico.com/verify".to_owned());
         assert!(validate_config(&yubi_bad_server).is_err());
 
+        let mut yubi_ctrl = default_items();
+        yubi_ctrl.yubico_client_id = Some("12345".to_owned());
+        yubi_ctrl.yubico_secret_key = Some("c2VjcmV0".to_owned());
+        yubi_ctrl.yubico_server = Some("https://api.yubico.com/\r\nverify".to_owned());
+        assert!(validate_config(&yubi_ctrl).is_err());
+
         // Duo global credentials all-or-nothing and hostname validation
         let mut duo_ok = default_items();
         duo_ok.duo_host = Some("api-1234.duosecurity.com".to_owned());
@@ -787,6 +790,8 @@ mod tests {
         duo_partial.duo_host = Some("api-1234.duosecurity.com".to_owned());
         assert!(validate_config(&duo_partial).is_err());
 
+        let too_long_duo_host =
+            format!("{}.{}.{}.{}.duosecurity.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60));
         for bad_host in [
             "",
             "https://api.duosecurity.com",
@@ -805,7 +810,11 @@ mod tests {
             "-bad.duosecurity.com",
             "bad-.duosecurity.com",
             "api..duosecurity.com",
+            "api-\r\n1234.duosecurity.com",
+            "api\t1234.duosecurity.com",
+            "api%2d1234.duosecurity.com",
             " api.duosecurity.com",
+            too_long_duo_host.as_str(),
         ] {
             assert!(!is_valid_duo_host(bad_host), "expected `{bad_host}` to be rejected");
         }
