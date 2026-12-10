@@ -20,11 +20,14 @@ pub use self::auth_request::{
 };
 pub use self::cipher::{ArchiveUpdate, Cipher, CipherId, RepromptType};
 pub use self::collection::CollectionId;
-pub use self::device::{Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId};
+pub use self::device::{
+    AuthRequestGuard, Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId, RememberTokenGuard,
+    TwoFactorSnapshot,
+};
 pub use self::event::EventType;
 pub use self::favorite::{Favorite, FavoriteCipherRow};
 pub use self::folder::{Folder, FolderCipher, FolderId};
 pub use self::send::{Send, SendFileId, SendId, SendType};
-pub use self::two_factor::{TwoFactor, TwoFactorType};
+pub use self::two_factor::{TwoFactor, TwoFactorId, TwoFactorType};
 pub use self::two_factor_duo_context::TwoFactorDuoContext;
 pub use self::user::{Invitation, KeyId, User, UserId, UserKdfType, UserStampException};

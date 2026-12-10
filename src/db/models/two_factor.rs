@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::{
     api::{ApiResult, EmptyResult},
-    db::{DbConn, Query, id_to_sql, sqlite},
+    db::{DbConn, Query, first_row, id_to_sql, sqlite},
     error::MapResult,
 };
 
@@ -88,9 +88,15 @@ impl TwoFactor {
     }
 }
 
+#[derive(Deserialize)]
+struct TwoFactorIdRow {
+    #[allow(dead_code, reason = "Only row presence is checked")]
+    uuid: TwoFactorId,
+}
+
 /// Database methods
 impl TwoFactor {
-    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+    pub fn save_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
         conn.query(
             "INSERT INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -102,51 +108,87 @@ impl TwoFactor {
         .bind(self.enabled)
         .bind(&self.data)
         .bind(self.last_used)
-        .execute()
-        .await
-        .map_res("Error saving twofactor")
     }
 
-    /// Inserts a new 2FA provider row only if `(user_uuid, atype)` does not already exist.
-    pub async fn insert_new(&self, conn: &DbConn) -> ApiResult<bool> {
-        let changed: usize = conn
-            .query(
-                "INSERT OR IGNORE INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .bind(&self.uuid)
-            .bind(&self.user_uuid)
-            .bind(self.atype)
-            .bind(self.enabled)
-            .bind(&self.data)
-            .bind(self.last_used)
-            .execute()
-            .await
-            .map_res("Error saving twofactor")?;
-        Ok(changed == 1)
+    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+        self.save_query(conn).execute().await.map_res("Error saving twofactor")
     }
 
-    /// Atomically advances `last_used` for an existing TOTP provider so concurrent replays of the
-    /// same time step cannot both succeed.
+    /// Inserts a new 2FA provider row only if `(user_uuid, atype)` does not already exist,
+    /// returning the inserted row's UUID when inserted.
+    pub fn insert_new_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "INSERT OR IGNORE INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            RETURNING uuid",
+        )
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(self.enabled)
+        .bind(&self.data)
+        .bind(self.last_used)
+    }
+
+    pub fn row_affected(result: &worker::D1Result) -> ApiResult<bool> {
+        Ok(first_row::<TwoFactorIdRow>(result).map_res("Error updating twofactor")?.is_some())
+    }
+
+    /// Atomically advances `last_used` for an existing enabled TOTP provider matching `self.data`,
+    /// so concurrent replays or logins racing with disable/replacement cannot both succeed.
     pub async fn update_last_used(&self, new_last_used: i64, conn: &DbConn) -> ApiResult<bool> {
         let changed: usize = conn
-            .query("UPDATE twofactor SET last_used = ?1 WHERE uuid = ?2 AND user_uuid = ?3 AND atype = ?4 AND last_used < ?1")
+            .query(
+                "UPDATE twofactor
+                SET last_used = ?1
+                WHERE uuid = ?2 AND user_uuid = ?3 AND atype = ?4 AND enabled = 1 AND data = ?5 AND last_used < ?1",
+            )
             .bind(new_last_used)
             .bind(&self.uuid)
             .bind(&self.user_uuid)
             .bind(self.atype)
+            .bind(&self.data)
             .execute()
             .await
             .map_res("Error updating twofactor")?;
         Ok(changed == 1)
     }
 
-    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.query("DELETE FROM twofactor WHERE uuid = ?")
-            .bind(&self.uuid)
-            .execute()
+    /// Atomically updates `data` only if it still matches `expected_data`.
+    pub fn compare_and_swap_data_query<'a>(&self, expected_data: &str, new_data: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE twofactor
+            SET data = ?1
+            WHERE uuid = ?2 AND user_uuid = ?3 AND atype = ?4 AND data = ?5
+            RETURNING uuid",
+        )
+        .bind(new_data)
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(expected_data)
+    }
+
+    pub async fn compare_and_swap_data(&self, expected_data: &str, new_data: &str, conn: &DbConn) -> ApiResult<bool> {
+        let updated: Option<TwoFactorIdRow> = self
+            .compare_and_swap_data_query(expected_data, new_data, conn)
+            .first()
             .await
-            .map_res("Error deleting twofactor")
+            .map_res("Error updating twofactor")?;
+        Ok(updated.is_some())
+    }
+
+    /// Atomically deletes this row only if `data` still matches `expected_data`.
+    pub fn delete_if_data_matches_query<'a>(&self, expected_data: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "DELETE FROM twofactor
+            WHERE uuid = ?1 AND user_uuid = ?2 AND atype = ?3 AND data = ?4
+            RETURNING uuid",
+        )
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(expected_data)
     }
 
     /// Atomically loads and removes a single-use challenge row for `(user_uuid, atype)`.
@@ -164,8 +206,8 @@ impl TwoFactor {
     }
 
     pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
-        conn.query("SELECT * FROM twofactor WHERE user_uuid = ? AND atype < 1000") // Filter implementation types
-            .bind(user_uuid)
+        // Deterministic ordering by `atype ASC` so default provider selection is stable.
+        conn.query("SELECT * FROM twofactor WHERE user_uuid = ? AND atype < 1000 ORDER BY atype ASC").bind(user_uuid)
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
@@ -185,8 +227,20 @@ impl TwoFactor {
             .map_res("Error loading twofactor")
     }
 
-    pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
-        conn.query("DELETE FROM twofactor WHERE user_uuid = ?").bind(user_uuid)
+    /// Deletes all 2FA rows for `user_uuid` only while `users.totp_recover` still matches
+    /// `expected_recover`, for atomic batching with `User::consume_totp_recover_query`.
+    pub fn delete_all_by_user_if_recover_matches_query<'a>(
+        user_uuid: &UserId,
+        expected_recover: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "DELETE FROM twofactor
+            WHERE user_uuid = ?1
+              AND EXISTS (SELECT 1 FROM users WHERE uuid = ?1 AND totp_recover = ?2)",
+        )
+        .bind(user_uuid)
+        .bind(expected_recover)
     }
 
     /// Removes abandoned WebAuthn register/login challenge rows whose creation timestamp (`last_used`)

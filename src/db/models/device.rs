@@ -9,12 +9,12 @@ use crate::{
     api::{ApiResult, EmptyResult},
     auth::{encode_jwt, generate_2fa_remember_claims},
     crypto,
-    db::{DbConn, Query, id_to_sql, rows, sqlite},
+    db::{DbConn, Query, first_row, id_to_sql, rows, sqlite},
     error::MapResult,
     util::{format_date, get_uuid},
 };
 
-use super::{AuthRequest, UserId};
+use super::{AuthRequest, AuthRequestId, TwoFactor, TwoFactorId, UserId};
 
 #[derive(Deserialize)]
 pub struct Device {
@@ -158,6 +158,35 @@ struct PushUuidRow {
     push_uuid: PushId,
 }
 
+#[derive(Deserialize)]
+struct RememberRow {
+    twofactor_remember: Option<String>,
+}
+
+/// Snapshot of a user's `twofactor` provider row taken before 2FA login validation.
+pub struct TwoFactorSnapshot {
+    pub uuid: TwoFactorId,
+    pub atype: i32,
+    pub enabled: bool,
+    pub data: String,
+}
+
+/// Guard passed to [`Device::touch_with_remember_query`] so a newly generated remember token is
+/// only persisted when the device's previous remember token and the user's 2FA factor state have
+/// not changed concurrently.
+pub struct RememberTokenGuard {
+    pub new_token: String,
+    pub expected_remember: Option<String>,
+    pub expected_factors: Vec<TwoFactorSnapshot>,
+}
+
+/// Guard ensuring a login-with-device `UPDATE devices` only executes while the auth request is
+/// still approved, unexpired, and unconsumed.
+pub struct AuthRequestGuard<'a> {
+    pub auth_request_id: &'a AuthRequestId,
+    pub min_response_date: NaiveDateTime,
+}
+
 /// Database methods
 impl Device {
     pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
@@ -253,52 +282,167 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
-    /// Builds a query updating only `updated_at` (and optionally `twofactor_remember`) so login/refresh
-    /// never overwrites concurrent `push_token`, `push_uuid`, or `refresh_token` changes (or resurrects
-    /// a deleted device).
-    pub fn touch_with_remember_query<'a>(&mut self, update_remember: bool, conn: &'a DbConn) -> Query<'a> {
+    /// Builds a query updating `updated_at` (and conditionally `twofactor_remember` when `remember`
+    /// is `Some` and neither the device's prior remember token nor the user's 2FA factors changed
+    /// concurrently), never clobbering concurrent `push_token`, `push_uuid`, or `refresh_token`
+    /// changes (or resurrecting a deleted device).
+    pub fn touch_with_remember_query<'a>(
+        &mut self,
+        remember: Option<&RememberTokenGuard>,
+        auth_req: Option<AuthRequestGuard<'_>>,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
         self.updated_at = self.next_updated_at();
-        if update_remember {
-            conn.query("UPDATE devices SET updated_at = ?, twofactor_remember = ? WHERE uuid = ? AND user_uuid = ?")
+        if let Some(guard) = remember {
+            let mut sql = String::from(
+                "UPDATE devices SET updated_at = ?, twofactor_remember = CASE \
+                 WHEN twofactor_remember IS ? \
+                 AND (SELECT COUNT(*) FROM twofactor WHERE user_uuid = ? AND atype < 1000) = ?",
+            );
+            for _ in &guard.expected_factors {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM twofactor \
+                      WHERE uuid = ? AND user_uuid = ? AND atype = ? AND enabled = ? AND data = ?)",
+                );
+            }
+            sql.push_str(" THEN ? ELSE twofactor_remember END WHERE uuid = ? AND user_uuid = ?");
+            if auth_req.is_some() {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM auth_requests \
+                      WHERE uuid = ? AND user_uuid = ? AND request_device_identifier = ? \
+                      AND approved = 1 AND authentication_date IS NULL \
+                      AND response_date IS NOT NULL AND response_date > ?)",
+                );
+            }
+            sql.push_str(" RETURNING twofactor_remember");
+
+            let mut q = conn
+                .query(sql)
                 .bind(self.updated_at)
-                .bind(&self.twofactor_remember)
-                .bind(&self.uuid)
+                .bind(&guard.expected_remember)
                 .bind(&self.user_uuid)
+                .bind(i64::try_from(guard.expected_factors.len()).unwrap_or(i64::MAX));
+            for factor in &guard.expected_factors {
+                q = q
+                    .bind(&factor.uuid)
+                    .bind(&self.user_uuid)
+                    .bind(factor.atype)
+                    .bind(factor.enabled)
+                    .bind(&factor.data);
+            }
+            q = q.bind(&guard.new_token).bind(&self.uuid).bind(&self.user_uuid);
+            if let Some(auth_req) = auth_req {
+                q = q
+                    .bind(auth_req.auth_request_id)
+                    .bind(&self.user_uuid)
+                    .bind(&self.uuid)
+                    .bind(auth_req.min_response_date);
+            }
+            q
         } else {
-            conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
-                .bind(self.updated_at)
-                .bind(&self.uuid)
-                .bind(&self.user_uuid)
+            let mut sql = String::from("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?");
+            if auth_req.is_some() {
+                sql.push_str(
+                    " AND EXISTS (SELECT 1 FROM auth_requests \
+                      WHERE uuid = ? AND user_uuid = ? AND request_device_identifier = ? \
+                      AND approved = 1 AND authentication_date IS NULL \
+                      AND response_date IS NOT NULL AND response_date > ?)",
+                );
+            }
+            sql.push_str(" RETURNING twofactor_remember");
+
+            let mut q = conn.query(sql).bind(self.updated_at).bind(&self.uuid).bind(&self.user_uuid);
+            if let Some(auth_req) = auth_req {
+                q = q
+                    .bind(auth_req.auth_request_id)
+                    .bind(&self.user_uuid)
+                    .bind(&self.uuid)
+                    .bind(auth_req.min_response_date);
+            }
+            q
         }
     }
 
     pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
-        self.touch_with_remember_query(false, conn)
+        self.touch_with_remember_query(None, None, conn)
     }
 
-    pub async fn touch_with_remember(&mut self, update_remember: bool, conn: &DbConn) -> EmptyResult {
-        self.touch_with_remember_query(update_remember, conn).execute().await.map_res("Error updating device timestamp")
+    pub fn persisted_remember_token(result: &worker::D1Result) -> ApiResult<Option<String>> {
+        Ok(first_row::<RememberRow>(result)
+            .map_res("Error reading updated device remember token")?
+            .and_then(|row| row.twofactor_remember))
     }
 
-    /// Clears `twofactor_remember` on this device and advances `updated_at` without clobbering
-    /// `push_token`, `push_uuid`, or `refresh_token`.
-    pub async fn clear_twofactor_remember(&mut self, conn: &DbConn) -> EmptyResult {
+    /// Updates `updated_at` and conditionally persists `remember`, returning `Some(new_token)` only
+    /// if the new remember token actually committed in D1.
+    pub async fn touch_with_remember(
+        &mut self,
+        remember: Option<&RememberTokenGuard>,
+        conn: &DbConn,
+    ) -> ApiResult<Option<String>> {
+        let row: Option<RememberRow> = self
+            .touch_with_remember_query(remember, None, conn)
+            .first()
+            .await
+            .map_res("Error updating device timestamp")?;
+        let persisted = row.and_then(|r| r.twofactor_remember);
+        self.twofactor_remember.clone_from(&persisted);
+        Ok(remember
+            .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
+            .map(|guard| guard.new_token.clone()))
+    }
+
+    /// Clears `twofactor_remember` on this device only if it still matches `expected_token`, so an
+    /// invalid/expired remember check cannot wipe a token issued concurrently by another login.
+    pub async fn clear_twofactor_remember(&mut self, expected_token: &str, conn: &DbConn) -> EmptyResult {
+        self.updated_at = self.next_updated_at();
         self.delete_twofactor_remember();
-        self.touch_with_remember_query(true, conn)
-            .execute()
-            .await
-            .map_res("Error clearing device twofactor remember token")
+        conn.query(
+            "UPDATE devices SET updated_at = ?1, twofactor_remember = NULL \
+             WHERE uuid = ?2 AND user_uuid = ?3 AND twofactor_remember = ?4",
+        )
+        .bind(self.updated_at)
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(expected_token)
+        .execute()
+        .await
+        .map_res("Error clearing device twofactor remember token")
     }
 
-    pub fn clear_twofactor_remember_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
-        conn.query("UPDATE devices SET twofactor_remember = NULL WHERE user_uuid = ?").bind(user_uuid)
+    /// Clears all remembered-device tokens for `user_uuid` only while the targeted `twofactor` row
+    /// still matches `(uuid, atype, data)`, for atomic batching with factor deletion/key removal.
+    pub fn clear_twofactor_remember_if_factor_matches_query<'a>(
+        user_uuid: &UserId,
+        tf: &TwoFactor,
+        expected_data: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE devices SET twofactor_remember = NULL \
+             WHERE user_uuid = ?1 \
+               AND EXISTS (SELECT 1 FROM twofactor WHERE uuid = ?2 AND user_uuid = ?1 AND atype = ?3 AND data = ?4)",
+        )
+        .bind(user_uuid)
+        .bind(&tf.uuid)
+        .bind(tf.atype)
+        .bind(expected_data)
     }
 
-    pub async fn clear_twofactor_remember_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        Self::clear_twofactor_remember_by_user_query(user_uuid, conn)
-            .execute()
-            .await
-            .map_res("Error clearing twofactor remember tokens")
+    /// Clears all remembered-device tokens for `user_uuid` only while `users.totp_recover` still
+    /// matches `expected_recover`, for atomic batching with `User::consume_totp_recover_query`.
+    pub fn clear_twofactor_remember_if_recover_matches_query<'a>(
+        user_uuid: &UserId,
+        expected_recover: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE devices SET twofactor_remember = NULL \
+             WHERE user_uuid = ?1 \
+               AND EXISTS (SELECT 1 FROM users WHERE uuid = ?1 AND totp_recover = ?2)",
+        )
+        .bind(user_uuid)
+        .bind(expected_recover)
     }
 
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.

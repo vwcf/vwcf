@@ -301,13 +301,16 @@ impl DuoClient {
     }
 }
 
-// Atomically retrieve and delete the associated Duo auth context.
-async fn extract_context(state: &str, conn: &DbConn) -> Option<TwoFactorDuoContext> {
-    let ctx = TwoFactorDuoContext::take_by_state(state, conn).await.ok()??;
-    if ctx.exp < Utc::now().timestamp() {
-        return None;
+// Verify the Duo auth context without consuming it so a failed health check or cross-user probe
+// cannot destroy a valid pending context; consumption happens atomically right before token exchange.
+async fn peek_context(state: &str, conn: &DbConn) -> Result<Option<TwoFactorDuoContext>, Error> {
+    let Some(ctx) = TwoFactorDuoContext::find_by_state(state, conn).await? else {
+        return Ok(None);
+    };
+    if ctx.exp <= Utc::now().timestamp() {
+        return Ok(None);
     }
-    Some(ctx)
+    Ok(Some(ctx))
 }
 
 fn make_callback_url(client_name: &str) -> Result<String, Error> {
@@ -388,8 +391,9 @@ pub async fn validate_duo_login(
         );
     }
 
-    // Atomically consume the context by the state reported by the client.
-    let Some(ctx) = extract_context(state, conn).await else {
+    // Load and verify the context before calling Duo's health check so transient health-check
+    // failures preserve the context for retry and cross-user probes cannot delete it.
+    let Some(ctx) = peek_context(state, conn).await? else {
         err!(
             "Error validating duo authentication",
             ErrorEvent {
@@ -414,6 +418,18 @@ pub async fn validate_duo_login(
     let callback_url = make_callback_url(client_id)?;
     let client = DuoClient::new(ik, sk, host, callback_url);
     client.health_check().await?;
+
+    // Atomically consume the context bound to `(state, email)` right before exchanging Duo's
+    // single-use OIDC authorization code so concurrent callbacks cannot replay it.
+    let Some(ctx) = TwoFactorDuoContext::take_by_state_for_user(state, email, Utc::now().timestamp(), conn).await?
+    else {
+        err!(
+            "Error validating duo authentication",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    };
 
     let hash = sha512_256_hex(&format!("{}{device_identifier}", ctx.nonce));
 

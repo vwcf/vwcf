@@ -26,7 +26,7 @@ dashboard on every deploy.
 | `YUBICO_CLIENT_ID` | | Yubico Cloud client ID for YubiKey OTP verification (requires `YUBICO_SECRET_KEY`). |
 | `YUBICO_SERVER` | | Custom Yubico OTP validation server URL (`https://...`). |
 | `_ENABLE_DUO` | `true` | Controls whether global Duo Web SDK v4 credentials (`DUO_HOST`, `DUO_IKEY`, `DUO_SKEY`) are enabled. Users can still configure per-account Duo keys. |
-| `DUO_HOST` | | Global Duo API hostname (for example `api-xxxxxxxx.duosecurity.com`). Requires `DUO_IKEY` and `DUO_SKEY`. |
+| `DUO_HOST` | | Global Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`, for example `api-xxxxxxxx.duosecurity.com`). Requires `DUO_IKEY` and `DUO_SKEY`. |
 | `DUO_IKEY` | | Global Duo Client ID (IKEY). |
 | `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub` and `/notifications/anonymous-hub`). |
 | `PUSH_ENABLED` | `false` | Enable mobile push notifications through Bitwarden's push relay. Requires `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from [bitwarden.com/host](https://bitwarden.com/host/) (or [bitwarden.eu/host](https://bitwarden.eu/host/)). |
@@ -71,5 +71,6 @@ automatically every hour by the Worker's cron trigger.
 
 ## Rate limits
 
-Like Vaultwarden, vwcf limits logins to 10 a minute, and other requests that don't need an
-account to 50 a minute, per IP address. To change these, edit `ratelimits` in `wrangler.jsonc`.
+Like Vaultwarden, vwcf limits logins to 10 a minute per IP address (plus 10 two-factor verification
+attempts a minute per account, independent of IP), and other requests that don't need an account
+to 50 a minute per IP address. To change these, edit `ratelimits` in `wrangler.jsonc`.

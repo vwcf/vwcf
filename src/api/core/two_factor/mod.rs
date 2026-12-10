@@ -8,13 +8,13 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, Json, JsonResult, PasswordOrOtpData},
+    api::{Json, JsonResult, PasswordOrOtpData},
     auth::Headers,
     config::is_valid_duo_host,
     crypto,
     db::{
-        DbConn,
-        models::{Device, TwoFactor, TwoFactorType, User},
+        DbConn, Query,
+        models::{TwoFactor, TwoFactorType, User},
     },
 };
 
@@ -109,23 +109,19 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     })))
 }
 
-async fn generate_recover_code(user: &mut User, conn: &DbConn) {
-    if user.totp_recover.is_none() {
-        let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
-        user.totp_recover = Some(totp_recover);
-        if let Err(e) = user.save(conn).await {
-            error!("Error saving recovery code for user {}: {e:?}", user.uuid);
-        }
-    }
+/// Builds a query that persists a newly generated recovery code iff `users.totp_recover` is
+/// currently `NULL` and the user has an active 2FA provider row, without overwriting any other
+/// columns on `users`. Always batched atomically with the provider activation write so setup never
+/// reports success without a persisted recovery code.
+pub(super) fn generate_recover_code_query<'a>(user: &User, conn: &'a DbConn) -> Query<'a> {
+    let totp_recover = crypto::encode_random_bytes::<20>(&BASE32);
+    User::ensure_totp_recover_query(&user.uuid, &totp_recover, conn)
 }
 
-/// Call after a 2FA provider, or one of its keys, was removed. No remembered device may keep skipping
-/// the providers that are left, and once every provider is gone the 2FA policy applies.
-pub async fn check_2fa_state(user: &User, _device_type: i32, _ip: &std::net::IpAddr, conn: &DbConn) -> EmptyResult {
-    Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
-    // Organization TwoFactorAuthentication policy enforcement is not ported yet.
-    Ok(())
-}
+// Note: Remembered-device invalidation (`Device::clear_twofactor_remember_if_factor_matches_query`)
+// is batched atomically with every factor/key removal so a failed clear can never leave a removed
+// factor committed alongside valid remember tokens. Organization TwoFactorAuthentication policy
+// enforcement (upstream `check_2fa_state`) is not ported yet.
 
 // This function currently is just a dummy and the actual part is not implemented yet.
 // This also prevents 404 errors.

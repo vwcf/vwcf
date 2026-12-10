@@ -6,7 +6,7 @@ use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
     crypto,
-    db::{DbConn, Query, id_to_sql, sqlite},
+    db::{DbConn, Query, first_row, id_to_sql, sqlite},
     error::MapResult,
     util::{format_date, get_uuid},
 };
@@ -468,6 +468,7 @@ impl User {
             conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM twofactor WHERE user_uuid = ?").bind(&self.uuid),
+            conn.query("DELETE FROM twofactor_duo_ctx WHERE user_email = ?").bind(&lower_email),
             conn.query("DELETE FROM twofactor_incomplete WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM sso_users WHERE user_uuid = ?").bind(&self.uuid),
             conn.query("DELETE FROM invitations WHERE email = ?").bind(&lower_email),
@@ -477,6 +478,45 @@ impl User {
 
     pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?").bind(Utc::now().naive_utc()).bind(uuid)
+    }
+
+    /// Sets `totp_recover` only when it is currently `NULL` and the user has an active 2FA
+    /// provider row, without overwriting concurrent changes to other `users` columns.
+    pub fn ensure_totp_recover_query<'a>(user_uuid: &UserId, totp_recover: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE users
+            SET totp_recover = ?1, updated_at = ?2
+            WHERE uuid = ?3
+              AND totp_recover IS NULL
+              AND EXISTS (SELECT 1 FROM twofactor WHERE user_uuid = ?3 AND atype < 1000)",
+        )
+        .bind(totp_recover)
+        .bind(Utc::now().naive_utc())
+        .bind(user_uuid)
+    }
+
+    /// Atomically clears `totp_recover` only when it still matches `expected_recover`, returning
+    /// the user's UUID when consumed so concurrent recovery logins cannot both succeed.
+    pub fn consume_totp_recover_query<'a>(user_uuid: &UserId, expected_recover: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE users
+            SET totp_recover = NULL, updated_at = ?1
+            WHERE uuid = ?2 AND totp_recover = ?3
+            RETURNING uuid",
+        )
+        .bind(Utc::now().naive_utc())
+        .bind(user_uuid)
+        .bind(expected_recover)
+    }
+
+    pub fn was_totp_recover_consumed(result: &worker::D1Result) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+
+        Ok(first_row::<IdRow>(result).map_res("Error consuming recovery code")?.is_some())
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {

@@ -13,13 +13,13 @@ use crate::{
         EmptyResult, Json, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code_query},
         },
     },
     auth::{Headers, two_factor},
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType},
+        models::{Device, EventType, TwoFactor, TwoFactorType},
     },
     error::{Error, MapResult},
 };
@@ -155,7 +155,7 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
 
     let data: EnableYubikeyData = data.into_inner();
     let yubikeys = parse_yubikeys(&data);
-    let mut user = headers.user;
+    let user = headers.user;
 
     if yubikeys.is_empty() {
         // Return an error to prevent saving empty keys which would cause users not being able to login anymore.
@@ -164,15 +164,15 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
     }
 
     // Check if we already have some data
-    let (mut yubikey_data, existing_keys) =
-        if let Some(yd) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::YubiKey, &conn).await? {
-            let ym: YubikeyMetadata = serde_json::from_str(&yd.data)?;
-            two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &ym.keys, !ym.keys.is_empty())?;
-            (yd, ym.keys)
-        } else {
-            two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &[], false)?;
-            (TwoFactor::new(user.uuid.clone(), TwoFactorType::YubiKey, String::new()), Vec::new())
-        };
+    let existing = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::YubiKey, &conn).await?;
+    let existing_keys = if let Some(ref yd) = existing {
+        let ym: YubikeyMetadata = serde_json::from_str(&yd.data)?;
+        two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &ym.keys, !ym.keys.is_empty())?;
+        ym.keys
+    } else {
+        two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &[], false)?;
+        Vec::new()
+    };
 
     // Ensure newly submitted keys are valid OTPs; already-registered 12-char key IDs can be kept as-is.
     for yubikey in &yubikeys {
@@ -190,15 +190,41 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
         err!("A key is required.");
     }
 
+    let key_removed = existing_keys.iter().any(|k| !yubikey_ids.contains(k));
     let yubikey_metadata = YubikeyMetadata {
         keys: yubikey_ids,
         nfc: data.nfc,
     };
+    let new_data = serde_json::to_string(&yubikey_metadata)?;
 
-    yubikey_data.data = serde_json::to_string(&yubikey_metadata)?;
-    yubikey_data.save(&conn).await?;
-
-    generate_recover_code(&mut user, &conn).await;
+    if let Some(existing_tf) = existing {
+        let mut queries = Vec::new();
+        if key_removed {
+            // Removing a registered key invalidates remembered devices atomically with the update.
+            queries.push(Device::clear_twofactor_remember_if_factor_matches_query(
+                &user.uuid,
+                &existing_tf,
+                &existing_tf.data,
+                &conn,
+            ));
+        }
+        let cas_idx = queries.len();
+        queries.push(existing_tf.compare_and_swap_data_query(&existing_tf.data, &new_data, &conn));
+        queries.push(generate_recover_code_query(&user, &conn));
+        let results = conn.batch_results(queries).await.map_res("Error saving YubiKey twofactor")?;
+        if !TwoFactor::row_affected(&results[cas_idx])? {
+            err!("YubiKey configuration changed concurrently, please try again");
+        }
+    } else {
+        let new_tf = TwoFactor::new(user.uuid.clone(), TwoFactorType::YubiKey, new_data);
+        let results = conn
+            .batch_results(vec![new_tf.insert_new_query(&conn), generate_recover_code_query(&user, &conn)])
+            .await
+            .map_res("Error saving YubiKey twofactor")?;
+        if !TwoFactor::row_affected(&results[0])? {
+            err!("YubiKey configuration changed concurrently, please try again");
+        }
+    }
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -221,9 +247,17 @@ async fn delete_yubikeys(data: Json<VerificationTokenData>, headers: Headers, co
         let yubikey_metadata: YubikeyMetadata = serde_json::from_str(&r.data)?;
         two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &yubikey_metadata.keys, true)?;
 
-        r.delete(&conn).await?;
+        let results = conn
+            .batch_results(vec![
+                Device::clear_twofactor_remember_if_factor_matches_query(&user.uuid, &r, &r.data, &conn),
+                r.delete_if_data_matches_query(&r.data, &conn),
+            ])
+            .await
+            .map_res("Error deleting YubiKey twofactor")?;
+        if !TwoFactor::row_affected(&results[1])? {
+            err!("YubiKey configuration changed concurrently, please try again");
+        }
         log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-        super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
     } else {
         two_factor::validate_yubikey(&data.user_verification_token, &user.uuid, &[], false)?;
     }

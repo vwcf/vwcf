@@ -28,10 +28,27 @@ impl TwoFactorDuoContext {
             .map_res("Error saving context to twofactor_duo_ctx")
     }
 
-    /// Atomically retrieves and deletes a single-use Duo authentication context by `state`.
-    pub async fn take_by_state(state: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
-        conn.query("DELETE FROM twofactor_duo_ctx WHERE state = ? RETURNING *")
+    /// Loads a Duo authentication context by `state` without consuming it.
+    pub async fn find_by_state(state: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.query("SELECT * FROM twofactor_duo_ctx WHERE state = ?")
             .bind(state)
+            .first()
+            .await
+            .map_res("Error loading context from twofactor_duo_ctx")
+    }
+
+    /// Atomically retrieves and deletes a single-use, unexpired Duo authentication context bound to
+    /// `(state, user_email)`.
+    pub async fn take_by_state_for_user(
+        state: &str,
+        user_email: &str,
+        now: i64,
+        conn: &DbConn,
+    ) -> ApiResult<Option<Self>> {
+        conn.query("DELETE FROM twofactor_duo_ctx WHERE state = ?1 AND user_email = ?2 AND exp > ?3 RETURNING *")
+            .bind(state)
+            .bind(user_email)
+            .bind(now)
             .first()
             .await
             .map_res("Error consuming context from twofactor_duo_ctx")

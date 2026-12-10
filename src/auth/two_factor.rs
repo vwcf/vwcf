@@ -66,8 +66,8 @@ pub struct DuoData {
 impl DuoData {
     pub fn global() -> Option<Self> {
         match (CONFIG._enable_duo(), CONFIG.duo_host(), CONFIG.duo_ikey(), CONFIG.duo_skey()) {
-            (true, Some(host), Some(ik), Some(sk)) => Some(Self {
-                host,
+            (true, Some(host), Some(ik), Some(sk)) if crate::config::is_valid_duo_host(&host) => Some(Self {
+                host: host.to_ascii_lowercase(),
                 ik,
                 sk,
             }),

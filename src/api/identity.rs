@@ -23,7 +23,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, EventType, Invitation, TwoFactor, TwoFactorType, User, UserId,
+            AuthRequest, AuthRequestGuard, AuthRequestId, Device, DeviceId, EventType, Invitation, RememberTokenGuard,
+            TwoFactor, TwoFactorSnapshot, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -235,18 +236,19 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         get_device(&data, conn, &user).await?
     };
 
-    let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+    let twofactor_remember = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, data.auth_request.as_ref(), conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_remember, data.auth_request.as_ref(), conn, ip)
+        .await
 }
 
 async fn authenticated_response(
     user: &User,
     device: &mut Device,
     auth_tokens: auth::AuthTokens,
-    twofactor_token: Option<String>,
+    twofactor_remember: Option<RememberTokenGuard>,
     auth_request_id: Option<&AuthRequestId>,
     conn: &DbConn,
     ip: &ClientIp,
@@ -255,20 +257,25 @@ async fn authenticated_response(
     let access_token = auth_tokens.access_token().await;
     let refresh_token = auth_tokens.refresh_token().await;
     let was_new = device.is_new();
-    let update_remember = twofactor_token.is_some();
 
-    if let Some(auth_request_id) = auth_request_id {
+    let twofactor_token = if let Some(auth_request_id) = auth_request_id {
         // Like upstream, an auth request can be used for one login only (marked after 2FA).
-        // Batch the consumption with `device.touch_with_remember_query` in one D1 transaction so a
-        // DB failure cannot consume the approval without completing login.
+        // Guard the device touch/remember update on the same unconsumed auth-request predicate
+        // before marking it consumed in one D1 transaction, so an invalid/replayed auth request
+        // never mutates the device and a DB failure never consumes the approval alone.
+        let now = chrono::Utc::now().naive_utc();
+        let auth_guard = AuthRequestGuard {
+            auth_request_id,
+            min_response_date: AuthRequest::login_cutoff(now),
+        };
         let results = conn
             .batch_results(vec![
-                AuthRequest::set_authentication_date_query(auth_request_id, &user.uuid, &device.uuid, conn),
-                device.touch_with_remember_query(update_remember, conn),
+                device.touch_with_remember_query(twofactor_remember.as_ref(), Some(auth_guard), conn),
+                AuthRequest::set_authentication_date_query(auth_request_id, &user.uuid, &device.uuid, now, conn),
             ])
             .await
             .map_res("Error completing auth request login")?;
-        if !AuthRequest::was_consumed(&results[0])? {
+        if !AuthRequest::was_consumed(&results[1])? {
             err!(
                 "Username or access code is incorrect. Try again",
                 format!("IP: {}. Username: {}.", ip.ip, user.email.escape_debug()),
@@ -277,12 +284,17 @@ async fn authenticated_response(
                 }
             )
         }
+        let persisted = Device::persisted_remember_token(&results[0])?;
+        device.twofactor_remember.clone_from(&persisted);
         AnonymousNotify::close_auth_request(auth_request_id).await;
+        twofactor_remember
+            .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
+            .map(|guard| guard.new_token)
     } else {
-        // Update only `updated_at` (and `twofactor_remember` when newly issued) to track usage
-        // without clobbering concurrent changes to `push_token` or `refresh_token`.
-        device.touch_with_remember(update_remember, conn).await?;
-    }
+        // Update only `updated_at` (and conditionally `twofactor_remember` when newly issued and
+        // unchanged concurrently) without clobbering concurrent `push_token` or `refresh_token`.
+        device.touch_with_remember(twofactor_remember.as_ref(), conn).await?
+    };
 
     // Register push device (best-effort so a push relay outage never blocks login)
     if !was_new && let Err(e) = register_push_device(device, conn).await {
@@ -380,11 +392,22 @@ async fn twofactor_auth(
     device: &mut Device,
     ip: &ClientIp,
     conn: &DbConn,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<Option<RememberTokenGuard>> {
     let twofactors = TwoFactor::find_by_user(&user.uuid, conn).await?;
 
-    // No twofactor token if twofactor is disabled
+    let is_recovery_request = data.two_factor_provider == Some(TwoFactorType::RecoveryCode as i32);
+
+    // No twofactor token if twofactor is disabled (except explicit recovery-code attempts, so a
+    // replayed or racing recovery request cannot silently succeed once 2FA has been cleared).
     if twofactors.is_empty() {
+        if is_recovery_request {
+            err!(
+                "Two-step token is invalid. Try again.",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
         return Ok(None);
     }
 
@@ -395,11 +418,11 @@ async fn twofactor_auth(
             (tf.enabled && is_twofactor_provider_usable(provider_type, Some(&tf.data))).then_some(tf.atype)
         })
         .collect();
-    if twofactor_ids.is_empty() {
+    if twofactor_ids.is_empty() && !is_recovery_request {
         err!("No enabled and usable two factor providers are available for this account")
     }
 
-    let selected_id = data.two_factor_provider.unwrap_or(twofactor_ids[0]); // If we aren't given a two factor provider, assume the first one
+    let selected_id = data.two_factor_provider.unwrap_or_else(|| twofactor_ids[0]); // If we aren't given a two factor provider, assume the first one
     // Ignore Remember and RecoveryCode types during this check, these are special
     if ![TwoFactorType::Remember as i32, TwoFactorType::RecoveryCode as i32].contains(&selected_id)
         && !twofactor_ids.contains(&selected_id)
@@ -409,18 +432,49 @@ async fn twofactor_auth(
 
     // Like upstream, a blank token counts as not provided
     let Some(twofactor_code) = data.two_factor_token.as_deref().filter(|t| !t.trim().is_empty()) else {
+        if twofactor_ids.is_empty() {
+            err!(
+                "Two-step token is invalid. Try again.",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            )
+        }
         err_json!(json_err_twofactor(&twofactor_ids, user, data, conn).await?, "2FA token not provided")
     };
 
+    // Per-account second-factor rate limit, independent of client IP.
+    crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
+
+    let expected_remember = device.twofactor_remember.clone();
+    let mut factor_snapshots: Vec<TwoFactorSnapshot> = twofactors
+        .iter()
+        .map(|tf| TwoFactorSnapshot {
+            uuid: tf.uuid.clone(),
+            atype: tf.atype,
+            enabled: tf.enabled,
+            data: tf.data.clone(),
+        })
+        .collect();
+
     let selected_twofactor = twofactors.into_iter().find(|tf| tf.atype == selected_id && tf.enabled);
-    let selected_data = selected_data(selected_twofactor);
 
     match TwoFactorType::from_i32(selected_id) {
         Some(TwoFactorType::Authenticator) => {
-            authenticator::validate_totp_code_str(&user.uuid, twofactor_code, &selected_data?, ip, conn).await?;
+            let secret = selected_data(selected_twofactor)?;
+            authenticator::validate_totp_code_str(&user.uuid, twofactor_code, &secret, ip, conn).await?;
         }
-        Some(TwoFactorType::Webauthn) => webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?,
-        Some(TwoFactorType::YubiKey) => yubikey::validate_yubikey_login(twofactor_code, &selected_data?).await?,
+        Some(TwoFactorType::Webauthn) => {
+            if let Some(updated_data) = webauthn::validate_webauthn_login(&user.uuid, twofactor_code, conn).await?
+                && let Some(snapshot) = factor_snapshots.iter_mut().find(|s| s.atype == TwoFactorType::Webauthn as i32)
+            {
+                snapshot.data = updated_data;
+            }
+        }
+        Some(TwoFactorType::YubiKey) => {
+            let provider_data = selected_data(selected_twofactor)?;
+            yubikey::validate_yubikey_login(twofactor_code, &provider_data).await?;
+        }
         Some(TwoFactorType::Duo) => {
             duo_oidc::validate_duo_login(
                 &user.email,
@@ -432,17 +486,17 @@ async fn twofactor_auth(
             .await?;
         }
         Some(TwoFactorType::Remember) => {
-            match device.twofactor_remember {
+            match device.twofactor_remember.clone() {
                 // When a 2FA Remember token is used, check and validate this JWT token; if valid, continue.
-                // If invalid or expired, clear it and trigger the 2FA login prompt.
+                // If invalid or expired, clear it conditionally and trigger the 2FA login prompt.
                 Some(ref token)
                     if !CONFIG.disable_2fa_remember()
                         && crypto::ct_eq(token, twofactor_code)
                         && auth::decode_2fa_remember(twofactor_code)
                             .is_ok_and(|t| t.sub == device.uuid && t.user_uuid == user.uuid) => {}
-                _ => {
-                    if device.twofactor_remember.is_some() {
-                        device.clear_twofactor_remember(conn).await?;
+                existing => {
+                    if let Some(old_token) = existing {
+                        device.clear_twofactor_remember(&old_token, conn).await?;
                     }
                     err_json!(
                         json_err_twofactor(&twofactor_ids, user, data, conn).await?,
@@ -462,27 +516,35 @@ async fn twofactor_auth(
                     }
                 )
             }
-
-            // Atomically remove all twofactors, clear all remembered devices, and clear the recovery code.
-            let prev_recover = user.totp_recover.take();
-            let user_save_query = match user.save_query(conn) {
-                Ok(q) => q,
-                Err(e) => {
-                    user.totp_recover = prev_recover;
-                    return Err(e);
-                }
+            let Some(stored_recover) = user.totp_recover.clone() else {
+                err!(
+                    "Two-step token is invalid. Try again.",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                )
             };
-            if let Err(e) = conn
-                .batch(vec![
-                    TwoFactor::delete_all_by_user_query(&user.uuid, conn),
-                    Device::clear_twofactor_remember_by_user_query(&user.uuid, conn),
-                    user_save_query,
+
+            // Atomically remove all twofactors, clear all remembered devices, and consume the
+            // recovery code guarded on `totp_recover = stored_recover`, so concurrent recovery
+            // logins cannot both succeed and concurrent updates to other `users` columns are preserved.
+            let results = conn
+                .batch_results(vec![
+                    TwoFactor::delete_all_by_user_if_recover_matches_query(&user.uuid, &stored_recover, conn),
+                    Device::clear_twofactor_remember_if_recover_matches_query(&user.uuid, &stored_recover, conn),
+                    User::consume_totp_recover_query(&user.uuid, &stored_recover, conn),
                 ])
                 .await
-            {
-                user.totp_recover = prev_recover;
-                return Err(e.with_msg("Error completing two-step recovery"));
+                .map_res("Error completing two-step recovery")?;
+            if !User::was_totp_recover_consumed(&results[2])? {
+                err!(
+                    "Two-step token is invalid. Try again.",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                )
             }
+            user.totp_recover = None;
             device.delete_twofactor_remember();
 
             log_user_event(EventType::UserRecovered2fa, &user.uuid, device.atype, &ip.ip, conn).await;
@@ -499,7 +561,12 @@ async fn twofactor_auth(
 
     let remember = data.two_factor_remember.unwrap_or(0);
     let two_factor = if !CONFIG.disable_2fa_remember() && remember == 1 {
-        Some(device.refresh_twofactor_remember().await)
+        let new_token = device.refresh_twofactor_remember().await;
+        Some(RememberTokenGuard {
+            new_token,
+            expected_remember,
+            expected_factors: factor_snapshots,
+        })
     } else {
         None
     };

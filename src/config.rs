@@ -387,7 +387,7 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         if let Some(host) = &cfg.duo_host
             && !is_valid_duo_host(host)
         {
-            err!("`DUO_HOST` must be a valid hostname without scheme or path");
+            err!("`DUO_HOST` must be a valid Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`)");
         }
     }
 
@@ -485,27 +485,50 @@ fn validate_https_or_loopback_uri(name: &str, value: &str) -> Result<(), Error> 
     Ok(())
 }
 
-/// Validates a Duo API hostname (e.g. `api-xxxxxxxx.duosecurity.com`, no scheme/path/userinfo).
+/// Validates a Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`, matching Duo's
+/// documented API domains and the web vault's CSP, without scheme, port, path, or userinfo).
 pub fn is_valid_duo_host(host: &str) -> bool {
     if host.is_empty()
+        || !host.is_ascii()
         || host.trim() != host
         || host.contains('/')
         || host.contains('?')
         || host.contains('#')
         || host.contains('@')
         || host.contains('\\')
+        || host.contains(':')
+        || host.ends_with('.')
     {
         return false;
     }
-    Url::parse(&format!("https://{host}/")).is_ok_and(|url| {
-        url.domain().is_some()
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
+    let Ok(url) = Url::parse(&format!("https://{host}/")) else {
+        return false;
+    };
+    let Some(domain) = url.domain() else {
+        return false;
+    };
+    if url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || domain.ends_with('.')
+    {
+        return false;
+    }
+    let Some(prefix) = domain.strip_suffix(".duosecurity.com").or_else(|| domain.strip_suffix(".duofederal.com"))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Extracts an RFC 6454 web origin from a URL.
@@ -771,11 +794,24 @@ mod tests {
             "api.duosecurity.com:8443",
             "user@api.duosecurity.com",
             "127.0.0.1",
+            "localhost",
+            "evil.example.com",
+            "internal.corp",
+            "duosecurity.com",
+            "duofederal.com",
+            "evilduosecurity.com",
+            "api-1234.duosecurity.com.evil.com",
+            "api-1234.duosecurity.com.",
+            "-bad.duosecurity.com",
+            "bad-.duosecurity.com",
+            "api..duosecurity.com",
             " api.duosecurity.com",
         ] {
             assert!(!is_valid_duo_host(bad_host), "expected `{bad_host}` to be rejected");
         }
         assert!(is_valid_duo_host("api-1234.duosecurity.com"));
+        assert!(is_valid_duo_host("api-1234.duofederal.com"));
+        assert!(is_valid_duo_host("API-1234.duosecurity.com"));
 
         // WebAuthn support depends on domain having a DNS hostname
         let cfg_domain = Config {

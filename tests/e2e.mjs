@@ -2165,11 +2165,19 @@ async function twoFactor(masterPasswordHash) {
   assert.equal(devVerSettings.unknownDeviceVerificationEnabled, false);
   assert.equal(devVerSettings.object, 'deviceVerificationSettings');
 
-  // Verify web-vault CSS leaves WebAuthn (.providers-2fa-7) visible and hides Email (.providers-2fa-1)
+  // Verify web-vault CSS leaves WebAuthn (.providers-2fa-7) visible and actively hides Email (.providers-2fa-1)
   const cssRes = await fetchBytes(`${BASE_URL}/css/vaultwarden.css`);
   assert.equal(cssRes.status, 200);
   const cssText = cssRes.buf.toString('utf8');
-  assert.ok(cssText.includes('.providers-2fa-1'), 'Email 2FA should be hidden in static CSS');
+  const cssRules = [...cssText.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
+  const emailHidden = cssRules.some(
+    ([, selectors, body]) =>
+      selectors
+        .split(',')
+        .map((s) => s.trim())
+        .includes('.providers-2fa-1') && /display\s*:\s*none\s*!important/i.test(body),
+  );
+  assert.ok(emailHidden, 'Email 2FA (.providers-2fa-1) should have display:none !important in static CSS');
   assert.ok(!cssText.includes('.providers-2fa-7'), 'WebAuthn 2FA should be visible in static CSS');
 
   // 1. Authenticator (TOTP) setup + replay guard + Remember Device + Bitwarden CLI 2FA login
@@ -2195,6 +2203,14 @@ async function twoFactor(masterPasswordHash) {
   assert.equal(authSetup.authenticator.key.length, 32);
   assert.ok(authSetup.userVerificationToken);
 
+  // Start a second concurrent setup flow before activating the first; submitting it afterwards must fail.
+  const staleAuthSetup = await api('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(staleAuthSetup.authenticator.enabled, false);
+  assert.notEqual(staleAuthSetup.authenticator.key, authSetup.authenticator.key);
+
   const totpKey = authSetup.authenticator.key;
   const codePrev = generateTotp(totpKey, nowSec - 30);
   const codeCurr = generateTotp(totpKey, nowSec);
@@ -2214,6 +2230,22 @@ async function twoFactor(masterPasswordHash) {
   });
   assert.equal(activated.authenticator.enabled, true);
   assert.equal(activated.authenticator.key, totpKey);
+
+  // Stale concurrent setup with a different key must be rejected instead of advancing the active key
+  const staleActivate = await apiRaw('/api/two-factor/authenticator', {
+    token,
+    json: {
+      key: staleAuthSetup.authenticator.key,
+      token: generateTotp(staleAuthSetup.authenticator.key, nowSec),
+      userVerificationToken: staleAuthSetup.userVerificationToken,
+    },
+  });
+  assert.equal(staleActivate.status, 400);
+  const authCheckAfterStale = await api('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(authCheckAfterStale.authenticator.key, totpKey);
 
   // Provider list and profile reflect 2FA enabled
   const tfList = await api('/api/two-factor', { token });
@@ -2402,7 +2434,8 @@ async function twoFactor(masterPasswordHash) {
   assert.equal(waActivated.webAuthn.keys[0].id, 0);
   assert.equal(waActivated.webAuthn.keys[0].name, 'E2E Passkey');
 
-  // Replaying the consumed registration challenge (or reusing slot id 0) must fail
+  // Reusing slot id 0 fails the duplicate-slot guard, AND replaying the consumed registration
+  // challenge with a fresh unused slot id 1 fails challenge replay handling.
   const waInfoAfter = await api('/api/two-factor/get-webauthn', {
     token,
     json: { masterPasswordHash },
@@ -2418,8 +2451,22 @@ async function twoFactor(masterPasswordHash) {
     },
   });
   assert.equal(waDupSlot.status, 400);
+  const waReplayReg = await apiRaw('/api/two-factor/webauthn', {
+    token,
+    json: {
+      id: 1,
+      name: 'Replayed Challenge',
+      deviceResponse: waRegResp,
+      userVerificationToken: waInfoAfter.userVerificationToken,
+    },
+  });
+  assert.equal(waReplayReg.status, 400);
+  assert.ok(
+    waReplayReg.text.includes('challenge'),
+    `expected consumed-challenge error on fresh slot replay, got: ${waReplayReg.text}`,
+  );
 
-  // Password login prompt now includes both TOTP ("0") and WebAuthn ("7") with a login challenge
+  // Password login prompt now includes both TOTP ("0") and WebAuthn ("7") in deterministic order
   const waPromptRes = await apiRaw('/identity/connect/token', {
     form: {
       grant_type: 'password',
@@ -2434,8 +2481,7 @@ async function twoFactor(masterPasswordHash) {
   });
   assert.equal(waPromptRes.status, 400);
   const waPromptBody = JSON.parse(waPromptRes.text);
-  assert.ok(waPromptBody.TwoFactorProviders.includes('0'));
-  assert.ok(waPromptBody.TwoFactorProviders.includes('7'));
+  assert.deepEqual(waPromptBody.TwoFactorProviders, ['0', '7']);
   const waLoginChallenge = waPromptBody.TwoFactorProviders2['7'];
   assert.ok(waLoginChallenge?.challenge);
   assert.equal(waLoginChallenge.allowCredentials?.length, 1);
@@ -2571,18 +2617,22 @@ async function twoFactor(masterPasswordHash) {
     assert.ok(ykInfo.userVerificationToken);
 
     const ykId = 'cccccccccccc';
+    const ykId2 = 'dddddddddddd';
     const ykOtpActivate = `${ykId}defghijklnrtuvcbdefghijklnrtuvcb`;
+    const ykOtpActivate2 = `${ykId2}defghijklnrtuvcbdefghijklnrtuvcb`;
     const ykOtpLogin = `${ykId}efghijklnrtuvcbdefghijklnrtuvcbc`;
     const ykActivated = await api('/api/two-factor/yubikey', {
       token,
       json: {
         key1: ykOtpActivate,
+        key2: ykOtpActivate2,
         nfc: true,
         userVerificationToken: ykInfo.userVerificationToken,
       },
     });
     assert.equal(ykActivated.yubiKey.enabled, true);
     assert.equal(ykActivated.yubiKey.Key1, ykId);
+    assert.equal(ykActivated.yubiKey.Key2, ykId2);
     assert.equal(ykActivated.yubiKey.nfc, true);
 
     const ykPrompt = await apiRaw('/identity/connect/token', {
@@ -2599,7 +2649,7 @@ async function twoFactor(masterPasswordHash) {
     });
     assert.equal(ykPrompt.status, 400);
     const ykPromptBody = JSON.parse(ykPrompt.text);
-    assert.ok(ykPromptBody.TwoFactorProviders.includes('3'));
+    assert.deepEqual(ykPromptBody.TwoFactorProviders, ['0', '3']);
     assert.equal(ykPromptBody.TwoFactorProviders2['3'].Nfc, true);
 
     const ykLogin = await api('/identity/connect/token', {
@@ -2614,9 +2664,12 @@ async function twoFactor(masterPasswordHash) {
         deviceName: 'e2e-2fa',
         twoFactorProvider: '3',
         twoFactorToken: ykOtpLogin,
+        twoFactorRemember: '1',
       },
     });
     assert.ok(ykLogin.access_token);
+    assert.ok(ykLogin.TwoFactorToken);
+    const ykRememberToken = ykLogin.TwoFactorToken;
     token = ykLogin.access_token;
 
     // Replaying the same YubiKey OTP is rejected by mock server
@@ -2636,6 +2689,40 @@ async function twoFactor(masterPasswordHash) {
     });
     assert.equal(ykReplay.status, 400);
 
+    // Removing one YubiKey via PUT must invalidate existing remembered-device tokens
+    const ykInfoTwoKeys = await api('/api/two-factor/get-yubikey', {
+      token,
+      json: { masterPasswordHash },
+    });
+    assert.equal(ykInfoTwoKeys.yubiKey.enabled, true);
+    const ykTrimmed = await api('/api/two-factor/yubikey', {
+      method: 'PUT',
+      token,
+      json: {
+        key1: ykId,
+        nfc: true,
+        userVerificationToken: ykInfoTwoKeys.userVerificationToken,
+      },
+    });
+    assert.equal(ykTrimmed.yubiKey.Key1, ykId);
+    assert.equal(ykTrimmed.yubiKey.Key2, undefined);
+
+    const rememberAfterYkTrim = await apiRaw('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: masterPasswordHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier: webDeviceId,
+        deviceName: 'e2e-2fa',
+        twoFactorProvider: '5',
+        twoFactorToken: ykRememberToken,
+      },
+    });
+    assert.equal(rememberAfterYkTrim.status, 400);
+
     const ykInfoAfter = await api('/api/two-factor/get-yubikey', {
       token,
       json: { masterPasswordHash },
@@ -2648,25 +2735,28 @@ async function twoFactor(masterPasswordHash) {
     });
   }
 
-  // 5. Duo get-duo and invalid host rejection
+  // 5. Duo get-duo and strict Duo hostname allowlist (SSRF protection)
   const duoInfo = await api('/api/two-factor/get-duo', {
     token,
     json: { masterPasswordHash },
   });
   assert.equal(duoInfo.duo.enabled, false);
   assert.ok(duoInfo.userVerificationToken);
-  const badDuoHost = await apiRaw('/api/two-factor/duo', {
-    token,
-    json: {
-      host: 'https://evil.example.com/path',
-      clientId: 'DI1234',
-      clientSecret: 'secret',
-      userVerificationToken: duoInfo.userVerificationToken,
-    },
-  });
-  assert.equal(badDuoHost.status, 400);
+  for (const host of ['https://evil.example.com/path', 'evil.example.com', 'internal.corp', 'duosecurity.com']) {
+    const badDuoHost = await apiRaw('/api/two-factor/duo', {
+      token,
+      json: {
+        host,
+        clientId: 'DI1234',
+        clientSecret: 'secret',
+        userVerificationToken: duoInfo.userVerificationToken,
+      },
+    });
+    assert.equal(badDuoHost.status, 400, `Duo host '${host}' should be rejected`);
+  }
 
-  // 6. Recovery code (with spaces & lowercase) disables all remaining 2FA providers and clears totp_recover
+  // 6. Recovery code (with spaces & lowercase) is single-use even under concurrent logins,
+  // disables all remaining 2FA providers, and clears totp_recover
   const badRecovery = await apiRaw('/identity/connect/token', {
     form: {
       grant_type: 'password',
@@ -2687,21 +2777,26 @@ async function twoFactor(masterPasswordHash) {
     .toLowerCase()
     .match(/.{1,4}/g)
     .join(' ');
-  const recoveredLogin = await api('/identity/connect/token', {
-    form: {
-      grant_type: 'password',
-      username: email,
-      password: masterPasswordHash,
-      scope: 'api offline_access',
-      client_id: 'web',
-      deviceType: '10',
-      deviceIdentifier: webDeviceId,
-      deviceName: 'e2e-2fa',
-      twoFactorProvider: '8',
-      twoFactorToken: spacedRecovery,
-      twoFactorRemember: '1',
-    },
-  });
+  const recoveryForm = {
+    grant_type: 'password',
+    username: email,
+    password: masterPasswordHash,
+    scope: 'api offline_access',
+    client_id: 'web',
+    deviceType: '10',
+    deviceIdentifier: webDeviceId,
+    deviceName: 'e2e-2fa',
+    twoFactorProvider: '8',
+    twoFactorToken: spacedRecovery,
+    twoFactorRemember: '1',
+  };
+  const [recA, recB] = await Promise.all([
+    apiRaw('/identity/connect/token', { form: recoveryForm }),
+    apiRaw('/identity/connect/token', { form: recoveryForm }),
+  ]);
+  const recStatuses = [recA.status, recB.status].sort((a, b) => a - b);
+  assert.deepEqual(recStatuses, [200, 400], 'concurrent recovery logins must allow exactly one to succeed');
+  const recoveredLogin = JSON.parse(recA.status === 200 ? recA.text : recB.text);
   assert.ok(recoveredLogin.access_token);
   assert.equal(recoveredLogin.TwoFactorToken, undefined, 'recovery disables 2FA and should not issue a remember token');
   token = recoveredLogin.access_token;

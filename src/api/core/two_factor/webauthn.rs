@@ -32,23 +32,24 @@ use webauthn_rs_proto::{
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData,
+        ApiResult, Json, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code_query},
         },
     },
     auth::{Headers, two_factor},
     crypto::ct_eq,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, UserId},
+        models::{Device, EventType, TwoFactor, TwoFactorType, UserId},
     },
-    error::Error,
+    error::{Error, MapResult},
 };
 
 /// Server-side validity window for pending WebAuthn registration and login challenges.
 pub const WEBAUTHN_CHALLENGE_TTL_SECS: i64 = 300;
+const MAX_WEBAUTHN_CAS_ATTEMPTS: usize = 3;
 
 struct WebauthnState {
     rp_id: String,
@@ -152,7 +153,7 @@ pub struct U2FRegistration {
     pub migrated: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebauthnRegistration {
     pub id: i32,
     pub name: String,
@@ -541,13 +542,17 @@ fn verify_passkey_registration(
 async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, conn: DbConn) -> JsonResult {
     let wa = webauthn_state()?;
     let data: EnableWebauthnData = data.into_inner();
-    let mut user = headers.user;
+    let user = headers.user;
 
-    let mut registrations: Vec<_> = get_webauthn_registrations(&user.uuid, &conn).await?.1;
-    let keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
-    two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &keys, !keys.is_empty())?;
+    let mut existing = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, &conn).await?;
+    let initial_registrations: Vec<WebauthnRegistration> = match &existing {
+        Some(tf) => serde_json::from_str(&tf.data)?,
+        None => Vec::new(),
+    };
+    let initial_keys: Vec<i32> = initial_registrations.iter().map(|r| r.id).collect();
+    two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &initial_keys, !initial_keys.is_empty())?;
 
-    if registrations.iter().any(|r| r.id == data.id) {
+    if initial_registrations.iter().any(|r| r.id == data.id) {
         err!("WebAuthn key ID is already in use");
     }
 
@@ -565,19 +570,61 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
 
     let reg: RegisterPublicKeyCredential = data.device_response.into();
     let credential = verify_passkey_registration(&wa.rp_id, &wa.allowed_origins, &reg, &state)?;
-
-    registrations.push(WebauthnRegistration {
+    let new_reg = WebauthnRegistration {
         id: data.id,
         name: data.name,
         migrated: false,
         credential,
-    });
+    };
 
-    // Save the registrations and return them
-    TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-        .save(&conn)
-        .await?;
-    generate_recover_code(&mut user, &conn).await;
+    // Persist with optimistic CAS (retrying only if key IDs stayed identical, e.g. a concurrent
+    // login bumped a sign counter) and atomically ensure a recovery code exists.
+    let mut final_registrations = None;
+    for attempt in 0..MAX_WEBAUTHN_CAS_ATTEMPTS {
+        if attempt > 0 {
+            existing = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, &conn).await?;
+        }
+        let mut registrations: Vec<WebauthnRegistration> = match &existing {
+            Some(tf) => serde_json::from_str(&tf.data)?,
+            None => Vec::new(),
+        };
+        let current_keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
+        if current_keys != initial_keys {
+            err!("WebAuthn keys changed concurrently, please try again");
+        }
+        if registrations.iter().any(|r| r.id == new_reg.id) {
+            err!("WebAuthn key ID is already in use");
+        }
+        if registrations.iter().any(|r| ct_eq(r.credential.cred_id(), new_reg.credential.cred_id())) {
+            err!("WebAuthn credential is already registered");
+        }
+
+        registrations.push(new_reg.clone());
+        let new_data = serde_json::to_string(&registrations)?;
+
+        let results = if let Some(ref tf) = existing {
+            conn.batch_results(vec![
+                tf.compare_and_swap_data_query(&tf.data, &new_data, &conn),
+                generate_recover_code_query(&user, &conn),
+            ])
+            .await
+            .map_res("Error saving WebAuthn twofactor")?
+        } else {
+            let new_tf = TwoFactor::new(user.uuid.clone(), TwoFactorType::Webauthn, new_data);
+            conn.batch_results(vec![new_tf.insert_new_query(&conn), generate_recover_code_query(&user, &conn)])
+                .await
+                .map_res("Error saving WebAuthn twofactor")?
+        };
+
+        if TwoFactor::row_affected(&results[0])? {
+            final_registrations = Some(registrations);
+            break;
+        }
+    }
+
+    let Some(registrations) = final_registrations else {
+        err!("WebAuthn keys changed concurrently, please try again");
+    };
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -623,60 +670,107 @@ async fn inner_delete_webauthns(
         err!("Webauthn data not found!")
     };
 
-    let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
-    let keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
+    let initial_keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
+    let initial_keys_id: Vec<i32> = initial_keys.iter().map(|r| r.id).collect();
+    two_factor::validate_webauthn(token, &user.uuid, &initial_keys_id, true)?;
 
-    two_factor::validate_webauthn(token, &user.uuid, &keys_id, true)?;
-
-    let mut removed: HashSet<Vec<u8>> = HashSet::new();
-    let mut migrated = false;
-
-    keys.retain(|key| {
-        let retained = retain(key);
-        if !retained {
-            removed.insert(key.credential.cred_id().clone());
-            migrated = migrated || key.migrated;
+    for attempt in 0..MAX_WEBAUTHN_CAS_ATTEMPTS {
+        if attempt > 0 {
+            let Some(reloaded) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Webauthn, conn).await?
+            else {
+                err!("WebAuthn keys changed concurrently, please try again");
+            };
+            tf = reloaded;
         }
-        retained
-    });
 
-    if removed.is_empty() {
-        err!("Webauthn entry not found")
-    }
+        let mut keys: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
+        let current_keys_id: Vec<i32> = keys.iter().map(|r| r.id).collect();
+        if current_keys_id != initial_keys_id {
+            err!("WebAuthn keys changed concurrently, please try again");
+        }
 
-    if keys.is_empty() {
-        tf.delete(conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
-    } else {
-        tf.data = serde_json::to_string(&keys)?;
-        tf.save(conn).await?;
-        drop(tf);
-    }
+        let mut removed: HashSet<Vec<u8>> = HashSet::new();
+        let mut migrated = false;
 
-    // If entry is migrated from u2f, delete the u2f entry as well
-    if migrated && let Some(mut u2f) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await? {
-        let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&u2f.data) else {
-            err!("Error parsing U2F data")
-        };
+        keys.retain(|key| {
+            let retained = retain(key);
+            if !retained {
+                removed.insert(key.credential.cred_id().clone());
+                migrated = migrated || key.migrated;
+            }
+            retained
+        });
 
-        data.retain(|old| !removed.contains(&old.reg.key_handle));
+        if removed.is_empty() {
+            err!("Webauthn entry not found")
+        }
 
-        if data.is_empty() {
-            u2f.delete(conn).await?;
+        // Atomically clear remembered devices, clean up any migrated legacy U2F entries, and
+        // update/delete the WebAuthn row guarded on `tf.data` in one D1 transaction.
+        let mut queries =
+            vec![Device::clear_twofactor_remember_if_factor_matches_query(&user.uuid, &tf, &tf.data, conn)];
+
+        if migrated && let Some(u2f) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::U2f, conn).await? {
+            let Ok(mut data) = serde_json::from_str::<Vec<U2FRegistration>>(&u2f.data) else {
+                err!("Error parsing U2F data")
+            };
+            data.retain(|old| !removed.contains(&old.reg.key_handle));
+            let u2f_query = if data.is_empty() {
+                conn.query(
+                    "DELETE FROM twofactor \
+                     WHERE uuid = ?1 AND user_uuid = ?2 AND atype = ?3 AND data = ?4 \
+                       AND EXISTS (SELECT 1 FROM twofactor WHERE uuid = ?5 AND user_uuid = ?2 AND atype = ?6 AND data = ?7)",
+                )
+                .bind(&u2f.uuid)
+                .bind(&user.uuid)
+                .bind(u2f.atype)
+                .bind(&u2f.data)
+                .bind(&tf.uuid)
+                .bind(tf.atype)
+                .bind(&tf.data)
+            } else {
+                let new_u2f_data = serde_json::to_string(&data)?;
+                conn.query(
+                    "UPDATE twofactor SET data = ?1 \
+                     WHERE uuid = ?2 AND user_uuid = ?3 AND atype = ?4 AND data = ?5 \
+                       AND EXISTS (SELECT 1 FROM twofactor WHERE uuid = ?6 AND user_uuid = ?3 AND atype = ?7 AND data = ?8)",
+                )
+                .bind(&new_u2f_data)
+                .bind(&u2f.uuid)
+                .bind(&user.uuid)
+                .bind(u2f.atype)
+                .bind(&u2f.data)
+                .bind(&tf.uuid)
+                .bind(tf.atype)
+                .bind(&tf.data)
+            };
+            queries.push(u2f_query);
+        }
+
+        let webauthn_idx = queries.len();
+        if keys.is_empty() {
+            queries.push(tf.delete_if_data_matches_query(&tf.data, conn));
         } else {
-            u2f.data = serde_json::to_string(&data)?;
-            u2f.save(conn).await?;
+            let new_data = serde_json::to_string(&keys)?;
+            queries.push(tf.compare_and_swap_data_query(&tf.data, &new_data, conn));
+        }
+
+        let results = conn.batch_results(queries).await.map_res("Error deleting WebAuthn twofactor")?;
+        if TwoFactor::row_affected(&results[webauthn_idx])? {
+            if keys.is_empty() {
+                log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, conn)
+                    .await;
+            }
+            return Ok(Json(json!({
+                "webAuthn": json!({
+                    "enabled": !keys.is_empty(),
+                    "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
+                }),
+            })));
         }
     }
 
-    super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, conn).await?;
-
-    Ok(Json(json!({
-        "webAuthn": json!({
-            "enabled": !keys.is_empty(),
-            "keys": keys.iter().map(WebauthnRegistration::to_json).collect::<Vec<Value>>(),
-        }),
-    })))
+    err!("WebAuthn keys changed concurrently, please try again")
 }
 
 pub async fn get_webauthn_registrations(
@@ -730,7 +824,13 @@ pub async fn generate_webauthn_login(user_id: &UserId, conn: &DbConn) -> JsonRes
     Ok(Json(serde_json::to_value(response.public_key)?))
 }
 
-pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &DbConn) -> EmptyResult {
+/// Validates a WebAuthn login assertion and persists any sign-counter or backup-flag update via
+/// optimistic CAS so concurrent key additions/deletions cannot be overwritten or resurrected.
+/// Returns `Ok(Some(updated_data))` when the stored `twofactor.data` JSON was updated.
+pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &DbConn) -> ApiResult<Option<String>> {
+    const FLAG_BACKUP_ELIGIBLE: u8 = 0b0000_1000;
+    const FLAG_BACKUP_STATE: u8 = 0b0001_0000;
+
     let wa = webauthn_state()?;
     let mut state = if let Some(tf) =
         TwoFactor::take_by_user_and_type(user_id, TwoFactorType::WebauthnLoginChallenge, conn).await?
@@ -755,8 +855,21 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
 
     let rsp: PublicKeyCredentialCopy = serde_json::from_str(response)?;
     let rsp: PublicKeyCredential = rsp.into();
+    let backup_flags = rsp
+        .response
+        .authenticator_data
+        .get(32)
+        .map(|&bits| (0 != (bits & FLAG_BACKUP_ELIGIBLE), 0 != (bits & FLAG_BACKUP_STATE)));
 
-    let mut registrations = get_webauthn_registrations(user_id, conn).await?.1;
+    let Some(mut tf) = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn).await? else {
+        err!(
+            "Credential not present",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    };
+    let mut registrations: Vec<WebauthnRegistration> = serde_json::from_str(&tf.data)?;
 
     // We need to check for and update the backup_eligible flag when needed.
     // Vaultwarden did not have knowledge of this flag prior to migrating to webauthn-rs v0.5.x
@@ -769,22 +882,77 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
         })
     })?;
 
+    let mut matched = false;
+    let mut needs_save = false;
     for reg in &mut registrations {
         if ct_eq(reg.credential.cred_id(), authentication_result.cred_id()) {
+            matched = true;
             // If the cred id matches and the credential is updated, Some(true) is returned
             // In those cases, update the record, else leave it alone
             let credential_updated = reg.credential.update_credential(&authentication_result) == Some(true);
-            if credential_updated || backup_flags_updated {
-                TwoFactor::new(user_id.clone(), TwoFactorType::Webauthn, serde_json::to_string(&registrations)?)
-                    .save(conn)
-                    .await?;
+            needs_save = credential_updated || backup_flags_updated;
+            break;
+        }
+    }
+
+    if !matched {
+        err!(
+            "Credential not present",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
             }
-            return Ok(());
+        )
+    }
+
+    if !needs_save {
+        return Ok(None);
+    }
+
+    for attempt in 0..MAX_WEBAUTHN_CAS_ATTEMPTS {
+        if attempt > 0 {
+            let Some(reloaded) = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Webauthn, conn).await? else {
+                err!(
+                    "Credential not present",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                )
+            };
+            tf = reloaded;
+            registrations = serde_json::from_str(&tf.data)?;
+            let mut found = false;
+            let mut changed = false;
+            for reg in &mut registrations {
+                if ct_eq(reg.credential.cred_id(), authentication_result.cred_id()) {
+                    found = true;
+                    if let Some((true, backup_state)) = backup_flags {
+                        changed |= reg.set_backup_eligible(true, backup_state);
+                    }
+                    changed |= reg.credential.update_credential(&authentication_result) == Some(true);
+                    break;
+                }
+            }
+            if !found {
+                err!(
+                    "Credential not present",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                )
+            }
+            if !changed {
+                return Ok(Some(tf.data));
+            }
+        }
+
+        let new_data = serde_json::to_string(&registrations)?;
+        if tf.compare_and_swap_data(&tf.data, &new_data, conn).await? {
+            return Ok(Some(new_data));
         }
     }
 
     err!(
-        "Credential not present",
+        "WebAuthn credentials changed concurrently, please try again",
         ErrorEvent {
             event: EventType::UserFailedLogIn2fa
         }

@@ -8,7 +8,7 @@ use crate::{
         ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData,
         core::{
             log_user_event,
-            two_factor::{VerificationTokenData, generate_recover_code},
+            two_factor::{VerificationTokenData, generate_recover_code_query},
         },
     },
     auth::{Headers, two_factor, two_factor::DuoData},
@@ -16,7 +16,7 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, User, UserId},
+        models::{Device, EventType, TwoFactor, TwoFactorType, User, UserId},
     },
     error::MapResult,
 };
@@ -97,7 +97,7 @@ struct EnableDuoData {
 impl From<EnableDuoData> for DuoData {
     fn from(d: EnableDuoData) -> Self {
         Self {
-            host: d.host.trim().to_owned(),
+            host: d.host.trim().to_ascii_lowercase(),
             ik: d.client_id.trim().to_owned(),
             sk: d.client_secret.trim().to_owned(),
         }
@@ -116,7 +116,7 @@ fn check_duo_fields_custom(data: &EnableDuoData) -> bool {
 #[worker::send]
 async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: EnableDuoData = data.into_inner();
-    let mut user = headers.user;
+    let user = headers.user;
 
     two_factor::validate_duo(&data.user_verification_token, &user.uuid, None, false)?;
 
@@ -135,9 +135,9 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
     };
 
     let twofactor = TwoFactor::new(user.uuid.clone(), TwoFactorType::Duo, data_str);
-    twofactor.save(&conn).await?;
-
-    generate_recover_code(&mut user, &conn).await;
+    conn.batch(vec![twofactor.save_query(&conn), generate_recover_code_query(&user, &conn)])
+        .await
+        .map_res("Error saving Duo twofactor")?;
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -170,9 +170,21 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
 
         two_factor::validate_duo(&data.user_verification_token, &user.uuid, duo.as_ref(), true)?;
 
-        twofactor.delete(&conn).await?;
-        log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-        super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
+        let results = conn
+            .batch_results(vec![
+                Device::clear_twofactor_remember_if_factor_matches_query(
+                    &user.uuid,
+                    &twofactor,
+                    &twofactor.data,
+                    &conn,
+                ),
+                twofactor.delete_if_data_matches_query(&twofactor.data, &conn),
+            ])
+            .await
+            .map_res("Error deleting Duo twofactor")?;
+        if TwoFactor::row_affected(&results[1])? {
+            log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+        }
     } else {
         two_factor::validate_duo(&data.user_verification_token, &user.uuid, None, false)?;
     }
@@ -234,11 +246,12 @@ async fn get_user_duo_data(user_id: &UserId, conn: &DbConn) -> ApiResult<DuoStat
 
 fn to_user_duo_data(twofactor: &TwoFactor) -> DuoStatus {
     // If the user has the required values, we use those
-    if let Ok(data) = serde_json::from_str::<DuoData>(&twofactor.data)
+    if let Ok(mut data) = serde_json::from_str::<DuoData>(&twofactor.data)
         && is_valid_duo_host(&data.host)
         && !data.ik.is_empty()
         && !data.sk.is_empty()
     {
+        data.host = data.host.trim().to_ascii_lowercase();
         return DuoStatus::User(data);
     }
 

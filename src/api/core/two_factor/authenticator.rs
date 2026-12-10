@@ -5,14 +5,16 @@ use totp_lite::{Sha1, totp_custom};
 use crate::{
     CONFIG,
     api::{
-        EmptyResult, Json, JsonResult, PasswordOrOtpData, core::log_user_event, core::two_factor::generate_recover_code,
+        EmptyResult, Json, JsonResult, PasswordOrOtpData,
+        core::{log_user_event, two_factor::generate_recover_code_query},
     },
     auth::{ClientIp, Headers, two_factor},
     crypto,
     db::{
         DbConn,
-        models::{EventType, TwoFactor, TwoFactorType, UserId},
+        models::{Device, EventType, TwoFactor, TwoFactorType, UserId},
     },
+    error::MapResult,
     util::NumberOrString,
 };
 
@@ -60,12 +62,13 @@ async fn activate_authenticator(data: Json<EnableAuthenticatorData>, headers: He
     let key = data.key;
     let token = data.token.into_string();
 
-    let mut user = headers.user;
+    let user = headers.user;
 
     two_factor::validate_authenticator(&data.user_verification_token, &user.uuid, &key, false)?;
 
     // Validate key as base32 and 20 bytes length
-    let Ok(decoded_key) = BASE32.decode(key.as_bytes()) else {
+    let normalized_key = key.to_uppercase();
+    let Ok(decoded_key) = BASE32.decode(normalized_key.as_bytes()) else {
         err!("Invalid totp secret")
     };
 
@@ -73,10 +76,46 @@ async fn activate_authenticator(data: Json<EnableAuthenticatorData>, headers: He
         err!("Invalid key length")
     }
 
-    // Validate the token provided with the key, and save new twofactor
-    validate_totp_code(&user.uuid, &token, &key.to_uppercase(), &headers.ip, &conn).await?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        err!("TOTP code is not a number");
+    }
 
-    generate_recover_code(&mut user, &conn).await;
+    // Validate the enrollment token against the submitted key (never mutating an existing row).
+    let current_time = chrono::Utc::now();
+    let current_timestamp = current_time.timestamp();
+    let allow_time_drift = !CONFIG.authenticator_disable_time_drift();
+
+    let time_step = match match_totp_step(&decoded_key, &token, current_timestamp, 0, allow_time_drift) {
+        TotpMatch::Valid {
+            time_step,
+            step,
+        } => {
+            if step != 0 {
+                warn!("TOTP Time drift detected. The step offset is {step}");
+            }
+            time_step
+        }
+        TotpMatch::AlreadyUsed | TotpMatch::Invalid => {
+            err!(
+                format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), headers.ip.ip),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn2fa
+                }
+            );
+        }
+    };
+
+    // Atomically insert the new authenticator row (rejecting concurrent/stale setup) and ensure a
+    // recovery code is persisted in the same D1 transaction.
+    let mut twofactor = TwoFactor::new(user.uuid.clone(), TwoFactorType::Authenticator, normalized_key);
+    twofactor.last_used = time_step;
+    let results = conn
+        .batch_results(vec![twofactor.insert_new_query(&conn), generate_recover_code_query(&user, &conn)])
+        .await
+        .map_res("Error saving authenticator twofactor")?;
+    if !TwoFactor::row_affected(&results[0])? {
+        err!("Authenticator 2FA is already enabled");
+    }
 
     log_user_event(EventType::UserUpdated2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
 
@@ -151,6 +190,8 @@ fn match_totp_step(
     TotpMatch::Invalid
 }
 
+/// Validates a TOTP code during login against an existing enabled Authenticator row.
+/// Never inserts or recreates a removed authenticator provider.
 pub async fn validate_totp_code(
     user_id: &UserId,
     totp_code: &str,
@@ -158,19 +199,33 @@ pub async fn validate_totp_code(
     ip: &ClientIp,
     conn: &DbConn,
 ) -> EmptyResult {
-    let Ok(decoded_secret) = BASE32.decode(secret.as_bytes()) else {
+    let Some(twofactor) = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await? else {
+        err!(
+            "Two factor doesn't exist",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    };
+    if !twofactor.enabled || !crypto::ct_eq(&twofactor.data, secret) {
+        err!(
+            "Two factor doesn't exist",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        )
+    }
+
+    let Ok(decoded_secret) = BASE32.decode(twofactor.data.as_bytes()) else {
         err!("Invalid TOTP secret")
     };
-
-    let existing = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::Authenticator, conn).await?;
-    let last_used = existing.as_ref().map_or(0, |tf| tf.last_used);
 
     // Get the current system time in UNIX Epoch (UTC)
     let current_time = chrono::Utc::now();
     let current_timestamp = current_time.timestamp();
     let allow_time_drift = !CONFIG.authenticator_disable_time_drift();
 
-    match match_totp_step(&decoded_secret, totp_code, current_timestamp, last_used, allow_time_drift) {
+    match match_totp_step(&decoded_secret, totp_code, current_timestamp, twofactor.last_used, allow_time_drift) {
         TotpMatch::Valid {
             time_step,
             step,
@@ -179,22 +234,14 @@ pub async fn validate_totp_code(
                 warn!("TOTP Time drift detected. The step offset is {step}");
             }
 
-            if let Some(twofactor) = existing {
-                if !twofactor.update_last_used(time_step, conn).await? {
-                    warn!("Concurrent TOTP replay detected for user {user_id}");
-                    err!(
-                        format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
-                        ErrorEvent {
-                            event: EventType::UserFailedLogIn2fa
-                        }
-                    );
-                }
-            } else {
-                let mut twofactor = TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned());
-                twofactor.last_used = time_step;
-                if !twofactor.insert_new(conn).await? {
-                    err!("Authenticator 2FA is already enabled");
-                }
+            if !twofactor.update_last_used(time_step, conn).await? {
+                warn!("Concurrent TOTP replay or factor change detected for user {user_id}");
+                err!(
+                    format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn2fa
+                    }
+                );
             }
             Ok(())
         }
@@ -234,9 +281,22 @@ async fn disable_authenticator(data: Json<DisableAuthenticatorData>, headers: He
 
     if let Some(twofactor) = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await? {
         if crypto::ct_eq(&twofactor.data, &data.key) {
-            twofactor.delete(&conn).await?;
-            log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-            super::check_2fa_state(&user, headers.device.atype, &headers.ip.ip, &conn).await?;
+            let results = conn
+                .batch_results(vec![
+                    Device::clear_twofactor_remember_if_factor_matches_query(
+                        &user.uuid,
+                        &twofactor,
+                        &twofactor.data,
+                        &conn,
+                    ),
+                    twofactor.delete_if_data_matches_query(&twofactor.data, &conn),
+                ])
+                .await
+                .map_res("Error deleting authenticator twofactor")?;
+            if TwoFactor::row_affected(&results[1])? {
+                log_user_event(EventType::UserDisabled2fa, &user.uuid, headers.device.atype, &headers.ip.ip, &conn)
+                    .await;
+            }
         } else {
             err!(format!("TOTP key for user {} does not match recorded value, cannot deactivate", &user.email));
         }
