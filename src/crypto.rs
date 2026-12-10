@@ -38,6 +38,18 @@ pub async fn verify_password_hash(secret: &[u8], salt: &[u8], previous: &[u8], i
 }
 
 //
+// HMAC
+//
+pub fn hmac_sign(key: &str, data: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha1::Sha1;
+
+    let mut mac = Hmac::<Sha1>::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(data.as_bytes());
+    HEXLOWER.encode(&mac.finalize().into_bytes())
+}
+
+//
 // Random values
 //
 
@@ -194,5 +206,11 @@ mod tests {
         assert_eq!(HEXLOWER.encode(&hash), "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc");
         assert!(pollster::block_on(verify_password_hash(b"passwd", b"salt", &hash, 1)));
         assert!(!pollster::block_on(verify_password_hash(b"wrong", b"salt", &hash, 1)));
+    }
+
+    // RFC 2202, test case 2
+    #[test]
+    fn hmac_sign_matches_rfc2202_vector() {
+        assert_eq!(hmac_sign("Jefe", "what do ya want for nothing?"), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
     }
 }

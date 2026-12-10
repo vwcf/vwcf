@@ -1,0 +1,46 @@
+use chrono::Utc;
+
+use crate::{
+    api::{ApiResult, EmptyResult},
+    db::DbConn,
+    error::MapResult,
+};
+
+#[derive(Deserialize)]
+pub struct TwoFactorDuoContext {
+    pub state: String,
+    pub user_email: String,
+    pub nonce: String,
+    pub exp: i64,
+}
+
+impl TwoFactorDuoContext {
+    /// Persists a Duo OIDC state/nonce row. An existing state is never overwritten.
+    pub async fn save(state: &str, user_email: &str, nonce: &str, ttl: i64, conn: &DbConn) -> EmptyResult {
+        let exp = Utc::now().timestamp() + ttl;
+        conn.query("INSERT OR IGNORE INTO twofactor_duo_ctx (state, user_email, nonce, exp) VALUES (?1, ?2, ?3, ?4)")
+            .bind(state)
+            .bind(user_email)
+            .bind(nonce)
+            .bind(exp)
+            .execute()
+            .await
+            .map_res("Error saving context to twofactor_duo_ctx")
+    }
+
+    /// Atomically retrieves and deletes a single-use Duo authentication context by `state`.
+    pub async fn take_by_state(state: &str, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.query("DELETE FROM twofactor_duo_ctx WHERE state = ? RETURNING *")
+            .bind(state)
+            .first()
+            .await
+            .map_res("Error consuming context from twofactor_duo_ctx")
+    }
+
+    pub async fn purge_expired_duo_contexts(conn: &DbConn) {
+        let now = Utc::now().timestamp();
+        if let Err(e) = conn.query("DELETE FROM twofactor_duo_ctx WHERE exp < ?").bind(now).execute().await {
+            error!("Error purging expired Duo authentication contexts: {e:?}");
+        }
+    }
+}

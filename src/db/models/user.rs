@@ -187,6 +187,23 @@ impl User {
         self.email.trim().to_lowercase()
     }
 
+    pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
+        if let Some(ref totp_recover) = self.totp_recover {
+            crypto::ct_eq(recovery_code, totp_recover.to_lowercase())
+        } else {
+            false
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        // default to email if name is empty
+        if self.name.is_empty() {
+            &self.email
+        } else {
+            &self.name
+        }
+    }
+
     pub async fn check_valid_password(&self, password: &str) -> bool {
         crypto::verify_password_hash(
             password.as_bytes(),

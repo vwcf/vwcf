@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::{
     api::{ApiResult, EmptyResult},
+    auth::{encode_jwt, generate_2fa_remember_claims},
     crypto,
     db::{DbConn, Query, id_to_sql, rows, sqlite},
     error::MapResult,
@@ -58,6 +59,18 @@ impl Device {
     #[inline(always)]
     pub fn generate_refresh_token() -> String {
         crypto::encode_random_bytes::<64>(&BASE64URL)
+    }
+
+    pub async fn refresh_twofactor_remember(&mut self) -> String {
+        let two_factor_remember_claim = generate_2fa_remember_claims(self.uuid.clone(), self.user_uuid.clone());
+        let two_factor_remember_string = encode_jwt(&two_factor_remember_claim).await;
+        self.twofactor_remember = Some(two_factor_remember_string.clone());
+
+        two_factor_remember_string
+    }
+
+    pub fn delete_twofactor_remember(&mut self) {
+        self.twofactor_remember = None;
     }
 
     // This relies on the fact we only update the device after a successful login
@@ -240,18 +253,52 @@ impl Device {
         conn.query("SELECT * FROM devices WHERE refresh_token = ?").bind(refresh_token).first().await.ok().flatten()
     }
 
-    /// Builds a query updating only `updated_at` so login/refresh never overwrites concurrent
-    /// `push_token`, `push_uuid`, or `refresh_token` changes (or resurrects a deleted device).
-    pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+    /// Builds a query updating only `updated_at` (and optionally `twofactor_remember`) so login/refresh
+    /// never overwrites concurrent `push_token`, `push_uuid`, or `refresh_token` changes (or resurrects
+    /// a deleted device).
+    pub fn touch_with_remember_query<'a>(&mut self, update_remember: bool, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = self.next_updated_at();
-        conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
-            .bind(self.updated_at)
-            .bind(&self.uuid)
-            .bind(&self.user_uuid)
+        if update_remember {
+            conn.query("UPDATE devices SET updated_at = ?, twofactor_remember = ? WHERE uuid = ? AND user_uuid = ?")
+                .bind(self.updated_at)
+                .bind(&self.twofactor_remember)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+        } else {
+            conn.query("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?")
+                .bind(self.updated_at)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+        }
     }
 
-    pub async fn touch(&mut self, conn: &DbConn) -> EmptyResult {
-        self.touch_query(conn).execute().await.map_res("Error updating device timestamp")
+    pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+        self.touch_with_remember_query(false, conn)
+    }
+
+    pub async fn touch_with_remember(&mut self, update_remember: bool, conn: &DbConn) -> EmptyResult {
+        self.touch_with_remember_query(update_remember, conn).execute().await.map_res("Error updating device timestamp")
+    }
+
+    /// Clears `twofactor_remember` on this device and advances `updated_at` without clobbering
+    /// `push_token`, `push_uuid`, or `refresh_token`.
+    pub async fn clear_twofactor_remember(&mut self, conn: &DbConn) -> EmptyResult {
+        self.delete_twofactor_remember();
+        self.touch_with_remember_query(true, conn)
+            .execute()
+            .await
+            .map_res("Error clearing device twofactor remember token")
+    }
+
+    pub fn clear_twofactor_remember_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("UPDATE devices SET twofactor_remember = NULL WHERE user_uuid = ?").bind(user_uuid)
+    }
+
+    pub async fn clear_twofactor_remember_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        Self::clear_twofactor_remember_by_user_query(user_uuid, conn)
+            .execute()
+            .await
+            .map_res("Error clearing twofactor remember tokens")
     }
 
     /// Updates only `push_token` and `updated_at` so concurrent refresh-token rotations are never overwritten.

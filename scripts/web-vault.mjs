@@ -94,6 +94,17 @@ function renderCss() {
 
   const signupsAllowed = envBool(vars, 'SIGNUPS_ALLOWED', true);
   const whitelist = String(process.env.SIGNUPS_DOMAINS_WHITELIST ?? vars.SIGNUPS_DOMAINS_WHITELIST ?? '').trim();
+  const domain = String(process.env.DOMAIN ?? vars.DOMAIN ?? '').trim();
+  const webauthnSupported = (() => {
+    if (!domain) return true;
+    try {
+      const host = new URL(domain).hostname;
+      return Boolean(host) && !host.startsWith('[') && !/^\d+(?:\.\d+){3}$/.test(host);
+    } catch {
+      return false;
+    }
+  })();
+  const yubicoClientId = String(process.env.YUBICO_CLIENT_ID ?? vars.YUBICO_CLIENT_ID ?? '').trim();
 
   const template = hbs.compile(readFileSync(join(dir, 'vaultwarden.scss.hbs'), 'utf8'), { noEscape: true });
   const scss = template({
@@ -103,14 +114,14 @@ function renderCss() {
     mail_2fa_enabled: false,
     mail_enabled: false,
     sends_allowed: envBool(vars, 'SENDS_ALLOWED', true),
-    remember_2fa_disabled: false,
+    remember_2fa_disabled: envBool(vars, 'DISABLE_2FA_REMEMBER', false),
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
     // Invitations are not ported yet, so signup is disabled when neither signups nor a whitelist is enabled
     signup_disabled: !signupsAllowed && !whitelist,
     sso_enabled: false,
     sso_only: false,
-    webauthn_2fa_supported: false,
-    yubico_enabled: false,
+    webauthn_2fa_supported: webauthnSupported,
+    yubico_enabled: envBool(vars, '_ENABLE_YUBICO', true) && Boolean(yubicoClientId),
   });
   // vwcf-specific overrides: hide Bitwarden onboarding checklist and unsupported organization creation
   const vwcfOverrides = `

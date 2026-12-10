@@ -255,6 +255,13 @@ impl NumberOrString {
             }
         }
     }
+
+    pub fn into_string(self) -> String {
+        match self {
+            NumberOrString::Number(n) => n.to_string(),
+            NumberOrString::String(s) => s,
+        }
+    }
 }
 
 //

@@ -15,6 +15,7 @@ import {
   createCipheriv,
   createHash,
   createHmac,
+  createSign,
   generateKeyPairSync,
   pbkdf2Sync,
   randomBytes,
@@ -29,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BASE_URL = process.env.VWCF_URL?.replace(/\/$/, '');
 const PUSH_MOCK_URL = process.env.VWCF_PUSH_MOCK_URL?.replace(/\/$/, '');
+const YUBICO_MOCK_URL = process.env.VWCF_YUBICO_MOCK_URL?.replace(/\/$/, '');
 const HAS_R2 = process.env.VWCF_HAS_R2 === '1';
 const TEST_SCHEDULED = process.env.VWCF_TEST_SCHEDULED === '1';
 const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
@@ -36,6 +38,9 @@ const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
 const LOCAL_E2E = process.env.VWCF_LOCAL_E2E === '1';
 const PUSH_INSTALL_ID = 'e2e-install-id';
 const PUSH_INSTALL_KEY = 'e2e-install-key';
+const YUBICO_CLIENT_ID = '12345';
+// Yubico API keys are 20-byte (160-bit) base64-encoded HMAC-SHA1 secrets
+const YUBICO_SECRET_KEY = Buffer.from('01234567890123456789').toString('base64');
 const LOCAL_PORT = 8788;
 const CLI_VERSION = process.env.BW_CLI_VERSION ?? '2026.11.1';
 const KDF_ITERATIONS = 600_000;
@@ -1976,6 +1981,803 @@ async function cli() {
   }
 }
 
+function base32Decode(str) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const clean = str.toUpperCase().replace(/=+$/g, '').replace(/\s+/g, '');
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = alphabet.indexOf(ch);
+    if (idx < 0) throw new Error(`Invalid base32 char: ${ch}`);
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((value >>> bits) & 0xff);
+    }
+  }
+  return Buffer.from(out);
+}
+
+function generateTotp(base32Secret, unixSec) {
+  const key = base32Decode(base32Secret);
+  const counter = BigInt(Math.floor(unixSec / 30));
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(counter, 0);
+  const hmac = createHmac('sha1', key).update(buf).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    (((hmac[offset] & 0x7f) << 24) |
+      ((hmac[offset + 1] & 0xff) << 16) |
+      ((hmac[offset + 2] & 0xff) << 8) |
+      (hmac[offset + 3] & 0xff)) %
+    1_000_000;
+  return String(code).padStart(6, '0');
+}
+
+function cborHead(major, len) {
+  const prefix = major << 5;
+  if (len < 24) return Buffer.from([prefix | len]);
+  if (len < 256) return Buffer.from([prefix | 24, len]);
+  if (len < 65536) {
+    const b = Buffer.alloc(3);
+    b[0] = prefix | 25;
+    b.writeUInt16BE(len, 1);
+    return b;
+  }
+  const b = Buffer.alloc(5);
+  b[0] = prefix | 26;
+  b.writeUInt32BE(len, 1);
+  return b;
+}
+
+function cborEncode(val) {
+  if (typeof val === 'number') {
+    return val >= 0 ? cborHead(0, val) : cborHead(1, -1 - val);
+  }
+  if (Buffer.isBuffer(val)) {
+    return Buffer.concat([cborHead(2, val.length), val]);
+  }
+  if (typeof val === 'string') {
+    const b = Buffer.from(val, 'utf8');
+    return Buffer.concat([cborHead(3, b.length), b]);
+  }
+  if (val instanceof Map) {
+    const chunks = [cborHead(5, val.size)];
+    for (const [k, v] of val.entries()) {
+      chunks.push(cborEncode(k), cborEncode(v));
+    }
+    return Buffer.concat(chunks);
+  }
+  throw new Error(`Unsupported CBOR type: ${typeof val}`);
+}
+
+function createSyntheticWebauthnCredential(rpId, origin, challengeB64Url, keyPair, credId, counter = 1) {
+  const jwk = keyPair.publicKey.export({ format: 'jwk' });
+  const x = Buffer.from(jwk.x, 'base64url');
+  const y = Buffer.from(jwk.y, 'base64url');
+
+  const coseKey = cborEncode(
+    new Map([
+      [1, 2], // kty: EC2
+      [3, -7], // alg: ES256
+      [-1, 1], // crv: P-256
+      [-2, x],
+      [-3, y],
+    ]),
+  );
+
+  const rpIdHash = createHash('sha256').update(rpId, 'utf8').digest();
+  const flags = Buffer.from([0x41]); // UP (0x01) | AT (0x40)
+  const signCount = Buffer.alloc(4);
+  signCount.writeUInt32BE(counter, 0);
+  const aaguid = Buffer.alloc(16);
+  const credIdLen = Buffer.alloc(2);
+  credIdLen.writeUInt16BE(credId.length, 0);
+  const authData = Buffer.concat([rpIdHash, flags, signCount, aaguid, credIdLen, credId, coseKey]);
+
+  const attObj = cborEncode(
+    new Map([
+      ['fmt', 'none'],
+      ['attStmt', new Map()],
+      ['authData', authData],
+    ]),
+  );
+
+  const clientDataJson = Buffer.from(
+    JSON.stringify({
+      type: 'webauthn.create',
+      challenge: challengeB64Url,
+      origin,
+      crossOrigin: false,
+    }),
+    'utf8',
+  );
+
+  return {
+    id: credId.toString('base64url'),
+    rawId: credId.toString('base64url'),
+    type: 'public-key',
+    response: {
+      AttestationObject: attObj.toString('base64url'),
+      clientDataJson: clientDataJson.toString('base64url'),
+    },
+  };
+}
+
+function createSyntheticWebauthnAssertion(rpId, origin, challengeB64Url, keyPair, credId, counter = 2) {
+  const rpIdHash = createHash('sha256').update(rpId, 'utf8').digest();
+  const flags = Buffer.from([0x01]); // UP (0x01)
+  const signCount = Buffer.alloc(4);
+  signCount.writeUInt32BE(counter, 0);
+  const authenticatorData = Buffer.concat([rpIdHash, flags, signCount]);
+
+  const clientDataJson = Buffer.from(
+    JSON.stringify({
+      type: 'webauthn.get',
+      challenge: challengeB64Url,
+      origin,
+      crossOrigin: false,
+    }),
+    'utf8',
+  );
+  const clientDataHash = createHash('sha256').update(clientDataJson).digest();
+  const signer = createSign('sha256');
+  signer.update(Buffer.concat([authenticatorData, clientDataHash]));
+  const signature = signer.sign(keyPair.privateKey);
+
+  return {
+    id: credId.toString('base64url'),
+    rawId: credId.toString('base64url'),
+    type: 'public-key',
+    extensions: {},
+    response: {
+      authenticatorData: authenticatorData.toString('base64url'),
+      clientDataJson: clientDataJson.toString('base64url'),
+      signature: signature.toString('base64url'),
+      userHandle: null,
+    },
+  };
+}
+
+async function twoFactor(masterPasswordHash) {
+  step('two-step login: TOTP, Remember device, WebAuthn (FIDO2), YubiKey OTP, Duo checks, Login-with-Device + 2FA, and Recovery code');
+
+  const webDeviceId = randomUUID();
+  const baseLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  let token = baseLogin.access_token;
+
+  // Device verification settings dummy endpoint matches upstream
+  const devVerSettings = await api('/api/two-factor/get-device-verification-settings', { token });
+  assert.equal(devVerSettings.isDeviceVerificationSectionEnabled, false);
+  assert.equal(devVerSettings.unknownDeviceVerificationEnabled, false);
+  assert.equal(devVerSettings.object, 'deviceVerificationSettings');
+
+  // Verify web-vault CSS leaves WebAuthn (.providers-2fa-7) visible and hides Email (.providers-2fa-1)
+  const cssRes = await fetchBytes(`${BASE_URL}/css/vaultwarden.css`);
+  assert.equal(cssRes.status, 200);
+  const cssText = cssRes.buf.toString('utf8');
+  assert.ok(cssText.includes('.providers-2fa-1'), 'Email 2FA should be hidden in static CSS');
+  assert.ok(!cssText.includes('.providers-2fa-7'), 'WebAuthn 2FA should be visible in static CSS');
+
+  // 1. Authenticator (TOTP) setup + replay guard + Remember Device + Bitwarden CLI 2FA login
+  // Wait briefly if near the end of a 30s TOTP boundary so T-1, T, T+1 stay stable across steps.
+  const secInStep = Math.floor(Date.now() / 1000) % 30;
+  if (secInStep >= 26) {
+    await new Promise((r) => setTimeout(r, (30 - secInStep) * 1000 + 250));
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Wrong password rejected on get-authenticator
+  const badPwAuth = await apiRaw('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash: 'wrong-hash' },
+  });
+  assert.equal(badPwAuth.status, 400);
+
+  const authSetup = await api('/api/two-factor/get-authenticator', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(authSetup.authenticator.enabled, false);
+  assert.equal(authSetup.authenticator.key.length, 32);
+  assert.ok(authSetup.userVerificationToken);
+
+  const totpKey = authSetup.authenticator.key;
+  const codePrev = generateTotp(totpKey, nowSec - 30);
+  const codeCurr = generateTotp(totpKey, nowSec);
+  const codeNext = generateTotp(totpKey, nowSec + 30);
+
+  // Invalid TOTP code rejected during activation
+  const badActivate = await apiRaw('/api/two-factor/authenticator', {
+    token,
+    json: { key: totpKey, token: '000000', userVerificationToken: authSetup.userVerificationToken },
+  });
+  assert.equal(badActivate.status, 400);
+
+  // Activate TOTP with T-1 step (valid with default ±1 drift)
+  const activated = await api('/api/two-factor/authenticator', {
+    token,
+    json: { key: totpKey, token: codePrev, userVerificationToken: authSetup.userVerificationToken },
+  });
+  assert.equal(activated.authenticator.enabled, true);
+  assert.equal(activated.authenticator.key, totpKey);
+
+  // Provider list and profile reflect 2FA enabled
+  const tfList = await api('/api/two-factor', { token });
+  assert.equal(tfList.data.length, 1);
+  assert.equal(tfList.data[0].type, 0);
+  assert.equal(tfList.data[0].enabled, true);
+  const profileWith2fa = await api('/api/accounts/profile', { token });
+  assert.equal(profileWith2fa.twoFactorEnabled, true);
+
+  // Recovery code was auto-generated
+  const recoverResp = await api('/api/two-factor/get-recover', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(recoverResp.object, 'twoFactorRecover');
+  assert.equal(recoverResp.code.length, 32);
+  const recoveryCode = recoverResp.code;
+
+  // Password login without 2FA returns 400 with TwoFactorProviders: ["0"]
+  const promptRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  assert.equal(promptRes.status, 400);
+  const promptBody = JSON.parse(promptRes.text);
+  assert.equal(promptBody.error, 'invalid_grant');
+  assert.deepEqual(promptBody.TwoFactorProviders, ['0']);
+  assert.equal(promptBody.TwoFactorProviders2['0'], null);
+
+  // Replaying the T-1 code used during activation must fail
+  const replayPrev = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '0',
+      twoFactorToken: codePrev,
+    },
+  });
+  assert.equal(replayPrev.status, 400);
+
+  // Login with current TOTP step + twoFactorRemember=1 succeeds and returns TwoFactorToken
+  const totpLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '0',
+      twoFactorToken: codeCurr,
+      twoFactorRemember: '1',
+    },
+  });
+  assert.ok(totpLogin.access_token);
+  assert.ok(totpLogin.TwoFactorToken, 'twoFactorRemember=1 must return TwoFactorToken');
+  const rememberToken = totpLogin.TwoFactorToken;
+  token = totpLogin.access_token;
+
+  // Replaying codeCurr immediately must fail
+  const replayCurr = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '0',
+      twoFactorToken: codeCurr,
+    },
+  });
+  assert.equal(replayCurr.status, 400);
+
+  // Remember token works on the same device without TOTP
+  const rememberLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '5',
+      twoFactorToken: rememberToken,
+    },
+  });
+  assert.ok(rememberLogin.access_token);
+  token = rememberLogin.access_token;
+
+  // Remember token must NOT work on a different device
+  const rememberOtherDevice = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'e2e-other-device',
+      twoFactorProvider: '5',
+      twoFactorToken: rememberToken,
+    },
+  });
+  assert.equal(rememberOtherDevice.status, 400);
+  assert.deepEqual(JSON.parse(rememberOtherDevice.text).TwoFactorProviders, ['0']);
+
+  // Official Bitwarden CLI login with TOTP (--method 0 --code <codeNext>)
+  {
+    const { bw, cleanup } = bitwardenCli();
+    try {
+      step('Bitwarden CLI: log in with TOTP two-step login');
+      bw(['config', 'server', BASE_URL]);
+      await pacePasswordGrant();
+      const cliSession = bw(['login', email, password, '--method', '0', '--code', codeNext, '--raw']);
+      assert.ok(cliSession.length > 0);
+      bw(['sync', '--force', '--session', cliSession]);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // 2. WebAuthn (FIDO2) registration, login, replay protection, and deletion on the real wasm32 Worker
+  const baseUrlObj = new URL(BASE_URL);
+  const rpId = baseUrlObj.hostname;
+  const rpOrigin = baseUrlObj.origin;
+  const waInfo = await api('/api/two-factor/get-webauthn', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(waInfo.webAuthn.enabled, false);
+  assert.deepEqual(waInfo.webAuthn.keys, []);
+  assert.ok(waInfo.userVerificationToken);
+
+  const waChallenge = await api('/api/two-factor/get-webauthn-challenge', {
+    token,
+    json: { userVerificationToken: waInfo.userVerificationToken },
+  });
+  assert.equal(waChallenge.options.status, 'ok');
+  assert.equal(waChallenge.options.rp.id, rpId);
+  assert.ok(waChallenge.options.challenge);
+
+  const waKeyPair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const waCredId = randomBytes(32);
+  const waRegResp = createSyntheticWebauthnCredential(
+    rpId,
+    rpOrigin,
+    waChallenge.options.challenge,
+    waKeyPair,
+    waCredId,
+    1,
+  );
+
+  const waActivated = await api('/api/two-factor/webauthn', {
+    token,
+    json: {
+      id: 0,
+      name: 'E2E Passkey',
+      deviceResponse: waRegResp,
+      userVerificationToken: waInfo.userVerificationToken,
+    },
+  });
+  assert.equal(waActivated.webAuthn.enabled, true);
+  assert.equal(waActivated.webAuthn.keys.length, 1);
+  assert.equal(waActivated.webAuthn.keys[0].id, 0);
+  assert.equal(waActivated.webAuthn.keys[0].name, 'E2E Passkey');
+
+  // Replaying the consumed registration challenge (or reusing slot id 0) must fail
+  const waInfoAfter = await api('/api/two-factor/get-webauthn', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(waInfoAfter.webAuthn.enabled, true);
+  const waDupSlot = await apiRaw('/api/two-factor/webauthn', {
+    token,
+    json: {
+      id: 0,
+      name: 'Duplicate Slot',
+      deviceResponse: waRegResp,
+      userVerificationToken: waInfoAfter.userVerificationToken,
+    },
+  });
+  assert.equal(waDupSlot.status, 400);
+
+  // Password login prompt now includes both TOTP ("0") and WebAuthn ("7") with a login challenge
+  const waPromptRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  assert.equal(waPromptRes.status, 400);
+  const waPromptBody = JSON.parse(waPromptRes.text);
+  assert.ok(waPromptBody.TwoFactorProviders.includes('0'));
+  assert.ok(waPromptBody.TwoFactorProviders.includes('7'));
+  const waLoginChallenge = waPromptBody.TwoFactorProviders2['7'];
+  assert.ok(waLoginChallenge?.challenge);
+  assert.equal(waLoginChallenge.allowCredentials?.length, 1);
+
+  const waAssertion = createSyntheticWebauthnAssertion(
+    rpId,
+    rpOrigin,
+    waLoginChallenge.challenge,
+    waKeyPair,
+    waCredId,
+    2,
+  );
+  const waLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '7',
+      twoFactorToken: JSON.stringify(waAssertion),
+      twoFactorRemember: '1',
+    },
+  });
+  assert.ok(waLogin.access_token);
+  assert.ok(waLogin.TwoFactorToken);
+  const freshRememberToken = waLogin.TwoFactorToken;
+  token = waLogin.access_token;
+
+  // Replaying the same WebAuthn assertion must fail (challenge was single-use)
+  const waReplay = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '7',
+      twoFactorToken: JSON.stringify(waAssertion),
+    },
+  });
+  assert.equal(waReplay.status, 400);
+
+  // 3. Login with Device + 2FA: approved auth request prompts 2FA without consuming the auth request
+  const lwdCode = randomBytes(16).toString('base64');
+  const lwdReq = await api('/api/auth-requests/', {
+    headers: { 'device-type': '10' },
+    json: { email, deviceIdentifier: webDeviceId, accessCode: lwdCode, publicKey: 'cHVi' },
+  });
+  await api(`/api/auth-requests/${lwdReq.id}`, {
+    method: 'PUT',
+    token,
+    json: {
+      deviceIdentifier: webDeviceId,
+      key: '2.approved-key-2fa',
+      masterPasswordHash: null,
+      requestApproved: true,
+    },
+  });
+  const lwdPrompt = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: lwdCode,
+      authRequest: lwdReq.id,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  assert.equal(lwdPrompt.status, 400);
+  assert.ok(JSON.parse(lwdPrompt.text).TwoFactorProviders.includes('7'));
+  // Now complete the same auth request with the Remember token (proving prompt didn't consume it)
+  const lwdDone = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: lwdCode,
+      authRequest: lwdReq.id,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '5',
+      twoFactorToken: freshRememberToken,
+    },
+  });
+  assert.ok(lwdDone.access_token);
+  token = lwdDone.access_token;
+
+  // Deleting the WebAuthn key clears remembered device tokens across the user's devices
+  const waDel = await api('/api/two-factor/webauthn', {
+    method: 'DELETE',
+    token,
+    json: { id: 0, userVerificationToken: waInfoAfter.userVerificationToken },
+  });
+  assert.equal(waDel.webAuthn.enabled, false);
+  assert.deepEqual(waDel.webAuthn.keys, []);
+
+  const rememberAfterDel = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '5',
+      twoFactorToken: freshRememberToken,
+    },
+  });
+  assert.equal(rememberAfterDel.status, 400);
+  assert.deepEqual(JSON.parse(rememberAfterDel.text).TwoFactorProviders, ['0']);
+
+  // 4. YubiKey OTP end-to-end against local mock Yubico server (when configured)
+  if (YUBICO_MOCK_URL) {
+    const ykInfo = await api('/api/two-factor/get-yubikey', {
+      token,
+      json: { masterPasswordHash },
+    });
+    assert.equal(ykInfo.yubiKey.enabled, false);
+    assert.ok(ykInfo.userVerificationToken);
+
+    const ykId = 'cccccccccccc';
+    const ykOtpActivate = `${ykId}defghijklnrtuvcbdefghijklnrtuvcb`;
+    const ykOtpLogin = `${ykId}efghijklnrtuvcbdefghijklnrtuvcbc`;
+    const ykActivated = await api('/api/two-factor/yubikey', {
+      token,
+      json: {
+        key1: ykOtpActivate,
+        nfc: true,
+        userVerificationToken: ykInfo.userVerificationToken,
+      },
+    });
+    assert.equal(ykActivated.yubiKey.enabled, true);
+    assert.equal(ykActivated.yubiKey.Key1, ykId);
+    assert.equal(ykActivated.yubiKey.nfc, true);
+
+    const ykPrompt = await apiRaw('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: masterPasswordHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier: webDeviceId,
+        deviceName: 'e2e-2fa',
+      },
+    });
+    assert.equal(ykPrompt.status, 400);
+    const ykPromptBody = JSON.parse(ykPrompt.text);
+    assert.ok(ykPromptBody.TwoFactorProviders.includes('3'));
+    assert.equal(ykPromptBody.TwoFactorProviders2['3'].Nfc, true);
+
+    const ykLogin = await api('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: masterPasswordHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier: webDeviceId,
+        deviceName: 'e2e-2fa',
+        twoFactorProvider: '3',
+        twoFactorToken: ykOtpLogin,
+      },
+    });
+    assert.ok(ykLogin.access_token);
+    token = ykLogin.access_token;
+
+    // Replaying the same YubiKey OTP is rejected by mock server
+    const ykReplay = await apiRaw('/identity/connect/token', {
+      form: {
+        grant_type: 'password',
+        username: email,
+        password: masterPasswordHash,
+        scope: 'api offline_access',
+        client_id: 'web',
+        deviceType: '10',
+        deviceIdentifier: webDeviceId,
+        deviceName: 'e2e-2fa',
+        twoFactorProvider: '3',
+        twoFactorToken: ykOtpLogin,
+      },
+    });
+    assert.equal(ykReplay.status, 400);
+
+    const ykInfoAfter = await api('/api/two-factor/get-yubikey', {
+      token,
+      json: { masterPasswordHash },
+    });
+    assert.equal(ykInfoAfter.yubiKey.enabled, true);
+    await api('/api/two-factor/yubikey', {
+      method: 'DELETE',
+      token,
+      json: { userVerificationToken: ykInfoAfter.userVerificationToken },
+    });
+  }
+
+  // 5. Duo get-duo and invalid host rejection
+  const duoInfo = await api('/api/two-factor/get-duo', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(duoInfo.duo.enabled, false);
+  assert.ok(duoInfo.userVerificationToken);
+  const badDuoHost = await apiRaw('/api/two-factor/duo', {
+    token,
+    json: {
+      host: 'https://evil.example.com/path',
+      clientId: 'DI1234',
+      clientSecret: 'secret',
+      userVerificationToken: duoInfo.userVerificationToken,
+    },
+  });
+  assert.equal(badDuoHost.status, 400);
+
+  // 6. Recovery code (with spaces & lowercase) disables all remaining 2FA providers and clears totp_recover
+  const badRecovery = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '8',
+      twoFactorToken: 'WRONG RECOVERY CODE',
+    },
+  });
+  assert.equal(badRecovery.status, 400);
+
+  const spacedRecovery = recoveryCode
+    .toLowerCase()
+    .match(/.{1,4}/g)
+    .join(' ');
+  const recoveredLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+      twoFactorProvider: '8',
+      twoFactorToken: spacedRecovery,
+      twoFactorRemember: '1',
+    },
+  });
+  assert.ok(recoveredLogin.access_token);
+  assert.equal(recoveredLogin.TwoFactorToken, undefined, 'recovery disables 2FA and should not issue a remember token');
+  token = recoveredLogin.access_token;
+
+  const tfAfterRecover = await api('/api/two-factor', { token });
+  assert.deepEqual(tfAfterRecover.data, []);
+  const profileAfterRecover = await api('/api/accounts/profile', { token });
+  assert.equal(profileAfterRecover.twoFactorEnabled, false);
+  const recoverAfterRecover = await api('/api/two-factor/get-recover', {
+    token,
+    json: { masterPasswordHash },
+  });
+  assert.equal(recoverAfterRecover.code, null);
+
+  // Plain password login works again without 2FA
+  const plainAgain = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: webDeviceId,
+      deviceName: 'e2e-2fa',
+    },
+  });
+  assert.ok(plainAgain.access_token);
+}
+
+function startMockYubicoServer() {
+  const key = Buffer.from(YUBICO_SECRET_KEY, 'base64');
+  const seenOtps = new Set();
+
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname !== '/wsapi/2.0/verify') {
+      res.writeHead(404).end('not found');
+      return;
+    }
+    const id = u.searchParams.get('id') ?? '';
+    const nonce = u.searchParams.get('nonce') ?? '';
+    const otp = u.searchParams.get('otp') ?? '';
+    const sl = u.searchParams.get('sl') ?? '';
+    const h = u.searchParams.get('h') ?? '';
+
+    const toVerify = `id=${id}&nonce=${nonce}&otp=${otp}&sl=${sl}`;
+    const expectedH = createHmac('sha1', key).update(toVerify).digest('base64');
+    if (id !== YUBICO_CLIENT_ID || h !== expectedH) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('status=BAD_SIGNATURE\r\n');
+      return;
+    }
+    if (seenOtps.has(otp)) {
+      res.writeHead(200, { 'content-type': 'text/plain' }).end('status=REPLAYED_OTP\r\n');
+      return;
+    }
+    seenOtps.add(otp);
+    const respPairs = `nonce=${nonce}&otp=${otp}&status=OK`;
+    const respH = createHmac('sha1', key).update(respPairs).digest('base64');
+    res
+      .writeHead(200, { 'content-type': 'text/plain' })
+      .end(`h=${respH}\r\nnonce=${nonce}\r\notp=${otp}\r\nstatus=OK\r\n`);
+  });
+
+  return new Promise((resolve, reject) => {
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({
+        url: `http://127.0.0.1:${port}/wsapi/2.0/verify`,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
 function startMockPushRelay() {
   let tokenSeq = 0;
   let activeToken = null;
@@ -2136,6 +2938,7 @@ async function testLocalWorker() {
   const vars = join(dir, '.env');
   const wranglerJs = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
   const pushMock = await startMockPushRelay();
+  const yubicoMock = await startMockYubicoServer();
 
   const stopWorker = (w) => {
     if (!w) return;
@@ -2161,6 +2964,9 @@ async function testLocalWorker() {
         `PUSH_INSTALLATION_KEY=${PUSH_INSTALL_KEY}`,
         `PUSH_RELAY_URI=${pushMock.url}`,
         `PUSH_IDENTITY_URI=${pushMock.url}`,
+        `YUBICO_CLIENT_ID=${YUBICO_CLIENT_ID}`,
+        `YUBICO_SECRET_KEY=${YUBICO_SECRET_KEY}`,
+        `YUBICO_SERVER=${yubicoMock.url}`,
         'USER_ATTACHMENT_LIMIT=6144',
         'USER_SEND_LIMIT=1024',
       ].join('\n') + '\n',
@@ -2238,6 +3044,7 @@ async function testLocalWorker() {
       childEnv: {
         VWCF_LOCAL_E2E: '1',
         VWCF_PUSH_MOCK_URL: pushMock.url,
+        VWCF_YUBICO_MOCK_URL: yubicoMock.url,
         VWCF_HAS_R2: '1',
         VWCF_TEST_SCHEDULED: '1',
         VWCF_TEST_LIMITS: '1',
@@ -2246,6 +3053,7 @@ async function testLocalWorker() {
   } finally {
     stopWorker(worker);
     await pushMock.close();
+    await yubicoMock.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
 }
@@ -2842,6 +3650,7 @@ if (BASE_URL) {
     const { masterPasswordHash, publicKey } = await register();
     await tokens(masterPasswordHash);
     await cli();
+    await twoFactor(masterPasswordHash);
     await accountManagement(masterPasswordHash, publicKey);
     console.log('All checks passed');
   }

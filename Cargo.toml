@@ -50,8 +50,15 @@ hmac = "0.13.0"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto", "use_pem"] }
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding"] }
+serde_cbor_2 = "0.13.0"
+sha1 = "0.11.0"
 sha2 = "0.11.2"
 subtle = "2.6.1"
+totp-lite = { package = "totp-lite_", version = "2.3.5" }
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["danger-allow-state-serialisation", "danger-credential-internals"] }
+webauthn-rs-core = "0.6.3"
+webauthn-rs-proto = { version = "0.6.3", features = ["origin"] }
+yubico_ng = { version = "1.0.0", default-features = false }
 
 # Data types
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "wasmbind"] }
@@ -63,8 +70,11 @@ email_address = "0.2.10"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # jsonwebtoken still uses getrandom 0.2, which needs this feature on wasm32
 getrandom_02 = { package = "getrandom", version = "0.2.17", features = ["js"] }
+# webauthn-rs enables uuid/v4, which needs a wasm32 RNG feature
+uuid = { version = "1.29.3", features = ["js"] }
 
 [dev-dependencies]
+p256 = { version = "0.14.0", features = ["ecdsa"] }
 pollster = "1.0.3"
 
 [profile.release]

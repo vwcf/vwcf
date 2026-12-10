@@ -3,6 +3,8 @@
 // Tokens are RS256 like upstream. The key is the `RSA_KEY` secret, the contents of a
 // Vaultwarden `rsa_key.pem`. Tokens are signed with WebCrypto, which runs natively, and
 // verified with jsonwebtoken, like upstream.
+pub mod two_factor;
+
 mod send;
 pub use send::{SendHeaders, SendTokens};
 
@@ -55,6 +57,7 @@ static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|file_download", CONFIG.domain_origin()));
 static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
+static JWT_2FA_REMEMBER_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|2faremember", CONFIG.domain_origin()));
 
 struct Keys {
     /// PKCS#8 DER of the private key, imported into WebCrypto to sign
@@ -194,6 +197,10 @@ pub fn decode_file_download(token: &str) -> Result<FileDownloadClaims, Error> {
 
 pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyClaims, Error> {
     decode_jwt(token, JWT_REGISTER_VERIFY_ISSUER.to_string())
+}
+
+pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberClaims, Error> {
+    decode_jwt(token, JWT_2FA_REMEMBER_ISSUER.to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -375,6 +382,35 @@ pub fn generate_register_verify_claims(email: String, name: Option<String>, veri
         name,
         verified,
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TwoFactorRememberClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: DeviceId,
+    // UserId
+    pub user_uuid: UserId,
+}
+
+pub fn generate_2fa_remember_claims(device_uuid: DeviceId, user_uuid: UserId) -> TwoFactorRememberClaims {
+    let time_now = Utc::now();
+    TwoFactorRememberClaims {
+        nbf: time_now.timestamp(),
+        exp: two_factor_remember_expiration(time_now, CONFIG.two_factor_remember_days()),
+        iss: JWT_2FA_REMEMBER_ISSUER.to_string(),
+        sub: device_uuid,
+        user_uuid,
+    }
+}
+
+fn two_factor_remember_expiration(time_now: DateTime<Utc>, remember_days: i64) -> i64 {
+    (time_now + TimeDelta::try_days(remember_days).expect("TWO_FACTOR_REMEMBER_DAYS is validated")).timestamp()
 }
 
 //

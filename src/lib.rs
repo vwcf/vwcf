@@ -88,6 +88,10 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         Ok(conn) => {
             db::models::Send::purge(&conn).await;
             db::models::AuthRequest::purge_expired_auth_requests(&conn).await;
+            db::models::TwoFactorDuoContext::purge_expired_duo_contexts(&conn).await;
+            let challenge_cutoff =
+                chrono::Utc::now().timestamp() - api::core::two_factor::webauthn::WEBAUTHN_CHALLENGE_TTL_SECS;
+            db::models::TwoFactor::purge_expired_challenges(challenge_cutoff, &conn).await;
         }
         Err(e) => error!("Error getting DB for scheduled purge: {e:?}"),
     }
