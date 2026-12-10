@@ -39,6 +39,7 @@ macro_rules! make_error {
     };
 }
 
+use handlebars::RenderError as TemplateErr;
 use jsonwebtoken::errors::Error as JwtErr;
 use serde_json::{Error as SerdeErr, Value};
 use webauthn_rs::prelude::WebauthnError as WebauthnErr;
@@ -90,6 +91,7 @@ make_error! {
     Json(Value):           no_source,  serialize,
     Serde(SerdeErr):       has_source, api_error,
     JWt(JwtErr):           has_source, api_error,
+    Templ(TemplateErr):    has_source, api_error,
     Yubico(YubiErr):       has_source, api_error,
     Webauthn(WebauthnErr): has_source, api_error,
 

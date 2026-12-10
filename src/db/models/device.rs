@@ -189,17 +189,13 @@ pub struct AuthRequestGuard<'a> {
 
 /// Database methods
 impl Device {
-    pub fn save_query<'a>(&mut self, update_time: bool, conn: &'a DbConn) -> Query<'a> {
-        if update_time {
-            self.updated_at = self.next_updated_at();
-        }
-
+    /// Inserts this device row only if `(uuid, user_uuid)` does not already exist, never clobbering
+    /// a concurrent login's `push_token`, `refresh_token`, or `twofactor_remember`.
+    pub fn insert_if_missing_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
         conn.query(
-            "INSERT INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid, push_token,
-                refresh_token, twofactor_remember)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-            ON CONFLICT (uuid, user_uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, name = ?5, atype = ?6,
-                push_uuid = ?7, push_token = ?8, refresh_token = ?9, twofactor_remember = ?10",
+            "INSERT OR IGNORE INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid,
+                push_token, refresh_token, twofactor_remember)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&self.uuid)
         .bind(self.created_at)
@@ -211,10 +207,6 @@ impl Device {
         .bind(&self.push_token)
         .bind(&self.refresh_token)
         .bind(&self.twofactor_remember)
-    }
-
-    pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
-        self.save_query(update_time, conn).execute().await.map_res("Error saving device")
     }
 
     pub fn find_by_uuid_and_user_query<'a>(uuid: &DeviceId, user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -633,6 +625,43 @@ impl Device {
     pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
         let queries = Self::rotate_refresh_tokens_queries(user_uuid, conn).await?;
         conn.batch(queries).await.map_res("Error rotating device refresh tokens")
+    }
+
+    /// Chunked refresh-token rotation guarded on the user's pending email-change token still
+    /// matching, for atomic batching with [`User::apply_email_change_query`].
+    pub async fn rotate_refresh_tokens_if_email_change_matches_queries<'a>(
+        user_uuid: &UserId,
+        expected_email_new: &str,
+        expected_email_new_token: Option<&str>,
+        conn: &'a DbConn,
+    ) -> ApiResult<Vec<Query<'a>>> {
+        let mut devices = Self::find_by_user(user_uuid, conn).await?;
+        let mut queries = Vec::new();
+        for chunk in devices.chunks_mut(28) {
+            let mut sql = String::from("UPDATE devices SET refresh_token = CASE uuid ");
+            for _ in chunk.iter() {
+                sql.push_str("WHEN ? THEN ? ");
+            }
+            sql.push_str("END, twofactor_remember = NULL WHERE user_uuid = ? AND uuid IN (");
+            sql.push_str(&crate::db::placeholders(chunk.len()));
+            sql.push_str(
+                ") AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND email_new = ? AND email_new_token IS ?)",
+            );
+
+            let mut q = conn.query(sql);
+            for device in chunk.iter_mut() {
+                device.refresh_token = Device::generate_refresh_token();
+                device.twofactor_remember = None;
+                q = q.bind(&device.uuid).bind(&device.refresh_token);
+            }
+            q = q.bind(user_uuid);
+            for device in chunk.iter() {
+                q = q.bind(&device.uuid);
+            }
+            q = q.bind(user_uuid).bind(expected_email_new).bind(expected_email_new_token);
+            queries.push(q);
+        }
+        Ok(queries)
     }
 }
 

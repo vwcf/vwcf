@@ -102,6 +102,33 @@ pub fn generate_attachment_id() -> crate::db::models::AttachmentId {
     crate::db::models::AttachmentId::from(generate_id::<10>()) // 80 bits
 }
 
+/// Generate a random ASCII numeric string of the requested length without modulo bias.
+fn get_random_string_numeric(length: usize) -> String {
+    const CHARSET: &[u8] = b"0123456789";
+    // Largest multiple of 10 that fits in u8 (10 * 25 = 250)
+    const LIMIT: u8 = 250;
+
+    let mut out = String::with_capacity(length);
+    let mut buf = [0u8; 64];
+    while out.len() < length {
+        getrandom::fill(&mut buf).expect("Error generating random values");
+        for &byte in &buf {
+            if byte < LIMIT {
+                out.push(CHARSET[usize::from(byte) % CHARSET.len()] as char);
+                if out.len() == length {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Generates a numeric token for email-based verifications.
+pub fn generate_email_token(token_size: u8) -> String {
+    get_random_string_numeric(usize::from(token_size))
+}
+
 pub fn generate_api_key() -> String {
     get_random_string_alphanum(30)
 }
@@ -180,6 +207,17 @@ pub mod webcrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_email_token_is_numeric_and_requested_length() {
+        let token = generate_email_token(6);
+        assert_eq!(token.len(), 6);
+        assert!(token.bytes().all(|b| b.is_ascii_digit()));
+
+        let longer = generate_email_token(12);
+        assert_eq!(longer.len(), 12);
+        assert!(longer.bytes().all(|b| b.is_ascii_digit()));
+    }
 
     #[test]
     fn generate_api_key_is_alphanumeric_and_30_chars() {

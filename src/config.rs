@@ -6,13 +6,14 @@
 
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
-    sync::OnceLock,
+    sync::{LazyLock, OnceLock},
 };
 
 use axum::http::Uri;
+use handlebars::Handlebars;
 use url::{Host, Url};
 
-use crate::error::Error;
+use crate::{error::Error, util::is_valid_email};
 
 pub static CONFIG: Config = Config {
     items: OnceLock::new(),
@@ -33,23 +34,77 @@ pub fn init(uri: &Uri) -> Result<(), Error> {
         } else {
             items.domain_set = true;
         }
-        items.domain.truncate(items.domain.trim_end_matches('/').len());
-        items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
-        trim_in_place(&mut items.push_relay_uri, true);
-        trim_in_place(&mut items.push_identity_uri, true);
-        trim_in_place(&mut items.push_installation_id, false);
-        trim_in_place(&mut items.push_installation_key, false);
-        trim_opt_in_place(&mut items.yubico_client_id, false);
-        trim_opt_in_place(&mut items.yubico_secret_key, false);
-        trim_opt_in_place(&mut items.yubico_server, true);
-        trim_opt_in_place(&mut items.duo_ikey, false);
-        trim_opt_in_place(&mut items.duo_skey, false);
-        trim_opt_in_place(&mut items.duo_host, false);
-        validate_config(&items)?;
-        // Another request of this isolate may have finished loading first, with the same values
-        CONFIG.items.set(items).ok();
+        finalize_and_store_config(items)?;
     }
     Ok(())
+}
+
+/// Initializes configuration during a scheduled cron run when `DOMAIN` is configured.
+/// Returns `Ok(false)` if `CONFIG` is not yet initialized and `DOMAIN` is unset, so the
+/// isolate waits for an HTTP request to supply the Worker's origin instead of caching an empty URL.
+pub fn init_for_scheduled() -> Result<bool, Error> {
+    if CONFIG.items.get().is_some() {
+        return Ok(true);
+    }
+    let mut items = ConfigItems::load(crate::env())?;
+    if items.domain.is_empty() {
+        return Ok(false);
+    }
+    items.domain_set = true;
+    finalize_and_store_config(items)?;
+    Ok(true)
+}
+
+/// Reads `EMAIL_EXPIRATION_TIME` for scheduled challenge purging even when `DOMAIN` is unset.
+/// Returns `None` if the configured env var is invalid so email challenges are not purged early.
+pub fn email_expiration_time_for_scheduled() -> Option<i64> {
+    if let Some(items) = CONFIG.items.get() {
+        return Some(i64::from(items.email_expiration_time));
+    }
+    match get_env::<u32>(crate::env(), "email_expiration_time") {
+        Ok(Some(v)) if v >= 1 => Some(i64::from(v)),
+        Ok(None) => Some(600),
+        Ok(Some(_)) | Err(_) => None,
+    }
+}
+
+fn finalize_and_store_config(mut items: ConfigItems) -> Result<(), Error> {
+    items.domain.truncate(items.domain.trim_end_matches('/').len());
+    items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
+    trim_in_place(&mut items.push_relay_uri, true);
+    trim_in_place(&mut items.push_identity_uri, true);
+    trim_in_place(&mut items.push_installation_id, false);
+    trim_in_place(&mut items.push_installation_key, false);
+    trim_opt_in_place(&mut items.yubico_client_id, false);
+    trim_opt_in_place(&mut items.yubico_secret_key, false);
+    trim_opt_in_place(&mut items.yubico_server, true);
+    trim_opt_in_place(&mut items.duo_ikey, false);
+    trim_opt_in_place(&mut items.duo_skey, false);
+    trim_opt_in_place(&mut items.duo_host, false);
+    trim_opt_in_place(&mut items.smtp_host, false);
+    items.smtp_security = items.smtp_security.trim().to_lowercase();
+    trim_in_place(&mut items.smtp_from, false);
+    trim_in_place(&mut items.smtp_from_name, false);
+    trim_opt_in_place(&mut items.smtp_username, false);
+    trim_opt_in_place(&mut items.smtp_auth_mechanism, false);
+    trim_opt_in_place(&mut items.helo_name, false);
+    items.smtp_port = items.smtp_port_override.unwrap_or_else(|| default_smtp_port(&items.smtp_security));
+    let has_mail = items.has_mail_transport();
+    items.enable_email_2fa = items.enable_email_2fa_override.unwrap_or(has_mail);
+    validate_config(&items)?;
+    // Another request of this isolate may have finished loading first, with the same values
+    CONFIG.items.set(items).ok();
+    Ok(())
+}
+
+fn default_smtp_port(security: &str) -> u16 {
+    if security == "force_tls" {
+        465
+    } else if security == "starttls" {
+        587
+    } else {
+        25
+    }
 }
 
 fn trim_in_place(s: &mut String, strip_trailing_slash: bool) {
@@ -103,7 +158,7 @@ macro_rules! number_config_value {
         }
     )+};
 }
-number_config_value!(i32, i64, u16, u32);
+number_config_value!(i32, i64, u8, u16, u32);
 
 impl<T: ConfigValue> ConfigValue for Option<T> {
     fn parse(value: &str) -> Option<Self> {
@@ -119,6 +174,11 @@ macro_rules! make_config {
     ( $( $(#[doc = $doc:literal])+ $name:ident : $ty:ty = $default:expr; )+ ) => {
         struct ConfigItems {
             domain_set: bool,
+            email_binding: bool,
+            smtp_port_override: Option<u16>,
+            smtp_port: u16,
+            enable_email_2fa_override: Option<bool>,
+            enable_email_2fa: bool,
             $( $name: $ty, )+
         }
 
@@ -126,6 +186,11 @@ macro_rules! make_config {
             fn default() -> Self {
                 Self {
                     domain_set: false,
+                    email_binding: false,
+                    smtp_port_override: None,
+                    smtp_port: 587,
+                    enable_email_2fa_override: None,
+                    enable_email_2fa: false,
                     $( $name: $default, )+
                 }
             }
@@ -133,16 +198,37 @@ macro_rules! make_config {
 
         impl ConfigItems {
             fn load(env: &worker::Env) -> Result<Self, Error> {
+                #[cfg(target_arch = "wasm32")]
+                let email_binding = env.send_email("EMAIL").is_ok();
+                #[cfg(not(target_arch = "wasm32"))]
+                let email_binding = false;
+
                 Ok(Self {
                     domain_set: false,
+                    email_binding,
+                    smtp_port_override: get_env::<Option<u16>>(env, "smtp_port")?.flatten(),
+                    smtp_port: 587,
+                    enable_email_2fa_override: get_env::<Option<bool>>(env, "_enable_email_2fa")?.flatten(),
+                    enable_email_2fa: false,
                     $( $name: get_env(env, stringify!($name))?.unwrap_or_else(|| $default), )+
                 })
+            }
+
+            fn has_mail_transport(&self) -> bool {
+                self._enable_smtp && (self.smtp_host.is_some() || self.email_binding)
             }
         }
 
         impl Config {
             fn items(&self) -> &ConfigItems {
-                self.items.get().expect("The configuration is loaded before handling a request")
+                #[cfg(test)]
+                {
+                    self.items.get_or_init(ConfigItems::default)
+                }
+                #[cfg(not(test))]
+                {
+                    self.items.get().expect("The configuration is loaded before handling a request")
+                }
             }
 
             $(
@@ -174,6 +260,50 @@ make_config! {
     signups_allowed:        bool = true;
     /// Email domain whitelist |> Allow signups only from this list of comma-separated domains, even when signups are otherwise disabled
     signups_domains_whitelist: String = String::new();
+    /// Require email verification on signups |> Requires verifying email before registration finishes or logging in when mail is enabled.
+    signups_verify:         bool = false;
+    /// Verification email resend interval (seconds) |> Automatically resend verification email on login attempt after this many seconds.
+    signups_verify_resend_time: u32 = 3_600;
+    /// Verification email resend limit |> Max automatic verification emails sent on login attempts (0 means no limit).
+    signups_verify_resend_limit: u16 = 6;
+    /// Invitation expiration (hours) |> Number of hours before email verification and account deletion recovery links expire (min 1).
+    invitation_expiration_hours: u32 = 120;
+    /// Allow email change |> Controls whether users can change their email address.
+    email_change_allowed:   bool = true;
+    /// Require new device emails |> If enabled, login fails when the new-device notification email cannot be sent.
+    require_device_email:   bool = false;
+    /// Incomplete 2FA notification delay (minutes) |> Minutes before an abandoned 2FA login triggers an email alert (0 disables).
+    incomplete_2fa_time_limit: u16 = 3;
+    /// Show password hints without email |> When mail is disabled, return the password hint directly in the API response.
+    show_password_hint:     bool = false;
+    /// Enable mail |> Master toggle for outbound email (both SMTP and Cloudflare Email Service binding).
+    _enable_smtp:           bool = true;
+    /// SMTP host |> Hostname of the SMTP server to connect to over Workers TCP sockets.
+    smtp_host:              Option<String> = None;
+    /// SMTP security |> `"starttls"` (default, port 587), `"force_tls"` (implicit TLS, port 465), or `"off"` (plain TCP, port 25).
+    smtp_security:          String = "starttls".to_owned();
+    /// From email address |> Sender email address used for all outgoing emails (required for SMTP and Cloudflare Email Service).
+    smtp_from:              String = String::new();
+    /// From display name |> Sender display name used in outgoing emails.
+    smtp_from_name:         String = "Vaultwarden".to_owned();
+    /// SMTP username |> Username for SMTP authentication (must be paired with `SMTP_PASSWORD`).
+    smtp_username:          Option<String> = None;
+    /// SMTP password |> Password for SMTP authentication (must be paired with `SMTP_USERNAME`).
+    smtp_password:          Option<String> = None;
+    /// SMTP auth mechanisms |> Comma-separated list from `Plain`, `Login`, `Xoauth2`. Defaults to `Plain,Login`.
+    smtp_auth_mechanism:    Option<String> = None;
+    /// SMTP timeout (seconds) |> Connection and command timeout in seconds for SMTP sessions.
+    smtp_timeout:           u16 = 15;
+    /// EHLO domain name |> Domain sent in the SMTP `EHLO` command. Defaults to the `DOMAIN` hostname.
+    helo_name:              Option<String> = None;
+    /// Embed images in emails |> Attach header/footer logos as inline `cid:` attachments instead of linking to `/vw_static/`.
+    smtp_embed_images:      bool = true;
+    /// Email 2FA / OTP token size |> Number of digits in email verification tokens (min 6).
+    email_token_size:       u8 = 6;
+    /// Email 2FA / OTP expiration (seconds) |> Maximum lifetime in seconds for an email 2FA or protected-action OTP code.
+    email_expiration_time:  u32 = 600;
+    /// Email 2FA / OTP attempts limit |> Max wrong code attempts before the token is invalidated.
+    email_attempts_limit:   u8 = 3;
     /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
     /// The default for new users. If changed, it will be updated during login for existing users.
     /// Upstream defaults to 600000; vwcf defaults to 100000, the most the Workers runtime hashes natively.
@@ -276,20 +406,37 @@ impl Config {
     pub fn is_webauthn_2fa_supported(&self) -> bool {
         Url::parse(&self.domain()).ok().and_then(|u| u.domain().map(|_| ())).is_some()
     }
+
+    pub fn smtp_port(&self) -> u16 {
+        self.items().smtp_port
+    }
+
+    pub fn email_binding_available(&self) -> bool {
+        self.items().email_binding
+    }
+
+    pub fn mail_enabled(&self) -> bool {
+        self.items().has_mail_transport()
+    }
+
+    pub fn _enable_email_2fa(&self) -> bool {
+        self.items().enable_email_2fa
+    }
+
+    pub fn _smtp_img_src(&self) -> String {
+        generate_smtp_img_src(self.items().smtp_embed_images, &self.items().domain)
+    }
+
+    #[expect(clippy::unused_self, reason = "Same method signature as upstream")]
+    pub fn render_template<T: serde::Serialize>(&self, name: &str, data: &T) -> Result<String, Error> {
+        EMAIL_TEMPLATES.render(name, data).map_err(Into::into)
+    }
 }
 
 /// Features that are not ported yet
 #[expect(clippy::unused_self, reason = "Same accessors as upstream")]
 impl Config {
     pub fn invitations_allowed(&self) -> bool {
-        false
-    }
-
-    pub fn mail_enabled(&self) -> bool {
-        false
-    }
-
-    pub fn signups_verify(&self) -> bool {
         false
     }
 
@@ -306,10 +453,6 @@ impl Config {
     }
 
     pub fn org_events_enabled(&self) -> bool {
-        false
-    }
-
-    pub fn _enable_email_2fa(&self) -> bool {
         false
     }
 }
@@ -369,6 +512,73 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
 
     if !(1..=90).contains(&cfg.two_factor_remember_days) {
         err!("`TWO_FACTOR_REMEMBER_DAYS` must be between 1 and 90 days");
+    }
+
+    if cfg.invitation_expiration_hours < 1 {
+        err!("`INVITATION_EXPIRATION_HOURS` has a minimum duration of 1 hour");
+    }
+
+    if cfg._enable_smtp {
+        match cfg.smtp_security.as_str() {
+            "off" | "starttls" | "force_tls" => (),
+            _ => err!(
+                "`SMTP_SECURITY` is invalid. It needs to be one of the following options: starttls, force_tls or off"
+            ),
+        }
+
+        if cfg.smtp_timeout < 1 {
+            err!("`SMTP_TIMEOUT` must be at least 1 second");
+        }
+
+        if cfg.smtp_port == 0 {
+            err!("`SMTP_PORT` must be between 1 and 65535");
+        }
+
+        if cfg.smtp_from_name.bytes().any(|b| b.is_ascii_control()) {
+            err!("`SMTP_FROM_NAME` must not contain control characters");
+        }
+
+        if let Some(host) = &cfg.smtp_host {
+            if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+                err!("`SMTP_HOST` contains invalid characters");
+            }
+            if cfg.smtp_username.is_some() != cfg.smtp_password.is_some() {
+                err!("Both `SMTP_USERNAME` and `SMTP_PASSWORD` need to be set to enable SMTP authentication");
+            }
+        }
+
+        if let Some(helo) = &cfg.helo_name
+            && (helo.is_empty() || helo.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()))
+        {
+            err!("`HELO_NAME` contains invalid characters");
+        }
+
+        if cfg.has_mail_transport() {
+            if cfg.smtp_from.is_empty() {
+                err!("`SMTP_FROM` must be set to enable email sending");
+            }
+            if !is_valid_email(&cfg.smtp_from) {
+                err!(format!("SMTP_FROM '{}' is not a valid email address", cfg.smtp_from));
+            }
+        } else if !cfg.smtp_from.is_empty() {
+            err!("Both `SMTP_HOST` (or an `EMAIL` binding) and `SMTP_FROM` need to be set for email support");
+        }
+    }
+
+    if cfg.enable_email_2fa && !cfg.has_mail_transport() {
+        err!("To enable email 2FA, a mail transport must be configured");
+    }
+
+    if (cfg.enable_email_2fa || cfg.has_mail_transport()) && cfg.email_token_size < 6 {
+        err!("`EMAIL_TOKEN_SIZE` has a minimum size of 6");
+    }
+
+    if cfg.email_expiration_time < 1 {
+        err!("`EMAIL_EXPIRATION_TIME` must be at least 1 second");
+    }
+
+    if cfg.email_attempts_limit < 1 {
+        err!("`EMAIL_ATTEMPTS_LIMIT` must be at least 1");
     }
 
     if cfg._enable_yubico {
@@ -549,6 +759,55 @@ fn extract_url_path(url: &str) -> String {
             String::new()
         }
     }
+}
+
+fn generate_smtp_img_src(embed_images: bool, domain: &str) -> String {
+    if embed_images {
+        String::from("cid:")
+    } else {
+        format!("{domain}/vw_static/")
+    }
+}
+
+static EMAIL_TEMPLATES: LazyLock<Handlebars<'static>> = LazyLock::new(load_email_templates);
+
+fn load_email_templates() -> Handlebars<'static> {
+    let mut hb = Handlebars::new();
+    hb.set_strict_mode(true);
+
+    macro_rules! reg {
+        ($name:expr) => {{
+            let template = include_str!(concat!("static/templates/", $name, ".hbs"));
+            hb.register_template_string($name, template).expect("Valid vendored email template");
+        }};
+        ($name:expr, $ext:expr) => {{
+            reg!($name);
+            reg!(concat!($name, $ext));
+        }};
+    }
+
+    reg!("email/email_header");
+    reg!("email/email_footer");
+    reg!("email/email_footer_text");
+
+    reg!("email/change_email_existing", ".html");
+    reg!("email/change_email_invited", ".html");
+    reg!("email/change_email", ".html");
+    reg!("email/delete_account", ".html");
+    reg!("email/incomplete_2fa_login", ".html");
+    reg!("email/new_device_logged_in", ".html");
+    reg!("email/protected_action", ".html");
+    reg!("email/pw_hint_none", ".html");
+    reg!("email/pw_hint_some", ".html");
+    reg!("email/recover_twofactor", ".html");
+    reg!("email/register_verify_email", ".html");
+    reg!("email/smtp_test", ".html");
+    reg!("email/twofactor_email", ".html");
+    reg!("email/verify_email", ".html");
+    reg!("email/welcome_must_verify", ".html");
+    reg!("email/welcome", ".html");
+
+    hb
 }
 
 /// Generate the correct URL for the icon service.
@@ -849,5 +1108,77 @@ mod tests {
 
         assert!(cfg.is_signup_disabled());
         assert!(!cfg.is_signup_allowed("alice@example.com"));
+    }
+
+    #[test]
+    fn validate_mail_config_accepts_smtp_and_email_binding_and_rejects_invalid() {
+        // SMTP transport with valid host + from
+        let mut smtp_ok = default_items();
+        smtp_ok.smtp_host = Some("smtp.example.com".to_owned());
+        smtp_ok.smtp_from = "vault@example.com".to_owned();
+        smtp_ok.smtp_username = Some("user".to_owned());
+        smtp_ok.smtp_password = Some("pass".to_owned());
+        assert!(validate_config(&smtp_ok).is_ok());
+
+        // Cloudflare EMAIL binding without SMTP_HOST
+        let mut binding_ok = default_items();
+        binding_ok.email_binding = true;
+        binding_ok.smtp_from = "vault@example.com".to_owned();
+        binding_ok.enable_email_2fa = true;
+        assert!(validate_config(&binding_ok).is_ok());
+
+        // EMAIL binding missing SMTP_FROM
+        let mut binding_no_from = default_items();
+        binding_no_from.email_binding = true;
+        assert!(validate_config(&binding_no_from).is_err());
+
+        // SMTP_FROM without SMTP_HOST or EMAIL binding
+        let mut from_only = default_items();
+        from_only.smtp_from = "vault@example.com".to_owned();
+        assert!(validate_config(&from_only).is_err());
+
+        // SMTP_HOST without SMTP_FROM
+        let mut host_only = default_items();
+        host_only.smtp_host = Some("smtp.example.com".to_owned());
+        assert!(validate_config(&host_only).is_err());
+
+        // Invalid SMTP_FROM email
+        let mut bad_from = default_items();
+        bad_from.smtp_host = Some("smtp.example.com".to_owned());
+        bad_from.smtp_from = "not-an-email".to_owned();
+        assert!(validate_config(&bad_from).is_err());
+
+        // Unpaired SMTP_USERNAME / SMTP_PASSWORD
+        let mut half_auth = default_items();
+        half_auth.smtp_host = Some("smtp.example.com".to_owned());
+        half_auth.smtp_from = "vault@example.com".to_owned();
+        half_auth.smtp_username = Some("user".to_owned());
+        assert!(validate_config(&half_auth).is_err());
+
+        // Invalid SMTP_SECURITY
+        let mut bad_sec = default_items();
+        bad_sec.smtp_security = "ssl".to_owned();
+        assert!(validate_config(&bad_sec).is_err());
+
+        // Email 2FA without mail transport
+        let mut bad_2fa = default_items();
+        bad_2fa.enable_email_2fa = true;
+        assert!(validate_config(&bad_2fa).is_err());
+
+        // Short EMAIL_TOKEN_SIZE
+        let mut short_tok = default_items();
+        short_tok.email_binding = true;
+        short_tok.smtp_from = "vault@example.com".to_owned();
+        short_tok.email_token_size = 5;
+        assert!(validate_config(&short_tok).is_err());
+
+        // Default port mapping
+        assert_eq!(default_smtp_port("starttls"), 587);
+        assert_eq!(default_smtp_port("force_tls"), 465);
+        assert_eq!(default_smtp_port("off"), 25);
+
+        // Image source
+        assert_eq!(generate_smtp_img_src(true, "https://vault.example.com"), "cid:");
+        assert_eq!(generate_smtp_img_src(false, "https://vault.example.com"), "https://vault.example.com/vw_static/");
     }
 }

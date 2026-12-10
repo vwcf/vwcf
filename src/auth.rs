@@ -57,6 +57,8 @@ static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|file_download", CONFIG.domain_origin()));
 static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
+static JWT_DELETE_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|delete", CONFIG.domain_origin()));
+static JWT_VERIFYEMAIL_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|verifyemail", CONFIG.domain_origin()));
 static JWT_2FA_REMEMBER_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|2faremember", CONFIG.domain_origin()));
 
 struct Keys {
@@ -197,6 +199,14 @@ pub fn decode_file_download(token: &str) -> Result<FileDownloadClaims, Error> {
 
 pub fn decode_register_verify(token: &str) -> Result<RegisterVerifyClaims, Error> {
     decode_jwt(token, JWT_REGISTER_VERIFY_ISSUER.to_string())
+}
+
+pub fn decode_delete(token: &str) -> Result<BasicJwtClaims, Error> {
+    decode_jwt(token, JWT_DELETE_ISSUER.to_string())
+}
+
+pub fn decode_verify_email(token: &str) -> Result<BasicJwtClaims, Error> {
+    decode_jwt(token, JWT_VERIFYEMAIL_ISSUER.to_string())
 }
 
 pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberClaims, Error> {
@@ -357,6 +367,39 @@ pub fn generate_send_claims(send_id: &SendId, file_id: &SendFileId) -> BasicJwtC
     }
 }
 
+fn calculate_invite_expire_hours(time_now: &DateTime<Utc>) -> Result<DateTime<Utc>, Error> {
+    let hours = i64::from(CONFIG.invitation_expiration_hours());
+    let Some(hours_delta) = TimeDelta::try_hours(hours) else {
+        err!("Unable to calculate time delta for invitation expiration. Check `INVITATION_EXPIRATION_HOURS`.");
+    };
+    let Some(exp) = time_now.checked_add_signed(hours_delta) else {
+        err!("Unable to calculate invitation expiration. Check `INVITATION_EXPIRATION_HOURS`.");
+    };
+    Ok(exp)
+}
+
+pub fn generate_delete_claims(uuid: String) -> Result<BasicJwtClaims, Error> {
+    let time_now = Utc::now();
+    let exp = calculate_invite_expire_hours(&time_now)?;
+    Ok(BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: exp.timestamp(),
+        iss: JWT_DELETE_ISSUER.to_string(),
+        sub: uuid,
+    })
+}
+
+pub fn generate_verify_email_claims(user_id: &UserId) -> Result<BasicJwtClaims, Error> {
+    let time_now = Utc::now();
+    let exp = calculate_invite_expire_hours(&time_now)?;
+    Ok(BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: exp.timestamp(),
+        iss: JWT_VERIFYEMAIL_ISSUER.to_string(),
+        sub: user_id.to_string(),
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegisterVerifyClaims {
     // Not before
@@ -372,16 +415,25 @@ pub struct RegisterVerifyClaims {
     pub verified: bool,
 }
 
-pub fn generate_register_verify_claims(email: String, name: Option<String>, verified: bool) -> RegisterVerifyClaims {
+pub fn generate_register_verify_claims(
+    email: String,
+    name: Option<String>,
+    verified: bool,
+) -> Result<RegisterVerifyClaims, Error> {
     let time_now = Utc::now();
-    RegisterVerifyClaims {
+    let exp = if verified {
+        calculate_invite_expire_hours(&time_now)?
+    } else {
+        time_now + TimeDelta::try_minutes(30).unwrap()
+    };
+    Ok(RegisterVerifyClaims {
         nbf: time_now.timestamp(),
-        exp: (time_now + TimeDelta::try_minutes(30).unwrap()).timestamp(),
+        exp: exp.timestamp(),
         iss: JWT_REGISTER_VERIFY_ISSUER.to_string(),
         sub: email,
         name,
         verified,
-    }
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]

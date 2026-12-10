@@ -22,6 +22,7 @@ import {
   randomUUID,
 } from 'node:crypto';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,16 +32,22 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BASE_URL = process.env.VWCF_URL?.replace(/\/$/, '');
 const PUSH_MOCK_URL = process.env.VWCF_PUSH_MOCK_URL?.replace(/\/$/, '');
 const YUBICO_MOCK_URL = process.env.VWCF_YUBICO_MOCK_URL?.replace(/\/$/, '');
+const SMTP_MOCK_URL = process.env.VWCF_SMTP_MOCK_URL?.replace(/\/$/, '');
 const HAS_R2 = process.env.VWCF_HAS_R2 === '1';
 const TEST_SCHEDULED = process.env.VWCF_TEST_SCHEDULED === '1';
 const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
 const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
+const EMAIL_SMTP_CHECK = process.env.VWCF_EMAIL_SMTP_CHECK === '1';
+const EMAIL_BINDING_CHECK = process.env.VWCF_EMAIL_BINDING_CHECK === '1';
 const LOCAL_E2E = process.env.VWCF_LOCAL_E2E === '1';
 const PUSH_INSTALL_ID = 'e2e-install-id';
 const PUSH_INSTALL_KEY = 'e2e-install-key';
 const YUBICO_CLIENT_ID = '12345';
 // Yubico API keys are 20-byte (160-bit) base64-encoded HMAC-SHA1 secrets
 const YUBICO_SECRET_KEY = Buffer.from('01234567890123456789').toString('base64');
+const SMTP_USER = 'e2e-smtp-user';
+const SMTP_PASS = 'e2e-smtp-pass';
+const SMTP_FROM = 'vault@example.com';
 const LOCAL_PORT = 8788;
 const CLI_VERSION = process.env.BW_CLI_VERSION ?? '2026.11.1';
 const KDF_ITERATIONS = 600_000;
@@ -3201,7 +3208,142 @@ function startMockPushRelay() {
   });
 }
 
-function writeR2WranglerConfig(dir) {
+function parseMockMimeMessage(raw) {
+  const headerEnd = raw.indexOf('\r\n\r\n');
+  const headerBlock = headerEnd === -1 ? raw : raw.slice(0, headerEnd);
+  const subjectMatch = headerBlock.match(/^Subject:\s*(.+)$/im);
+  const fromMatch = headerBlock.match(/^From:\s*(.+)$/im);
+  const toMatch = headerBlock.match(/^To:\s*(.+)$/im);
+  const decodePart = (contentType) => {
+    const re = new RegExp(
+      `Content-Type:\\s*${contentType};[^\\r\\n]*\\r\\nContent-Transfer-Encoding:\\s*base64\\r\\n\\r\\n([A-Za-z0-9+/=\\r\\n]+?)\\r\\n--`,
+      'i',
+    );
+    const m = raw.match(re);
+    if (!m) return '';
+    return Buffer.from(m[1].replace(/\s+/g, ''), 'base64').toString('utf8');
+  };
+  return {
+    subject: subjectMatch ? subjectMatch[1].trim() : '',
+    fromHeader: fromMatch ? fromMatch[1].trim() : '',
+    toHeader: toMatch ? toMatch[1].trim() : '',
+    text: decodePart('text/plain'),
+    html: decodePart('text/html'),
+    hasLogoCid: /Content-ID:\s*<logo-gray\.png>/i.test(raw),
+    hasGithubCid: /Content-ID:\s*<mail-github\.png>/i.test(raw),
+    raw,
+  };
+}
+
+function startMockSmtpServer() {
+  const messages = [];
+  const expectedAuthPlain = Buffer.from(`\0${SMTP_USER}\0${SMTP_PASS}`, 'utf8').toString('base64');
+
+  const smtpServer = createTcpServer((socket) => {
+    let buffer = '';
+    let inData = false;
+    let dataBuffer = '';
+    let envelopeFrom = '';
+    let envelopeTo = '';
+    let authenticated = false;
+
+    socket.write('220 mock-smtp.local ESMTP\r\n');
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      for (;;) {
+        if (inData) {
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx === -1) return;
+          dataBuffer += buffer.slice(0, endIdx);
+          buffer = buffer.slice(endIdx + 5);
+          inData = false;
+          const unstuffed = dataBuffer.replace(/(^|\r\n)\.\./g, '$1.');
+          messages.push({
+            envelopeFrom,
+            envelopeTo,
+            authenticated,
+            ...parseMockMimeMessage(unstuffed),
+          });
+          dataBuffer = '';
+          socket.write('250 2.0.0 Queued\r\n');
+          continue;
+        }
+        const lineEnd = buffer.indexOf('\r\n');
+        if (lineEnd === -1) return;
+        const line = buffer.slice(0, lineEnd);
+        buffer = buffer.slice(lineEnd + 2);
+        const upper = line.toUpperCase();
+
+        if (upper.startsWith('EHLO ') || upper.startsWith('HELO ')) {
+          socket.write('250-mock-smtp.local\r\n250 AUTH PLAIN LOGIN\r\n');
+        } else if (upper.startsWith('AUTH PLAIN ')) {
+          const token = line.slice('AUTH PLAIN '.length).trim();
+          if (token === expectedAuthPlain) {
+            authenticated = true;
+            socket.write('235 2.7.0 Authentication successful\r\n');
+          } else {
+            socket.write('535 5.7.8 Authentication credentials invalid\r\n');
+          }
+        } else if (upper.startsWith('MAIL FROM:')) {
+          const m = line.match(/<([^>]*)>/);
+          envelopeFrom = m ? m[1] : '';
+          socket.write('250 2.1.0 OK\r\n');
+        } else if (upper.startsWith('RCPT TO:')) {
+          const m = line.match(/<([^>]*)>/);
+          envelopeTo = m ? m[1] : '';
+          socket.write('250 2.1.5 OK\r\n');
+        } else if (upper === 'DATA') {
+          inData = true;
+          dataBuffer = '';
+          socket.write('354 Start mail input; end with <CRLF>.<CRLF>\r\n');
+        } else if (upper === 'QUIT') {
+          socket.write('221 2.0.0 Bye\r\n');
+          socket.end();
+          return;
+        } else {
+          socket.write('500 Unrecognized command\r\n');
+        }
+      }
+    });
+  });
+
+  const controlServer = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/__mock/messages') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ messages }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/__mock/reset') {
+      messages.length = 0;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end('not found');
+  });
+
+  return new Promise((resolve, reject) => {
+    smtpServer.on('error', reject);
+    controlServer.on('error', reject);
+    smtpServer.listen(0, '127.0.0.1', () => {
+      const smtpPort = smtpServer.address().port;
+      controlServer.listen(0, '127.0.0.1', () => {
+        const controlPort = controlServer.address().port;
+        resolve({
+          smtpPort,
+          controlUrl: `http://127.0.0.1:${controlPort}`,
+          close: async () => {
+            await new Promise((r) => controlServer.close(r));
+            await new Promise((r) => smtpServer.close(r));
+          },
+        });
+      });
+    });
+  });
+}
+
+function writeWranglerVariantConfig(dir, filename, mutate) {
   const raw = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
   const json = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
   const cfg = JSON.parse(json);
@@ -3213,7 +3355,6 @@ function writeR2WranglerConfig(dir) {
       if (db.migrations_dir) db.migrations_dir = join(ROOT, db.migrations_dir);
     }
   }
-  cfg.r2_buckets = [{ binding: 'STORAGE', bucket_name: 'vwcf' }];
   // Give the single-IP local e2e suite enough headroom across all login & unauthenticated checks
   // without raising the production defaults in wrangler.jsonc.
   if (Array.isArray(cfg.ratelimits)) {
@@ -3221,9 +3362,16 @@ function writeR2WranglerConfig(dir) {
       if (rl.simple?.limit) rl.simple.limit = Math.max(rl.simple.limit, 200);
     }
   }
-  const configPath = join(dir, 'wrangler.r2.json');
+  mutate(cfg);
+  const configPath = join(dir, filename);
   writeFileSync(configPath, JSON.stringify(cfg, null, 2));
   return configPath;
+}
+
+function writeR2WranglerConfig(dir) {
+  return writeWranglerVariantConfig(dir, 'wrangler.r2.json', (cfg) => {
+    cfg.r2_buckets = [{ binding: 'STORAGE', bucket_name: 'vwcf' }];
+  });
 }
 
 // Runs the checks in a child process against a local Worker, which trusts its certificate.
@@ -3233,10 +3381,15 @@ async function testLocalWorker() {
   const cert = join(dir, 'cert.pem');
   const stateNoR2 = join(dir, 'state-no-r2');
   const state = join(dir, 'state');
+  const stateSmtp = join(dir, 'state-smtp');
+  const stateEmailBinding = join(dir, 'state-email-binding');
   const vars = join(dir, '.env');
+  const varsSmtp = join(dir, '.env.smtp');
+  const varsEmailBinding = join(dir, '.env.email-binding');
   const wranglerJs = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
   const pushMock = await startMockPushRelay();
   const yubicoMock = await startMockYubicoServer();
+  const smtpMock = await startMockSmtpServer();
 
   const stopWorker = (w) => {
     if (!w) return;
@@ -3269,13 +3422,38 @@ async function testLocalWorker() {
         'USER_SEND_LIMIT=1024',
       ].join('\n') + '\n',
     );
+    writeFileSync(
+      varsSmtp,
+      [
+        `RSA_KEY=${JSON.stringify(privateKey)}`,
+        `DOMAIN=https://localhost:${LOCAL_PORT}`,
+        'SMTP_HOST=127.0.0.1',
+        `SMTP_PORT=${smtpMock.smtpPort}`,
+        'SMTP_SECURITY=off',
+        `SMTP_FROM=${SMTP_FROM}`,
+        'SMTP_FROM_NAME=Vaultwarden',
+        `SMTP_USERNAME=${SMTP_USER}`,
+        `SMTP_PASSWORD=${SMTP_PASS}`,
+        'SIGNUPS_VERIFY=true',
+        'INCOMPLETE_2FA_TIME_LIMIT=1',
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      varsEmailBinding,
+      [
+        `RSA_KEY=${JSON.stringify(privateKey)}`,
+        `DOMAIN=https://localhost:${LOCAL_PORT}`,
+        `SMTP_FROM=${SMTP_FROM}`,
+        'SMTP_FROM_NAME=Vaultwarden',
+      ].join('\n') + '\n',
+    );
 
     const localEnv = { ...process.env, CI: 'true', NO_PROXY: '127.0.0.1,localhost', no_proxy: '127.0.0.1,localhost' };
     for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
       delete localEnv[name];
     }
 
-    const startAndRun = async ({ label, persistTo, extraWranglerArgs = [], childEnv = {} }) => {
+    const startAndRun = async ({ label, persistTo, envFile = vars, extraWranglerArgs = [], childEnv = {} }) => {
       console.log(label);
       execFileSync(process.execPath, [wranglerJs, 'd1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persistTo], {
         cwd: ROOT,
@@ -3284,7 +3462,7 @@ async function testLocalWorker() {
       });
       worker = spawn(
         process.execPath,
-        [wranglerJs, 'dev', '--port', String(LOCAL_PORT), '--ip', '127.0.0.1', '--persist-to', persistTo, '--env-file', vars,
+        [wranglerJs, 'dev', '--port', String(LOCAL_PORT), '--ip', '127.0.0.1', '--persist-to', persistTo, '--env-file', envFile,
           '--local-protocol', 'https', '--https-key-path', key, '--https-cert-path', cert, ...extraWranglerArgs],
         { cwd: ROOT, env: localEnv, stdio: ['ignore', 'pipe', 'pipe'] },
       );
@@ -3323,6 +3501,7 @@ async function testLocalWorker() {
         stopWorker(worker);
         worker = null;
       }
+      return workerOutput;
     };
 
     // 1. Validate the default committed wrangler.jsonc (no R2 bound): builds the Worker once and
@@ -3348,10 +3527,56 @@ async function testLocalWorker() {
         VWCF_TEST_LIMITS: '1',
       },
     });
+
+    // 3. Test SMTP over Workers TCP sockets (`connect()`): signup verification, notifications,
+    //    password hints, Email 2FA, Protected Actions OTP, email change, and account deletion recovery.
+    await startAndRun({
+      label: 'Starting local Worker with SMTP email sending enabled',
+      persistTo: stateSmtp,
+      envFile: varsSmtp,
+      extraWranglerArgs: ['--config', r2Config],
+      childEnv: {
+        VWCF_LOCAL_E2E: '1',
+        VWCF_EMAIL_SMTP_CHECK: '1',
+        VWCF_SMTP_MOCK_URL: smtpMock.controlUrl,
+      },
+    });
+
+    // 4. Test Cloudflare Email Service (`send_email` binding named `EMAIL`).
+    const emailBindingConfig = writeWranglerVariantConfig(dir, 'wrangler.email-binding.json', (cfg) => {
+      cfg.send_email = [{ name: 'EMAIL' }];
+    });
+    const emailBindingOutput = await startAndRun({
+      label: 'Starting local Worker with Cloudflare send_email binding enabled',
+      persistTo: stateEmailBinding,
+      envFile: varsEmailBinding,
+      extraWranglerArgs: ['--config', emailBindingConfig],
+      childEnv: {
+        VWCF_LOCAL_E2E: '1',
+        VWCF_EMAIL_BINDING_CHECK: '1',
+      },
+    });
+    assert.ok(
+      emailBindingOutput.includes('send_email binding called with MessageBuilder:'),
+      `expected local send_email binding simulation output, got:\n${emailBindingOutput}`,
+    );
+    assert.ok(
+      emailBindingOutput.includes(`From: "Vaultwarden" <${SMTP_FROM}>`),
+      `expected formatted From address in send_email output, got:\n${emailBindingOutput}`,
+    );
+    assert.ok(
+      emailBindingOutput.includes('Attachment (inline): logo-gray.png'),
+      `expected inline logo attachment in send_email output, got:\n${emailBindingOutput}`,
+    );
+    assert.ok(
+      emailBindingOutput.includes('Attachment (inline): mail-github.png'),
+      `expected inline github icon attachment in send_email output, got:\n${emailBindingOutput}`,
+    );
   } finally {
     stopWorker(worker);
     await pushMock.close();
     await yubicoMock.close();
+    await smtpMock.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 });
   }
 }
@@ -3939,11 +4164,478 @@ async function accountManagement(initialPasswordHash, publicKey) {
   assert.equal(loginAfterDelete.status, 400);
 }
 
+async function smtpMockApi(path, method = 'GET') {
+  const res = await fetch(`${SMTP_MOCK_URL}${path}`, { method, headers: { connection: 'close' } });
+  assert.equal(res.status, 200, `SMTP mock ${method} ${path} failed with ${res.status}`);
+  return res.json();
+}
+
+async function waitForSmtpMessages(minCount, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const { messages } = await smtpMockApi('/__mock/messages');
+    if (messages.length >= minCount) return messages;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${minCount} SMTP message(s), got ${messages.length}`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+async function verifyEmailSmtp() {
+  step('SMTP email sending: signup verification, welcome, new-device login, hint, Email 2FA, OTP, email change, delete recovery');
+  await smtpMockApi('/__mock/reset', 'POST');
+
+  const mailEmail = `smtp-${randomUUID()}@example.com`;
+  const mailPassword = `Password-${randomUUID()}`;
+  const hint = 'my secret e2e hint';
+
+  // 1. Signup verification (SIGNUPS_VERIFY=true) sends email and returns 204
+  const verifyReq = await apiRaw('/identity/accounts/register/send-verification-email', {
+    json: { email: mailEmail, name: 'SMTP User' },
+  });
+  assert.equal(verifyReq.status, 204, `expected 204 when SIGNUPS_VERIFY=true, got ${verifyReq.status} ${verifyReq.text}`);
+
+  let messages = await waitForSmtpMessages(1);
+  assert.equal(messages.length, 1);
+  const regMail = messages[0];
+  assert.equal(regMail.authenticated, true);
+  assert.equal(regMail.envelopeFrom, SMTP_FROM);
+  assert.equal(regMail.envelopeTo, mailEmail);
+  assert.equal(regMail.subject, 'Verify Your Email');
+  assert.equal(regMail.hasLogoCid, true);
+  assert.equal(regMail.hasGithubCid, true);
+
+  const regLinkMatch = regMail.text.match(/#\/finish-signup\/\?([^\s]+)/);
+  assert.ok(regLinkMatch, `missing finish-signup link in verification email:\n${regMail.text}`);
+  const regToken = new URLSearchParams(regLinkMatch[1]).get('token');
+  assert.ok(regToken, 'missing token query param in verification email');
+
+  // Verification link click check: bad token fails, valid token succeeds
+  const badClicked = await apiRaw('/identity/accounts/register/verification-email-clicked', {
+    json: { email: mailEmail, emailVerificationToken: 'invalid-token' },
+  });
+  assert.equal(badClicked.status, 400);
+  await api('/identity/accounts/register/verification-email-clicked', {
+    json: { email: mailEmail, emailVerificationToken: regToken },
+  });
+
+  // Finish registration with the verified token -> sends Welcome email
+  const masterKey = pbkdf2Sync(mailPassword, mailEmail, KDF_ITERATIONS, 32, 'sha256');
+  const masterPasswordHash = pbkdf2Sync(masterKey, mailPassword, 1, 32, 'sha256').toString('base64');
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+  });
+  const expandKey = (mk, info) => createHmac('sha256', mk).update(`${info}\x01`).digest();
+  const encKey = expandKey(masterKey, 'enc');
+  const macKey = expandKey(masterKey, 'mac');
+  const userKey = randomBytes(64);
+  const protectedUserKey = encString(userKey, encKey, macKey);
+  const protectedPrivateKey = encString(privateKey, userKey.subarray(0, 32), userKey.subarray(32, 64));
+
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/identity/accounts/register/finish', {
+    json: {
+      email: mailEmail,
+      masterPasswordHash,
+      masterPasswordHint: hint,
+      userSymmetricKey: protectedUserKey,
+      userAsymmetricKeys: {
+        publicKey: publicKey.toString('base64'),
+        encryptedPrivateKey: protectedPrivateKey,
+      },
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+      emailVerificationToken: regToken,
+    },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].subject, 'Welcome');
+
+  // Re-requesting verification email for existing user returns 204 without sending email (anti-enumeration)
+  await smtpMockApi('/__mock/reset', 'POST');
+  const dupReg = await apiRaw('/identity/accounts/register/send-verification-email', {
+    json: { email: mailEmail, name: 'Dup' },
+  });
+  assert.equal(dupReg.status, 204);
+  await new Promise((r) => setTimeout(r, 150));
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 0);
+
+  // 2. New device login notification (only on first login for a device)
+  const devId = randomUUID();
+  const loginRes = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: devId,
+      deviceName: 'smtp-test-browser',
+    },
+  });
+  let token = loginRes.access_token;
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].subject.includes('New Device Logged In'), `unexpected subject: ${messages[0].subject}`);
+  assert.ok(messages[0].text.includes('Smtp-test-browser'));
+
+  // Re-login with same device does NOT send another new-device email
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: devId,
+      deviceName: 'smtp-test-browser',
+    },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 0);
+
+  // 3. Password hint email + anti-enumeration for unknown user
+  await api('/api/accounts/password-hint', { json: { email: mailEmail } });
+  messages = await waitForSmtpMessages(1);
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].text.includes(hint), `expected hint in email body:\n${messages[0].text}`);
+
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/accounts/password-hint', { json: { email: `nobody-${randomUUID()}@example.com` } });
+  await new Promise((r) => setTimeout(r, 150));
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 0);
+
+  // 4. Email 2FA setup (including attempt limit), login, remember device, and recovery code email
+  const email2faTarget = `mfa-${randomUUID()}@example.com`;
+  const getEmail2fa = await api('/api/two-factor/get-email', { token, json: { masterPasswordHash } });
+  assert.equal(getEmail2fa.email.enabled, false);
+  assert.ok(getEmail2fa.userVerificationToken);
+
+  await api('/api/two-factor/send-email', {
+    token,
+    json: { email: email2faTarget, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, email2faTarget);
+  const setupCodeMatch = messages[0].text.match(/\b(\d{6})\b/);
+  assert.ok(setupCodeMatch, `missing 6-digit setup code in:\n${messages[0].text}`);
+  const setupCode = setupCodeMatch[1];
+  const wrongSetupCode = setupCode === '000000' ? '111111' : '000000';
+
+  // Exhausting EMAIL_ATTEMPTS_LIMIT (3) wrong setup codes invalidates the challenge
+  for (let i = 0; i < 3; i++) {
+    const badSetup = await apiRaw('/api/two-factor/email', {
+      method: 'PUT',
+      token,
+      json: { email: email2faTarget, token: wrongSetupCode, userVerificationToken: getEmail2fa.userVerificationToken },
+    });
+    assert.equal(badSetup.status, 400);
+  }
+  const exhaustedSetup = await apiRaw('/api/two-factor/email', {
+    method: 'PUT',
+    token,
+    json: { email: email2faTarget, token: setupCode, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+  assert.equal(exhaustedSetup.status, 400, 'setup challenge must be invalidated after attempt limit');
+
+  // Re-send setup code and complete with the valid code
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/two-factor/send-email', {
+    token,
+    json: { email: email2faTarget, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const setupCode2 = messages[0].text.match(/\b(\d{6})\b/)?.[1];
+  assert.ok(setupCode2, 'missing second 6-digit setup code');
+  await api('/api/two-factor/email', {
+    method: 'PUT',
+    token,
+    json: { email: email2faTarget, token: setupCode2, userVerificationToken: getEmail2fa.userVerificationToken },
+  });
+
+  // Login without 2FA returns provider 1 with obscured email
+  const mfaDevId = randomUUID();
+  const promptRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+    },
+  });
+  assert.equal(promptRes.status, 400);
+  const promptJson = JSON.parse(promptRes.text);
+  assert.deepEqual(promptJson.TwoFactorProviders, ['1']);
+  assert.ok(promptJson.TwoFactorProviders2['1'].Email.startsWith('mf'));
+  assert.ok(promptJson.TwoFactorProviders2['1'].Email.endsWith('@example.com'));
+
+  // Request login 2FA email code
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/two-factor/send-email-login', {
+    json: { email: mailEmail, masterPasswordHash, deviceIdentifier: mfaDevId },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, email2faTarget);
+  const loginCode = messages[0].text.match(/\b(\d{6})\b/)?.[1];
+  assert.ok(loginCode, 'missing 6-digit login 2FA code');
+
+  // Wrong code rejected; valid code + remember=1 succeeds
+  const wrong2fa = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+      twoFactorProvider: '1',
+      twoFactorToken: loginCode === '000000' ? '111111' : '000000',
+    },
+  });
+  assert.equal(wrong2fa.status, 400);
+
+  const ok2fa = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+      twoFactorProvider: '1',
+      twoFactorToken: loginCode,
+      twoFactorRemember: '1',
+    },
+  });
+  assert.ok(ok2fa.access_token);
+  assert.ok(ok2fa.TwoFactorToken, 'expected TwoFactorToken when remember=1 with Email 2FA');
+
+  // Replaying the consumed email 2FA code fails
+  const replay2fa = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+      twoFactorProvider: '1',
+      twoFactorToken: loginCode,
+    },
+  });
+  assert.equal(replay2fa.status, 400);
+
+  // Remember token works on subsequent login
+  const rememberedLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+      twoFactorProvider: '5',
+      twoFactorToken: ok2fa.TwoFactorToken,
+    },
+  });
+  assert.ok(rememberedLogin.access_token);
+
+  // Recovery code login disables Email 2FA and sends recover_twofactor email
+  const recoverResp = await api('/api/two-factor/get-recover', { token, json: { masterPasswordHash } });
+  assert.ok(recoverResp.code);
+  await smtpMockApi('/__mock/reset', 'POST');
+  const recoveredLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: mailEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: mfaDevId,
+      deviceName: 'mfa-browser',
+      twoFactorProvider: '8',
+      twoFactorToken: recoverResp.code,
+    },
+  });
+  assert.ok(recoveredLogin.access_token);
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.ok(messages[0].subject.toLowerCase().includes('two-step'), `unexpected recovery subject: ${messages[0].subject}`);
+
+  // 5. Protected Actions OTP: request-otp, 30s cooldown, non-destructive use, verify-otp, replay rejected
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/accounts/request-otp', { method: 'POST', token });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const otpCode = messages[0].text.match(/\b(\d{6})\b/)?.[1];
+  assert.ok(otpCode, 'missing 6-digit protected action OTP');
+
+  const cooldownHit = await apiRaw('/api/accounts/request-otp', { method: 'POST', token });
+  assert.equal(cooldownHit.status, 400);
+
+  // Use OTP for get-email (non-destructive)
+  const getEmailWithOtp = await api('/api/two-factor/get-email', { token, json: { otp: otpCode } });
+  assert.equal(getEmailWithOtp.email.enabled, false);
+
+  // Verify OTP (destructive) then replay fails
+  await api('/api/accounts/verify-otp', { token, json: { otp: otpCode } });
+  const replayOtp = await apiRaw('/api/accounts/verify-otp', { token, json: { otp: otpCode } });
+  assert.equal(replayOtp.status, 400);
+
+  // 6. Verify-email & verify-email-token
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/accounts/verify-email', { method: 'POST', token });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const verifyLink = messages[0].text.match(/#\/verify-email\/?\?([^\s]+)/);
+  assert.ok(verifyLink, `missing verify-email link:\n${messages[0].text}`);
+  const verifyParams = new URLSearchParams(verifyLink[1]);
+  await api('/api/accounts/verify-email-token', {
+    json: { userId: verifyParams.get('userId'), token: verifyParams.get('token') },
+  });
+
+  // 7. Email change (email-token -> email)
+  const newEmail = `smtp-changed-${randomUUID()}@example.com`;
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/accounts/email-token', {
+    token,
+    json: { masterPasswordHash, newEmail },
+  });
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, newEmail);
+  const emailChangeToken = messages[0].text.match(/\b(\d{6})\b/)?.[1];
+  assert.ok(emailChangeToken, 'missing 6-digit email change token');
+
+  const newMasterKey = pbkdf2Sync(mailPassword, newEmail, KDF_ITERATIONS, 32, 'sha256');
+  const newMasterPasswordHash = pbkdf2Sync(newMasterKey, mailPassword, 1, 32, 'sha256').toString('base64');
+  const newProtectedUserKey = encString(userKey, expandKey(newMasterKey, 'enc'), expandKey(newMasterKey, 'mac'));
+
+  const badEmailChange = await apiRaw('/api/accounts/email', {
+    token,
+    json: {
+      masterPasswordHash,
+      newEmail,
+      key: newProtectedUserKey,
+      newMasterPasswordHash,
+      token: emailChangeToken === '000000' ? '111111' : '000000',
+    },
+  });
+  assert.equal(badEmailChange.status, 400);
+
+  await api('/api/accounts/email', {
+    token,
+    json: {
+      masterPasswordHash,
+      newEmail,
+      key: newProtectedUserKey,
+      newMasterPasswordHash,
+      token: emailChangeToken,
+    },
+  });
+
+  // Old session is revoked; login with new email succeeds
+  assert.equal((await apiRaw('/api/accounts/profile', { token })).status, 401);
+  const newEmailLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: newEmail,
+      password: newMasterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: devId,
+      deviceName: 'smtp-test-browser',
+    },
+  });
+  assert.ok(newEmailLogin.access_token);
+
+  // 8. Delete account recovery via email
+  await smtpMockApi('/__mock/reset', 'POST');
+  await api('/api/accounts/delete-recover', { json: { email: newEmail } });
+  messages = await waitForSmtpMessages(1);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, newEmail);
+  const delLink = messages[0].text.match(/#\/verify-recover-delete\/?\?([^\s]+)/);
+  assert.ok(delLink, `missing recover-delete link:\n${messages[0].text}`);
+  const delParams = new URLSearchParams(delLink[1]);
+  await api('/api/accounts/delete-recover-token', {
+    json: { userId: delParams.get('userId'), token: delParams.get('token') },
+  });
+
+  const loginAfterDel = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: newEmail,
+      password: newMasterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'after-delete',
+    },
+  });
+  assert.equal(loginAfterDel.status, 400);
+}
+
+async function verifyEmailBinding() {
+  step('Cloudflare send_email binding (EMAIL): welcome, new-device login, verify-email, password-hint, request-otp');
+  const { masterPasswordHash } = await register();
+  const login = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: email,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'e2e-email-binding',
+    },
+  });
+  const token = login.access_token;
+  await api('/api/accounts/verify-email', { method: 'POST', token });
+  await api('/api/accounts/password-hint', { json: { email } });
+  await api('/api/accounts/request-otp', { method: 'POST', token });
+  await new Promise((r) => setTimeout(r, 200));
+}
+
 if (BASE_URL) {
   console.log(`Testing ${BASE_URL}`);
   if (NO_R2_CHECK_ONLY) {
     await verifyWithoutR2();
     console.log('Opt-in R2 check passed');
+  } else if (EMAIL_SMTP_CHECK) {
+    await verifyEmailSmtp();
+    console.log('SMTP email checks passed');
+  } else if (EMAIL_BINDING_CHECK) {
+    await verifyEmailBinding();
+    console.log('Cloudflare send_email binding checks passed');
   } else {
     const { masterPasswordHash, publicKey } = await register();
     await tokens(masterPasswordHash);

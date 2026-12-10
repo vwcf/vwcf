@@ -377,6 +377,22 @@ impl AuthRequest {
         conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(user_uuid)
     }
 
+    pub fn delete_all_by_user_if_email_change_matches_query<'a>(
+        user_uuid: &UserId,
+        expected_email_new: &str,
+        expected_email_new_token: Option<&str>,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "DELETE FROM auth_requests
+             WHERE user_uuid = ?1
+               AND EXISTS (SELECT 1 FROM users WHERE uuid = ?1 AND email_new = ?2 AND email_new_token IS ?3)",
+        )
+        .bind(user_uuid)
+        .bind(expected_email_new)
+        .bind(expected_email_new_token)
+    }
+
     /// Returns the `response_date` cutoff for redeeming an approved auth request at `now`.
     pub fn login_cutoff(now: NaiveDateTime) -> NaiveDateTime {
         now - TimeDelta::minutes(AUTH_REQUEST_LOGIN_MINUTES)

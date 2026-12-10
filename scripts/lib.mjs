@@ -21,12 +21,17 @@ export function wrangler(args, options = {}) {
   return run(process.execPath, [bin, ...args], { cwd: ROOT, ...options });
 }
 
-/** Reads `vars` from wrangler.jsonc, so build-time output matches the deployed configuration. */
-export function readWranglerVars() {
+/** Reads wrangler.jsonc as JSON, so build-time output matches the deployed configuration. */
+export function readWranglerConfig() {
   const text = readFileSync(join(ROOT, 'wrangler.jsonc'), 'utf8');
   // Drop comments that start a line, the only kind wrangler.jsonc uses
   const json = text.replace(/^\s*\/\/.*$/gm, '').replace(/,(\s*[}\]])/g, '$1');
-  return JSON.parse(json).vars ?? {};
+  return JSON.parse(json);
+}
+
+/** Reads `vars` from wrangler.jsonc, so build-time output matches the deployed configuration. */
+export function readWranglerVars() {
+  return readWranglerConfig().vars ?? {};
 }
 
 export function envBool(vars, name, fallback) {

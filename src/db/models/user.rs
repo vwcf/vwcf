@@ -510,13 +510,116 @@ impl User {
     }
 
     pub fn was_totp_recover_consumed(result: &worker::D1Result) -> ApiResult<bool> {
+        Self::was_row_updated(result, "Error consuming recovery code")
+    }
+
+    pub fn was_row_updated(result: &worker::D1Result, err_msg: &str) -> ApiResult<bool> {
         #[derive(Deserialize)]
         struct IdRow {
             #[allow(dead_code, reason = "Only row presence is checked")]
             uuid: UserId,
         }
 
-        Ok(first_row::<IdRow>(result).map_res("Error consuming recovery code")?.is_some())
+        Ok(first_row::<IdRow>(result).map_res(err_msg)?.is_some())
+    }
+
+    /// Marks the user's email address verified without overwriting unrelated columns.
+    pub async fn mark_email_verified(uuid: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        conn.query(
+            "UPDATE users
+             SET verified_at = ?1, last_verifying_at = NULL, login_verify_count = 0, updated_at = ?1
+             WHERE uuid = ?2",
+        )
+        .bind(now)
+        .bind(uuid)
+        .execute()
+        .await
+        .map_res("Error saving email verification")
+    }
+
+    /// Atomically claims a login-verification resend slot only if the user is still unverified,
+    /// the resend cooldown has elapsed, and the resend limit has not been reached.
+    pub async fn record_login_verify_email_sent(
+        uuid: &UserId,
+        now: NaiveDateTime,
+        resend_cutoff: NaiveDateTime,
+        resend_limit: i32,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET last_verifying_at = ?1, login_verify_count = login_verify_count + 1, updated_at = ?1
+                 WHERE uuid = ?2
+                   AND verified_at IS NULL
+                   AND (last_verifying_at IS NULL OR last_verifying_at < ?3)
+                   AND (?4 = 0 OR login_verify_count < ?4)
+                 RETURNING uuid",
+            )
+            .bind(now)
+            .bind(uuid)
+            .bind(resend_cutoff)
+            .bind(resend_limit)
+            .first()
+            .await
+            .map_res("Error updating verification resend state")?;
+        Ok(updated.is_some())
+    }
+
+    /// Stores a pending email-change request without overwriting unrelated columns.
+    pub async fn set_email_change_pending(uuid: &UserId, new_email: &str, token: &str, conn: &DbConn) -> EmptyResult {
+        conn.query(
+            "UPDATE users
+             SET email_new = ?1, email_new_token = ?2, updated_at = ?3
+             WHERE uuid = ?4",
+        )
+        .bind(new_email)
+        .bind(token)
+        .bind(Utc::now().naive_utc())
+        .bind(uuid)
+        .execute()
+        .await
+        .map_res("Error saving email change request")
+    }
+
+    /// Atomically applies a pending email change + password re-encryption only while the expected
+    /// pending `email_new` and `email_new_token` are still present, consuming them in one statement.
+    pub fn apply_email_change_query<'a>(
+        &mut self,
+        expected_email_new: &str,
+        expected_email_new_token: Option<&str>,
+        conn: &'a DbConn,
+    ) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+        self.updated_at = Utc::now().naive_utc();
+        Ok(conn
+            .query(
+                "UPDATE users
+                 SET email = ?1, email_new = NULL, email_new_token = NULL, verified_at = ?2,
+                     password_hash = ?3, akey = ?4, security_stamp = ?5, stamp_exception = NULL,
+                     updated_at = ?6
+                 WHERE uuid = ?7
+                   AND email_new = ?8
+                   AND email_new_token IS ?9
+                 RETURNING uuid",
+            )
+            .bind(&self.email)
+            .bind(self.verified_at)
+            .bind(&self.password_hash)
+            .bind(&self.akey)
+            .bind(&self.security_stamp)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .bind(expected_email_new)
+            .bind(expected_email_new_token))
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -530,6 +633,25 @@ impl User {
 
     pub async fn find_by_uuid(uuid: &UserId, conn: &DbConn) -> Option<Self> {
         Self::find_by_uuid_query(uuid, conn).first().await.ok().flatten()
+    }
+
+    /// Resolves a user from a device identifier only when a single user has a pending 2FA login
+    /// on that device; returns `None` if zero or multiple users match so codes are never sent to
+    /// the wrong account.
+    pub async fn find_by_device_for_email2fa(device_uuid: &super::DeviceId, conn: &DbConn) -> Option<Self> {
+        let mut users: Vec<Self> = conn
+            .query(
+                "SELECT users.* FROM twofactor_incomplete
+                 INNER JOIN users ON users.uuid = twofactor_incomplete.user_uuid
+                 WHERE twofactor_incomplete.device_uuid = ?1
+                 ORDER BY twofactor_incomplete.login_time DESC
+                 LIMIT 2",
+            )
+            .bind(device_uuid)
+            .all()
+            .await
+            .ok()?;
+        (users.len() == 1).then(|| users.pop().unwrap())
     }
 }
 

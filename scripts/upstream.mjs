@@ -17,7 +17,7 @@ const CHECKOUT = join(CACHE, 'vaultwarden');
 
 // Upstream files vwcf uses unchanged, copied to the same path.
 const VENDORED = ['src/static/global_domains.json'];
-const VENDORED_DIRS = ['src/static/images', 'src/static/templates/scss'];
+const VENDORED_DIRS = ['src/static/images', 'src/static/templates/email', 'src/static/templates/scss'];
 
 const args = process.argv.slice(2);
 const reportIndex = args.indexOf('--report');
