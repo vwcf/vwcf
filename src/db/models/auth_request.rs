@@ -377,16 +377,21 @@ impl AuthRequest {
         conn.query("DELETE FROM auth_requests WHERE user_uuid = ?").bind(user_uuid)
     }
 
+    /// Returns the `response_date` cutoff for redeeming an approved auth request at `now`.
+    pub fn login_cutoff(now: NaiveDateTime) -> NaiveDateTime {
+        now - TimeDelta::minutes(AUTH_REQUEST_LOGIN_MINUTES)
+    }
+
     /// Builds a query that atomically marks an approved, unexpired auth request as used to log in
     /// (requiring the requesting device to still exist) and scrubs its wrapped key material.
     pub fn set_authentication_date_query<'a>(
         uuid: &AuthRequestId,
         user_uuid: &UserId,
         device_uuid: &DeviceId,
+        now: NaiveDateTime,
         conn: &'a DbConn,
     ) -> Query<'a> {
-        let now = Utc::now().naive_utc();
-        let min_response_date = now - TimeDelta::minutes(AUTH_REQUEST_LOGIN_MINUTES);
+        let min_response_date = Self::login_cutoff(now);
         conn.query(
             "UPDATE auth_requests
             SET authentication_date = ?1, enc_key = NULL, master_password_hash = NULL

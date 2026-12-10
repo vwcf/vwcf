@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod two_factor;
 
 mod ciphers;
 mod events;
@@ -32,7 +33,6 @@ pub fn routes() -> Router {
         .route("/version", get(version))
         .route("/config", get(config))
         .route("/webauthn", get(get_api_webauthn))
-        .route("/two-factor", get(get_twofactor))
         .route("/emergency-access/trusted", get(get_emergency_access_empty))
         .route("/emergency-access/granted", get(get_emergency_access_empty));
 
@@ -41,6 +41,7 @@ pub fn routes() -> Router {
         .merge(ciphers::routes())
         .merge(folders::routes())
         .merge(sends::routes())
+        .merge(two_factor::routes())
         .merge(eq_domains_routes)
         .merge(meta_routes)
 }
@@ -145,16 +146,6 @@ async fn get_api_webauthn(_headers: Headers) -> Json<Value> {
         "object": "list",
         "data": [],
         "continuationToken": null
-    }))
-}
-
-#[worker::send]
-async fn get_twofactor(_headers: Headers) -> Json<Value> {
-    // Two-step login is not ported yet; return an empty provider list so Settings -> Security loads cleanly.
-    Json(json!({
-        "data": [],
-        "continuationToken": null,
-        "object": "list"
     }))
 }
 

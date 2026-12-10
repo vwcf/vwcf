@@ -41,6 +41,8 @@ macro_rules! make_error {
 
 use jsonwebtoken::errors::Error as JwtErr;
 use serde_json::{Error as SerdeErr, Value};
+use webauthn_rs::prelude::WebauthnError as WebauthnErr;
+use yubico_ng::error::YubicoError as YubiErr;
 
 #[derive(Serialize)]
 pub struct Empty {}
@@ -88,6 +90,8 @@ make_error! {
     Json(Value):           no_source,  serialize,
     Serde(SerdeErr):       has_source, api_error,
     JWt(JwtErr):           has_source, api_error,
+    Yubico(YubiErr):       has_source, api_error,
+    Webauthn(WebauthnErr): has_source, api_error,
 
     Worker(WorkerErr):     has_source, api_error,
 }

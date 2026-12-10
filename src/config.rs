@@ -39,6 +39,12 @@ pub fn init(uri: &Uri) -> Result<(), Error> {
         trim_in_place(&mut items.push_identity_uri, true);
         trim_in_place(&mut items.push_installation_id, false);
         trim_in_place(&mut items.push_installation_key, false);
+        trim_opt_in_place(&mut items.yubico_client_id, false);
+        trim_opt_in_place(&mut items.yubico_secret_key, false);
+        trim_opt_in_place(&mut items.yubico_server, true);
+        trim_opt_in_place(&mut items.duo_ikey, false);
+        trim_opt_in_place(&mut items.duo_skey, false);
+        trim_opt_in_place(&mut items.duo_host, false);
         validate_config(&items)?;
         // Another request of this isolate may have finished loading first, with the same values
         CONFIG.items.set(items).ok();
@@ -56,6 +62,15 @@ fn trim_in_place(s: &mut String, strip_trailing_slash: bool) {
     let lead = s.len() - s.trim_start().len();
     if lead > 0 {
         s.drain(..lead);
+    }
+}
+
+fn trim_opt_in_place(opt: &mut Option<String>, strip_trailing_slash: bool) {
+    if let Some(s) = opt {
+        trim_in_place(s, strip_trailing_slash);
+        if s.is_empty() {
+            *opt = None;
+        }
     }
 }
 
@@ -163,6 +178,28 @@ make_config! {
     /// The default for new users. If changed, it will be updated during login for existing users.
     /// Upstream defaults to 600000; vwcf defaults to 100000, the most the Workers runtime hashes natively.
     password_iterations:    i32 = 100_000;
+    /// Disable 2FA remember |> Disables the option to remember 2FA login for a device.
+    disable_2fa_remember:   bool = false;
+    /// 2FA remember duration (days) |> Number of days a remembered 2FA device stays valid (1..=90).
+    two_factor_remember_days: i64 = 30;
+    /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid.
+    authenticator_disable_time_drift: bool = false;
+    /// Enable Yubico OTP |> Controls whether YubiKey OTP two-step login is enabled when credentials are set.
+    _enable_yubico:         bool = true;
+    /// Yubico Client ID |> Client ID for YubiKey OTP verification (https://upgrade.yubico.com/getapikey/).
+    yubico_client_id:       Option<String> = None;
+    /// Yubico Secret Key |> Secret key for YubiKey OTP verification.
+    yubico_secret_key:      Option<String> = None;
+    /// Yubico Server |> Custom Yubico OTP validation server URL.
+    yubico_server:          Option<String> = None;
+    /// Enable global Duo |> Controls whether global Duo credentials are enabled.
+    _enable_duo:            bool = true;
+    /// Duo Client ID (IKEY) |> Global Duo Web SDK v4 Client ID.
+    duo_ikey:               Option<String> = None;
+    /// Duo Client Secret (SKEY) |> Global Duo Web SDK v4 Client Secret.
+    duo_skey:               Option<String> = None;
+    /// Duo API Hostname |> Global Duo API hostname (e.g. `api-xxxxxxxx.duosecurity.com`).
+    duo_host:               Option<String> = None;
     /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
     password_hints_allowed: bool = true;
     /// Allow Sends |> Controls whether users are allowed to create Bitwarden Sends.
@@ -234,6 +271,10 @@ impl Config {
         } else {
             10_000
         }
+    }
+
+    pub fn is_webauthn_2fa_supported(&self) -> bool {
+        Url::parse(&self.domain()).ok().and_then(|u| u.domain().map(|_| ())).is_some()
     }
 }
 
@@ -326,6 +367,30 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         err!("PASSWORD_ITERATIONS should be at least 100000 or higher. The default is 100000!");
     }
 
+    if !(1..=90).contains(&cfg.two_factor_remember_days) {
+        err!("`TWO_FACTOR_REMEMBER_DAYS` must be between 1 and 90 days");
+    }
+
+    if cfg._enable_yubico {
+        if cfg.yubico_client_id.is_some() != cfg.yubico_secret_key.is_some() {
+            err!("Both `YUBICO_CLIENT_ID` and `YUBICO_SECRET_KEY` must be set for Yubikey OTP support");
+        }
+        if let Some(yubico_server) = &cfg.yubico_server {
+            validate_https_or_loopback_uri("YUBICO_SERVER", yubico_server)?;
+        }
+    }
+
+    if cfg._enable_duo && (cfg.duo_host.is_some() || cfg.duo_ikey.is_some() || cfg.duo_skey.is_some()) {
+        if !(cfg.duo_host.is_some() && cfg.duo_ikey.is_some() && cfg.duo_skey.is_some()) {
+            err!("All Duo options need to be set for global Duo support");
+        }
+        if let Some(host) = &cfg.duo_host
+            && !is_valid_duo_host(host)
+        {
+            err!("`DUO_HOST` must be a valid Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`)");
+        }
+    }
+
     let valid_fill_assist_rules_url = Url::parse(&cfg.fill_assist_rules_url).is_ok_and(|url| {
         url.scheme() == "https"
             && url.has_host()
@@ -375,8 +440,8 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
             );
         }
 
-        validate_push_uri("PUSH_RELAY_URI", &cfg.push_relay_uri)?;
-        validate_push_uri("PUSH_IDENTITY_URI", &cfg.push_identity_uri)?;
+        validate_https_or_loopback_uri("PUSH_RELAY_URI", &cfg.push_relay_uri)?;
+        validate_https_or_loopback_uri("PUSH_IDENTITY_URI", &cfg.push_identity_uri)?;
     }
 
     #[expect(clippy::items_after_statements, reason = "Keep this close to where it is used")]
@@ -397,7 +462,7 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_push_uri(name: &str, value: &str) -> Result<(), Error> {
+fn validate_https_or_loopback_uri(name: &str, value: &str) -> Result<(), Error> {
     let Ok(url) = Url::parse(value) else {
         err!(format!("Invalid URL format for `{name}`."))
     };
@@ -414,10 +479,53 @@ fn validate_push_uri(name: &str, value: &str) -> Result<(), Error> {
         || url.query().is_some()
         || url.fragment().is_some()
         || value.trim() != value
+        || value.bytes().any(|b| b.is_ascii_control())
     {
         err!(format!("Invalid URL format for `{name}`."))
     }
     Ok(())
+}
+
+/// Validates a Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`, matching Duo's
+/// documented API domains and the web vault's CSP, without scheme, port, path, userinfo,
+/// control characters, or percent-encoding).
+pub fn is_valid_duo_host(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.ends_with('.')
+        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return false;
+    }
+    let Ok(url) = Url::parse(&format!("https://{host}/")) else {
+        return false;
+    };
+    let Some(domain) = url.domain() else {
+        return false;
+    };
+    if !domain.eq_ignore_ascii_case(host)
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || domain.ends_with('.')
+    {
+        return false;
+    }
+    let Some(prefix) = domain.strip_suffix(".duosecurity.com").or_else(|| domain.strip_suffix(".duofederal.com"))
+    else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// Extracts an RFC 6454 web origin from a URL.
@@ -633,6 +741,101 @@ mod tests {
             bad_limits.domain = "https://vault.example.com".to_owned();
             assert!(validate_config(&bad_limits).is_err());
         }
+
+        // Two-factor remember days bounds (1..=90)
+        for valid_days in [1, 30, 90] {
+            let mut ok = default_items();
+            ok.two_factor_remember_days = valid_days;
+            assert!(validate_config(&ok).is_ok());
+        }
+        for bad_days in [0, -1, 91] {
+            let mut bad = default_items();
+            bad.two_factor_remember_days = bad_days;
+            assert!(validate_config(&bad).is_err());
+        }
+
+        // Yubico credentials pairing and custom server URI
+        let mut yubi_ok = default_items();
+        yubi_ok.yubico_client_id = Some("12345".to_owned());
+        yubi_ok.yubico_secret_key = Some("c2VjcmV0".to_owned());
+        yubi_ok.yubico_server = Some("https://api.yubico.com/wsapi/2.0/verify".to_owned());
+        assert!(validate_config(&yubi_ok).is_ok());
+
+        let mut yubi_loopback = yubi_ok;
+        yubi_loopback.yubico_server = Some("http://127.0.0.1:8790/verify".to_owned());
+        assert!(validate_config(&yubi_loopback).is_ok());
+
+        let mut yubi_half = default_items();
+        yubi_half.yubico_client_id = Some("12345".to_owned());
+        assert!(validate_config(&yubi_half).is_err());
+
+        let mut yubi_bad_server = default_items();
+        yubi_bad_server.yubico_server = Some("http://api.yubico.com/verify".to_owned());
+        assert!(validate_config(&yubi_bad_server).is_err());
+
+        let mut yubi_ctrl = default_items();
+        yubi_ctrl.yubico_client_id = Some("12345".to_owned());
+        yubi_ctrl.yubico_secret_key = Some("c2VjcmV0".to_owned());
+        yubi_ctrl.yubico_server = Some("https://api.yubico.com/\r\nverify".to_owned());
+        assert!(validate_config(&yubi_ctrl).is_err());
+
+        // Duo global credentials all-or-nothing and hostname validation
+        let mut duo_ok = default_items();
+        duo_ok.duo_host = Some("api-1234.duosecurity.com".to_owned());
+        duo_ok.duo_ikey = Some("DI1234".to_owned());
+        duo_ok.duo_skey = Some("secret".to_owned());
+        assert!(validate_config(&duo_ok).is_ok());
+
+        let mut duo_partial = default_items();
+        duo_partial.duo_host = Some("api-1234.duosecurity.com".to_owned());
+        assert!(validate_config(&duo_partial).is_err());
+
+        let too_long_duo_host =
+            format!("{}.{}.{}.{}.duosecurity.com", "a".repeat(60), "b".repeat(60), "c".repeat(60), "d".repeat(60));
+        for bad_host in [
+            "",
+            "https://api.duosecurity.com",
+            "api.duosecurity.com/path",
+            "api.duosecurity.com:8443",
+            "user@api.duosecurity.com",
+            "127.0.0.1",
+            "localhost",
+            "evil.example.com",
+            "internal.corp",
+            "duosecurity.com",
+            "duofederal.com",
+            "evilduosecurity.com",
+            "api-1234.duosecurity.com.evil.com",
+            "api-1234.duosecurity.com.",
+            "-bad.duosecurity.com",
+            "bad-.duosecurity.com",
+            "api..duosecurity.com",
+            "api-\r\n1234.duosecurity.com",
+            "api\t1234.duosecurity.com",
+            "api%2d1234.duosecurity.com",
+            " api.duosecurity.com",
+            too_long_duo_host.as_str(),
+        ] {
+            assert!(!is_valid_duo_host(bad_host), "expected `{bad_host}` to be rejected");
+        }
+        assert!(is_valid_duo_host("api-1234.duosecurity.com"));
+        assert!(is_valid_duo_host("api-1234.duofederal.com"));
+        assert!(is_valid_duo_host("API-1234.duosecurity.com"));
+
+        // WebAuthn support depends on domain having a DNS hostname
+        let cfg_domain = Config {
+            items: OnceLock::new(),
+        };
+        cfg_domain.items.set(default_items()).ok();
+        assert!(cfg_domain.is_webauthn_2fa_supported());
+
+        let cfg_ip = Config {
+            items: OnceLock::new(),
+        };
+        let mut ip_items = default_items();
+        ip_items.domain = "https://127.0.0.1:8788".to_owned();
+        cfg_ip.items.set(ip_items).ok();
+        assert!(!cfg_ip.is_webauthn_2fa_supported());
     }
 
     #[test]

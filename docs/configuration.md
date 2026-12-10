@@ -19,6 +19,15 @@ dashboard on every deploy.
 | `USER_ATTACHMENT_LIMIT` | | Max kilobytes of attachment storage per user. Set to `0` to disable attachments. |
 | `USER_SEND_LIMIT` | | Max kilobytes of file Send storage per user. Set to `0` to disable file Sends. |
 | `PASSWORD_ITERATIONS` | `100000` | Iterations of the server-side password hash, at least 100000. Higher values need the Workers Paid plan. Users are updated when they log in. |
+| `DISABLE_2FA_REMEMBER` | `false` | Disable the "Remember me" option during two-step login. |
+| `TWO_FACTOR_REMEMBER_DAYS` | `30` | Number of days a remembered two-step login device stays valid (`1`–`90`). |
+| `AUTHENTICATOR_DISABLE_TIME_DRIFT` | `false` | Require the exact current 30-second TOTP step instead of allowing ±1 step for clock drift. |
+| `_ENABLE_YUBICO` | `true` | Controls whether YubiKey OTP two-step login is enabled when `YUBICO_CLIENT_ID` and `YUBICO_SECRET_KEY` are set. |
+| `YUBICO_CLIENT_ID` | | Yubico Cloud client ID for YubiKey OTP verification (requires `YUBICO_SECRET_KEY`). |
+| `YUBICO_SERVER` | | Custom Yubico OTP validation server URL (`https://...`). |
+| `_ENABLE_DUO` | `true` | Controls whether global Duo Web SDK v4 credentials (`DUO_HOST`, `DUO_IKEY`, `DUO_SKEY`) are enabled. Users can still configure per-account Duo keys. |
+| `DUO_HOST` | | Global Duo API hostname (`*.duosecurity.com` or `*.duofederal.com`, for example `api-xxxxxxxx.duosecurity.com`). Requires `DUO_IKEY` and `DUO_SKEY`. |
+| `DUO_IKEY` | | Global Duo Client ID (IKEY). |
 | `ENABLE_WEBSOCKET` | `true` | Enable live sync over WebSockets (`/notifications/hub` and `/notifications/anonymous-hub`). |
 | `PUSH_ENABLED` | `false` | Enable mobile push notifications through Bitwarden's push relay. Requires `PUSH_INSTALLATION_ID` and `PUSH_INSTALLATION_KEY` from [bitwarden.com/host](https://bitwarden.com/host/) (or [bitwarden.eu/host](https://bitwarden.eu/host/)). |
 | `PUSH_RELAY_URI` | `https://push.bitwarden.com` | Push relay base URL. Use `https://push.bitwarden.eu` for EU installation keys. |
@@ -32,8 +41,9 @@ dashboard on every deploy.
 | `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
 
 `SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `ICON_SERVICE`, `PASSWORD_HINTS_ALLOWED`,
-and `SENDS_ALLOWED` also change the web vault's static CSS or headers. For that part, set them
-in `wrangler.jsonc` and deploy.
+`SENDS_ALLOWED`, `DISABLE_2FA_REMEMBER`, `_ENABLE_YUBICO`, `YUBICO_CLIENT_ID`, and `DOMAIN`
+also change the web vault's static CSS or headers. For that part, set them in `wrangler.jsonc`
+and deploy.
 
 ## File storage (R2)
 
@@ -47,8 +57,8 @@ encrypted blobs in Cloudflare R2:
    binding.
 
 Cloudflare Workers Free limits single HTTP request bodies to 100 MiB. Expired Sends past their
-deletion date and expired auth requests are purged automatically every hour by the Worker's cron
-trigger.
+deletion date, expired auth requests, and expired 2FA challenges / Duo contexts are purged
+automatically every hour by the Worker's cron trigger.
 
 ## Secrets
 
@@ -56,8 +66,11 @@ trigger.
 | --- | --- |
 | `RSA_KEY` | The key that signs login sessions, created by `pnpm run deploy`. Changing it logs out every device. |
 | `PUSH_INSTALLATION_KEY` | Installation key for Bitwarden's push relay, required when `PUSH_ENABLED` is `true`. |
+| `YUBICO_SECRET_KEY` | Yubico Cloud secret key, required when `YUBICO_CLIENT_ID` is set. |
+| `DUO_SKEY` | Global Duo Client Secret (SKEY), required when `DUO_HOST` and `DUO_IKEY` are set. |
 
 ## Rate limits
 
-Like Vaultwarden, vwcf limits logins to 10 a minute, and other requests that don't need an
-account to 50 a minute, per IP address. To change these, edit `ratelimits` in `wrangler.jsonc`.
+Like Vaultwarden, vwcf limits logins to 10 a minute per IP address (plus 10 two-factor verification
+attempts a minute per account, independent of IP), and other requests that don't need an account
+to 50 a minute per IP address. To change these, edit `ratelimits` in `wrangler.jsonc`.
