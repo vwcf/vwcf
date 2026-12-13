@@ -18,8 +18,8 @@
   },
   "devDependencies": {
     "handlebars": "^4.7.10",
-    "sass": "^1.108.2",
+    "sass": "^1.109.0",
     "semver": "^7.7.3",
-    "wrangler": "^4.171.0"
+    "wrangler": "^4.173.0"
   }
 }
