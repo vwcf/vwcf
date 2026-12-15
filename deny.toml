@@ -1,0 +1,13 @@
+# cargo-deny configuration: https://embarkstudios.github.io/cargo-deny/
+[graph]
+targets = ["wasm32-unknown-unknown"]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

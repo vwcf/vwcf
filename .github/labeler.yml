@@ -1,0 +1,43 @@
+worker:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/**"
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "wrangler.jsonc"
+          - "tests/**"
+
+web-vault:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/web-vault.mjs"
+          - "src/api/web.rs"
+          - "src/static/templates/scss/**"
+
+upstream:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "upstream.json"
+          - "scripts/upstream.mjs"
+          - "migrations/**"
+          - "src/static/**"
+  - head-branch:
+      - "^chore/upstream-"
+
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "scripts/**"
+          - "knope.toml"
+          - "deny.toml"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - "docs/**"
+
+release:
+  - head-branch:
+      - "^chore/release$"
