@@ -37,7 +37,7 @@ const BASE_TEMPLATE: &str = "admin/base";
 pub const FAKE_ADMIN_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
 #[cfg(target_arch = "wasm32")]
-const DIAGNOSTICS_HTTP_TIMEOUT_MS: u32 = 3_000;
+const DIAGNOSTICS_HTTP_TIMEOUT_MS: u32 = 5_000;
 #[cfg(target_arch = "wasm32")]
 const RELEASE_CACHE_TTL_SECS: i64 = 600;
 
@@ -833,30 +833,7 @@ async fn fetch_text(url: &str, accept: &str) -> Result<String, Error> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn has_http_access() -> bool {
-    use worker::{AbortSignal, Fetch, Headers as WorkerHeaders, Method, RequestInit};
-
-    SendFuture::new(async move {
-        let headers = WorkerHeaders::new();
-        headers.set("User-Agent", "vwcf")?;
-        let mut init = RequestInit::new();
-        init.with_method(Method::Head).with_headers(headers);
-        let req = worker::Request::new_with_init("https://github.com/vwcf/vwcf", &init)?;
-        let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(DIAGNOSTICS_HTTP_TIMEOUT_MS));
-        let resp = Fetch::Request(req).send_with_signal(&signal).await?;
-        Ok::<bool, worker::Error>((200..400).contains(&resp.status_code()))
-    })
-    .await
-    .unwrap_or(false)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn has_http_access() -> bool {
-    false
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn get_release_info(has_http_access: bool) -> (String, String, String) {
+async fn get_release_info() -> (String, String, String) {
     #[derive(Deserialize)]
     struct GitRelease {
         tag_name: String,
@@ -864,10 +841,6 @@ async fn get_release_info(has_http_access: bool) -> (String, String, String) {
     #[derive(Deserialize)]
     struct GitCommit {
         sha: String,
-    }
-
-    if !has_http_access {
-        return ("-".to_owned(), "-".to_owned(), "-".to_owned());
     }
 
     let now = Utc::now();
@@ -901,7 +874,9 @@ async fn get_release_info(has_http_access: bool) -> (String, String, String) {
         .map_or_else(|| "-".to_owned(), |r| r.tag_name.trim_start_matches('v').to_owned());
 
     let info = (latest_release, latest_commit, latest_web_release);
-    if let Ok(mut guard) = RELEASE_CACHE.lock() {
+    if (info.0 != "-" || info.1 != "-" || info.2 != "-")
+        && let Ok(mut guard) = RELEASE_CACHE.lock()
+    {
         *guard = Some(CachedReleaseInfo {
             fetched_at: now,
             info: info.clone(),
@@ -911,12 +886,12 @@ async fn get_release_info(has_http_access: bool) -> (String, String, String) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn get_release_info(_has_http_access: bool) -> (String, String, String) {
+async fn get_release_info() -> (String, String, String) {
     ("-".to_owned(), "-".to_owned(), "-".to_owned())
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn get_dns_resolved(has_http_access: bool) -> String {
+async fn get_dns_resolved() -> String {
     #[derive(Deserialize)]
     struct DohResponse {
         #[serde(rename = "Answer", default)]
@@ -929,30 +904,28 @@ async fn get_dns_resolved(has_http_access: bool) -> String {
         data: String,
     }
 
-    if has_http_access {
-        for url in [
-            "https://cloudflare-dns.com/dns-query?name=github.com&type=A",
-            "https://dns.google/resolve?name=github.com&type=A",
-        ] {
-            if let Ok(body) = fetch_text(url, "application/dns-json").await
-                && let Ok(parsed) = serde_json::from_str::<DohResponse>(&body)
-                && let Some(ans) = parsed.answer.into_iter().find(|a| a.rtype == 1)
-            {
-                return ans.data;
-            }
+    for url in [
+        "https://cloudflare-dns.com/dns-query?name=github.com&type=A",
+        "https://dns.google/resolve?name=github.com&type=A",
+    ] {
+        if let Ok(body) = fetch_text(url, "application/dns-json").await
+            && let Ok(parsed) = serde_json::from_str::<DohResponse>(&body)
+            && let Some(ans) = parsed.answer.into_iter().find(|a| a.rtype == 1)
+        {
+            return ans.data;
         }
     }
     String::from("Unable to resolve domain name.")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn get_dns_resolved(_has_http_access: bool) -> String {
+async fn get_dns_resolved() -> String {
     String::from("Unable to resolve domain name.")
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn get_ntp_time(has_http_access: bool) -> String {
-    if has_http_access && let Ok(cf_trace) = fetch_text("https://cloudflare.com/cdn-cgi/trace", "text/plain").await {
+async fn get_ntp_time() -> String {
+    if let Ok(cf_trace) = fetch_text("https://cloudflare.com/cdn-cgi/trace", "text/plain").await {
         for line in cf_trace.lines() {
             if let Some((key, value)) = line.split_once('=')
                 && key == "ts"
@@ -969,7 +942,7 @@ async fn get_ntp_time(has_http_access: bool) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn get_ntp_time(_has_http_access: bool) -> String {
+async fn get_ntp_time() -> String {
     String::from("Unable to fetch NTP time.")
 }
 
@@ -995,9 +968,13 @@ fn web_vault_compare(active: &str, latest: &str) -> i8 {
 
 #[worker::send]
 async fn diagnostics(headers: HeaderMap, _token: AdminToken, conn: DbConn) -> ApiResult<Html<String>> {
-    let (db_version, has_http) = futures_util::join!(get_sql_server_version(&conn), has_http_access());
-    let ((latest_vw_release, latest_vw_commit, latest_web_release), dns_resolved, ntp_time) =
-        futures_util::join!(get_release_info(has_http), get_dns_resolved(has_http), get_ntp_time(has_http));
+    let (db_version, (latest_vw_release, latest_vw_commit, latest_web_release), dns_resolved, ntp_time) =
+        futures_util::join!(get_sql_server_version(&conn), get_release_info(), get_dns_resolved(), get_ntp_time());
+    let has_http = ntp_time.contains("UTC")
+        || latest_web_release != "-"
+        || latest_vw_commit != "-"
+        || latest_vw_release != "-"
+        || !dns_resolved.starts_with("Unable");
 
     let active_web_release = ACTIVE_WEB_RELEASE.as_str();
     let web_vault_compare = web_vault_compare(active_web_release, &latest_web_release);
