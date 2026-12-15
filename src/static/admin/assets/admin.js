@@ -388,7 +388,7 @@
       if (action === "remove-2fa") {
         const ok = await openConfirmModal({
           title: "Remove all two-step login",
-          message: `Remove all 2FA providers and recovery codes for ${email}?`,
+          message: `Removes all two-step login methods, clears the recovery code, and forgets remembered 2FA devices for ${email}. Existing signed-in sessions are not logged out.`,
           confirmLabel: "Remove 2FA",
           danger: true,
         });
@@ -396,14 +396,14 @@
       } else if (action === "deauth") {
         const ok = await openConfirmModal({
           title: "Deauthorize sessions",
-          message: `Sign out all active devices and revoke sessions for ${email}?`,
+          message: `Rotates the security stamp, removes all registered devices and pending login requests, and signs ${email} out of all clients.`,
           confirmLabel: "Deauthorize",
         });
         if (ok) await runUserAction("POST", `/admin/users/${id}/deauth`, `Deauthorized sessions for ${email}.`);
       } else if (action === "disable") {
         const ok = await openConfirmModal({
           title: "Disable user",
-          message: `Disable ${email} and sign out all active devices?`,
+          message: `Blocks ${email} from signing in, rotates their security stamp, and signs out all active devices. Vault data is preserved until you re-enable or delete the account.`,
           confirmLabel: "Disable user",
           danger: true,
         });
@@ -411,21 +411,29 @@
       } else if (action === "enable") {
         const ok = await openConfirmModal({
           title: "Enable user",
-          message: `Re-enable vault access for ${email}?`,
+          message: `Re-enables sign-in for ${email}. They will need to log in again on their devices.`,
           confirmLabel: "Enable user",
         });
         if (ok) await runUserAction("POST", `/admin/users/${id}/enable`, `Enabled ${email}.`);
       } else if (action === "resend-invite") {
         const ok = await openConfirmModal({
-          title: "Resend invitation",
-          message: `Resend the account invitation to ${email}?`,
-          confirmLabel: "Resend invite",
+          title: "Resend invitation email",
+          message: `Send a fresh account invitation email with a new registration link to ${email}?`,
+          confirmLabel: "Resend email",
         });
-        if (ok) await runUserAction("POST", `/admin/users/${id}/invite/resend`, `Invitation resent to ${email}.`);
+        if (ok) await runUserAction("POST", `/admin/users/${id}/invite/resend`, `Invitation email resent to ${email}.`);
+      } else if (action === "revoke-invite") {
+        const ok = await openConfirmModal({
+          title: "Revoke invitation",
+          message: `Removes the pending invited account for ${email} and deletes its invitation record, invalidating any invitation link or email allowlist entry.`,
+          confirmLabel: "Revoke invitation",
+          danger: true,
+        });
+        if (ok) await runUserAction("POST", `/admin/users/${id}/delete`, `Revoked invitation for ${email}.`);
       } else if (action === "delete") {
         const ok = await openConfirmModal({
           title: "Delete user permanently",
-          message: `This permanently deletes ${email}, their vault items, folders, Sends, and attachments.`,
+          message: `Permanently deletes ${email} and all of their vault items, folders, Sends, attachments, devices, 2FA settings, and any pending invitation. This cannot be undone.`,
           confirmLabel: "Delete user",
           danger: true,
           requireMatch: email,
@@ -438,7 +446,7 @@
     document.getElementById("updateRevisions")?.addEventListener("click", async () => {
       const ok = await openConfirmModal({
         title: "Force all clients to resync",
-        message: "Bump the revision date for every user so Bitwarden clients fetch fresh vault data on next sync?",
+        message: "Updates the revision timestamp for all users so Bitwarden clients download a fresh vault snapshot on their next sync.",
         confirmLabel: "Force resync",
       });
       if (ok) await runUserAction("POST", "/admin/users/update_revision", "Updated revisions for all users.");
@@ -449,6 +457,7 @@
     const inviteOpen = document.getElementById("open-invite-modal");
     const inviteForm = document.getElementById("inviteUserForm");
     const inviteEmail = document.getElementById("inviteEmail");
+    const mailEnabled = table.getAttribute("data-mail-enabled") === "true";
     if (inviteDialog && inviteOpen && inviteForm && inviteEmail) {
       inviteOpen.addEventListener("click", () => {
         inviteEmail.value = "";
@@ -467,7 +476,7 @@
         try {
           await adminApi("POST", "/admin/invite", { email });
           inviteDialog.close();
-          showToast(`Invited ${email}.`, "success");
+          showToast(mailEnabled ? `Invitation email sent to ${email}.` : `Created invitation for ${email}.`, "success");
           setTimeout(() => window.location.assign(window.location.href), 500);
         } catch (err) {
           showToast(err.message, "error");

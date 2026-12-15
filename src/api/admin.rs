@@ -1149,23 +1149,54 @@ mod tests {
         let users_html = AdminTemplateData::new(
             "admin/users",
             json!({
-                "users": [],
+                "users": [
+                    {
+                        "id": "user-1",
+                        "name": "Alice",
+                        "email": "alice@example.com",
+                        "_status": 0,
+                        "user_enabled": true,
+                        "twoFactorEnabled": true,
+                        "emailVerified": true,
+                        "cipher_count": 3,
+                        "attachment_count": 1,
+                        "attachment_size": "1.00 KiB",
+                        "created_at": "2026-01-01 00:00:00 UTC",
+                        "last_active": "2026-01-02 00:00:00 UTC",
+                    },
+                    {
+                        "id": "user-2",
+                        "name": "invite@example.com",
+                        "email": "invite@example.com",
+                        "_status": 1,
+                        "user_enabled": true,
+                        "twoFactorEnabled": false,
+                        "emailVerified": true,
+                        "cipher_count": 0,
+                        "attachment_count": 0,
+                        "attachment_size": "0.00 bytes",
+                        "created_at": "2026-01-03 00:00:00 UTC",
+                        "last_active": "Never",
+                    },
+                ],
                 "mail_enabled": false,
                 "summary": {
-                    "total_users": 0,
-                    "invited_users": 0,
+                    "total_users": 2,
+                    "invited_users": 1,
                     "disabled_users": 0,
-                    "twofactor_users": 0,
-                    "verified_users": 0,
-                    "total_ciphers": 0,
-                    "total_attachments": 0,
-                    "total_attachment_size": "0.00 bytes",
+                    "twofactor_users": 1,
+                    "verified_users": 2,
+                    "total_ciphers": 3,
+                    "total_attachments": 1,
+                    "total_attachment_size": "1.00 KiB",
                 },
             }),
         )
         .render()
         .unwrap();
         assert!(users_html.contains("Users"));
+        assert!(users_html.contains("Revoke invitation"));
+        assert!(!users_html.contains("Resend invite email"));
         let orgs_html = AdminTemplateData::new("admin/organizations", json!([])).render().unwrap();
         assert!(orgs_html.contains("Organizations"));
         let not_found_html = CONFIG.render_template("404", &json!({ "urlpath": "" })).unwrap();

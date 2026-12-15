@@ -60,7 +60,7 @@
   </div>
 
   <div class="table-wrap">
-    <table id="users-table" class="table">
+    <table id="users-table" class="table" data-mail-enabled="{{page_data.mail_enabled}}">
       <thead>
         <tr>
           <th>User</th>
@@ -83,10 +83,10 @@
           <td>
             <div class="user-cell">
               <div class="avatar" data-avatar-seed="{{email}}" data-avatar-name="{{name}}" aria-hidden="true"></div>
-              <div>
-                <div class="user-name">{{name}}</div>
+              <div class="user-info">
+                <div class="user-name" title="{{name}}">{{name}}</div>
                 {{#unless (eq name email)}}
-                  <div class="user-email">{{email}}</div>
+                  <div class="user-email" title="{{email}}">{{email}}</div>
                 {{/unless}}
                 <div class="badge-row">
                   {{#unless user_enabled}}
@@ -125,20 +125,25 @@
                 </svg>
               </button>
               <div class="menu-list hidden" role="menu">
-                {{#case _status 1}}
-                <button type="button" class="menu-item" role="menuitem" data-user-action="resend-invite" data-user-id="{{id}}" data-user-email="{{email}}">Resend invite</button>
-                {{/case}}
-                {{#if twoFactorEnabled}}
-                <button type="button" class="menu-item" role="menuitem" data-user-action="remove-2fa" data-user-id="{{id}}" data-user-email="{{email}}">Remove all 2FA</button>
-                {{/if}}
-                <button type="button" class="menu-item" role="menuitem" data-user-action="deauth" data-user-id="{{id}}" data-user-email="{{email}}">Deauthorize sessions</button>
-                {{#if user_enabled}}
-                <button type="button" class="menu-item" role="menuitem" data-user-action="disable" data-user-id="{{id}}" data-user-email="{{email}}">Disable user</button>
+                {{#if (eq _status 1)}}
+                  {{#if ../mail_enabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="resend-invite" data-user-id="{{id}}" data-user-email="{{email}}">Resend invite email</button>
+                  <div class="menu-divider"></div>
+                  {{/if}}
+                  <button type="button" class="menu-item menu-item-danger" role="menuitem" data-user-action="revoke-invite" data-user-id="{{id}}" data-user-email="{{email}}">Revoke invitation</button>
                 {{else}}
-                <button type="button" class="menu-item" role="menuitem" data-user-action="enable" data-user-id="{{id}}" data-user-email="{{email}}">Enable user</button>
+                  {{#if twoFactorEnabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="remove-2fa" data-user-id="{{id}}" data-user-email="{{email}}">Remove all 2FA</button>
+                  {{/if}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="deauth" data-user-id="{{id}}" data-user-email="{{email}}">Deauthorize sessions</button>
+                  {{#if user_enabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="disable" data-user-id="{{id}}" data-user-email="{{email}}">Disable user</button>
+                  {{else}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="enable" data-user-id="{{id}}" data-user-email="{{email}}">Enable user</button>
+                  {{/if}}
+                  <div class="menu-divider"></div>
+                  <button type="button" class="menu-item menu-item-danger" role="menuitem" data-user-action="delete" data-user-id="{{id}}" data-user-email="{{email}}">Delete user</button>
                 {{/if}}
-                <div class="menu-divider"></div>
-                <button type="button" class="menu-item menu-item-danger" role="menuitem" data-user-action="delete" data-user-id="{{id}}" data-user-email="{{email}}">Delete user</button>
               </div>
             </div>
           </td>
@@ -173,7 +178,7 @@
     </div>
     <div class="modal-footer">
       <button type="button" class="btn btn-secondary btn-sm" data-invite-close>Cancel</button>
-      <button type="submit" class="btn btn-primary btn-sm">Send invite</button>
+      <button type="submit" class="btn btn-primary btn-sm">{{#if page_data.mail_enabled}}Send invite{{else}}Create invite{{/if}}</button>
     </div>
   </form>
 </dialog>
