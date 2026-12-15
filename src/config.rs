@@ -464,7 +464,7 @@ impl Config {
 
     /// Prepares the grouped settings structure rendered by `admin/settings.hbs`.
     /// On Cloudflare Workers settings are managed via Worker variables and secrets, so all items are
-    /// read-only and secret values are masked (while preserving the `$argon2` prefix check in `admin_settings.js`).
+    /// read-only and secret values are masked (while preserving the `$argon2` prefix check in `admin.js`).
     pub fn prepare_json(&self) -> serde_json::Value {
         let items = self.items();
         let def = ConfigItems::default();
@@ -821,9 +821,9 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
 
     if let Some(token) = &cfg.admin_token
         && token.starts_with("$argon2")
-        && let Err(e) = argon2::password_hash::phc::PasswordHash::new(token)
+        && let Err(e) = validate_argon2_phc(token)
     {
-        err!(format!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}"));
+        err!(e);
     }
 
     if cfg._enable_smtp {
@@ -1192,6 +1192,39 @@ fn to_json<'reg, 'rc>(
     let safe_json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
     out.write(&safe_json)?;
     Ok(())
+}
+
+/// Maximum Argon2 PHC parameters accepted for `ADMIN_TOKEN` on Cloudflare Workers (128 MiB isolate
+/// cap; `66_000` KiB accommodates Vaultwarden's documented `-k 65540` example with headroom).
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 66_000;
+pub const MAX_ARGON2_TIME_COST: u32 = 10;
+pub const MAX_ARGON2_PARALLELISM: u32 = 4;
+
+/// Parses and validates an Argon2 PHC string for `ADMIN_TOKEN`, enforcing algorithm validity and
+/// Cloudflare Workers resource bounds so misconfigured hashes fail fast at startup and login.
+pub fn validate_argon2_phc(token: &str) -> Result<argon2::password_hash::phc::PasswordHash, String> {
+    let hash = argon2::password_hash::phc::PasswordHash::new(token)
+        .map_err(|e| format!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}"))?;
+    argon2::Algorithm::try_from(hash.algorithm.as_str())
+        .map_err(|e| format!("The configured Argon2 algorithm in `ADMIN_TOKEN` is unsupported: {e}"))?;
+    let params = argon2::Params::try_from(&hash)
+        .map_err(|e| format!("The configured Argon2 PHC parameters in `ADMIN_TOKEN` are invalid: {e}"))?;
+    if params.m_cost() > MAX_ARGON2_MEMORY_KIB
+        || params.t_cost() > MAX_ARGON2_TIME_COST
+        || params.p_cost() > MAX_ARGON2_PARALLELISM
+    {
+        return Err(format!(
+            "The configured Argon2 PHC in `ADMIN_TOKEN` exceeds Cloudflare Workers resource limits \
+             (m={} KiB, t={}, p={}; max m={}, t={}, p={})",
+            params.m_cost(),
+            params.t_cost(),
+            params.p_cost(),
+            MAX_ARGON2_MEMORY_KIB,
+            MAX_ARGON2_TIME_COST,
+            MAX_ARGON2_PARALLELISM,
+        ));
+    }
+    Ok(hash)
 }
 
 /// Strips embedded credentials and query strings from URLs before exposing them in support output.
@@ -1603,5 +1636,53 @@ mod tests {
         // Image source
         assert_eq!(generate_smtp_img_src(true, "https://vault.example.com"), "cid:");
         assert_eq!(generate_smtp_img_src(false, "https://vault.example.com"), "https://vault.example.com/vw_static/");
+    }
+
+    #[test]
+    fn validate_argon2_phc_enforces_workers_bounds_and_allows_upstream_example() {
+        // Vaultwarden's documented CLI example uses m=65540, t=3, p=4
+        let upstream_example =
+            "$argon2id$v=19$m=65540,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo";
+        assert!(validate_argon2_phc(upstream_example).is_ok());
+
+        // Oversized memory, iterations, parallelism, or unknown algorithm are rejected
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=131072,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=1024,t=20,p=1$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=1024,t=1,p=8$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2foo$v=19$m=1024,t=1,p=1$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+
+        // validate_config fails fast on oversized Argon2 ADMIN_TOKEN
+        let mut oversized = default_items();
+        oversized.admin_token = Some(
+            "$argon2id$v=19$m=131072,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo".to_owned(),
+        );
+        assert!(validate_config(&oversized).is_err());
+
+        // Support URL sanitization strips credentials and query parameters
+        assert_eq!(
+            sanitize_support_url("https://user:secret@push.example.com/path?api_key=123#frag"),
+            "https://push.example.com/path"
+        );
+        assert_eq!(sanitize_support_url("bitwarden"), "bitwarden");
     }
 }

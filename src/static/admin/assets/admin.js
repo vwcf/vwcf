@@ -3,6 +3,22 @@
 (() => {
   const THEME_KEY = "vwcf-admin-theme";
 
+  function storageGet(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function storageSet(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch {
+      // Ignore storage quota/security errors in restricted browsing contexts
+    }
+  }
+
   function getBaseUrl() {
     const pathname = window.location.pathname;
     const adminPos = pathname.indexOf("/admin");
@@ -31,12 +47,12 @@
   }
 
   function initTheme() {
-    const stored = localStorage.getItem(THEME_KEY) || "auto";
+    const stored = storageGet(THEME_KEY) || "auto";
     applyTheme(stored);
     document.querySelectorAll("[data-theme-set]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const next = btn.getAttribute("data-theme-set") || "auto";
-        localStorage.setItem(THEME_KEY, next);
+        storageSet(THEME_KEY, next);
         applyTheme(next);
       });
     });
@@ -139,12 +155,19 @@
         cancelBtn.removeEventListener("click", onCancel);
         closeBtn.removeEventListener("click", onCancel);
         matchInput.removeEventListener("input", onInput);
+        matchInput.removeEventListener("keydown", onMatchKeydown);
         dialog.removeEventListener("cancel", onDialogCancel);
         if (dialog.open) dialog.close();
         resolve(result);
       };
       const onInput = () => {
         confirmBtn.disabled = matchInput.value.trim() !== requireMatch;
+      };
+      const onMatchKeydown = (e) => {
+        if (e.key === "Enter" && !confirmBtn.disabled) {
+          e.preventDefault();
+          cleanup(true);
+        }
       };
       const onConfirm = () => cleanup(true);
       const onCancel = () => cleanup(false);
@@ -157,9 +180,11 @@
       cancelBtn.addEventListener("click", onCancel);
       closeBtn.addEventListener("click", onCancel);
       matchInput.addEventListener("input", onInput);
+      matchInput.addEventListener("keydown", onMatchKeydown);
       dialog.addEventListener("cancel", onDialogCancel);
       dialog.showModal();
       if (requireMatch) matchInput.focus();
+      else if (danger) cancelBtn.focus();
       else confirmBtn.focus();
     });
   }
@@ -239,11 +264,11 @@
     const disableEl = document.getElementById("input_disable_admin_token");
     const warnEl = document.getElementById("admin_token_warning");
     if (tokenEl && disableEl && warnEl && !disableEl.checked && tokenEl.value && !tokenEl.value.startsWith("$argon2")) {
-      const closedAt = Number(localStorage.getItem("vwcf_admin_token_warning_closed") || "0");
+      const closedAt = Number(storageGet("vwcf_admin_token_warning_closed") || "0");
       if (Date.now() - closedAt > 30 * 24 * 60 * 60 * 1000) {
         warnEl.classList.remove("hidden");
         warnEl.querySelector(".callout-close")?.addEventListener("click", () => {
-          localStorage.setItem("vwcf_admin_token_warning_closed", String(Date.now()));
+          storageSet("vwcf_admin_token_warning_closed", String(Date.now()));
           warnEl.classList.add("hidden");
         });
       }
@@ -322,6 +347,7 @@
         applyFilter();
       });
     });
+    applyFilter();
 
     // Action menus (viewport-fixed so .table-wrap overflow never clips them)
     const closeAllMenus = () => {
@@ -552,25 +578,40 @@
 
     // WebSocket check
     let wsOk = false;
-    if (dj.enable_websocket) {
-      const wsUrl = `${BASE_URL.replace(/^https:/, "wss:").replace(/^http:/, "ws:")}/notifications/anonymous-hub?token=admin-diagnostics`;
-      try {
-        const ws = new WebSocket(wsUrl);
-        ws.onopen = () => {
-          wsOk = true;
-          ws.close();
-          setBadge("ws-badge", "Ok", "badge-success");
-        };
-        ws.onerror = () => setBadge("ws-badge", "Error", "badge-danger");
-      } catch {
-        setBadge("ws-badge", "Error", "badge-danger");
-      }
-    }
+    const wsProbe = !dj.enable_websocket
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          const wsUrl = `${BASE_URL.replace(/^https:/, "wss:").replace(/^http:/, "ws:")}/notifications/anonymous-hub?token=admin-diagnostics`;
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            wsOk = ok;
+            setBadge("ws-badge", ok ? "Ok" : "Error", ok ? "badge-success" : "badge-danger");
+            resolve();
+          };
+          const timer = setTimeout(() => finish(false), 5000);
+          try {
+            const ws = new WebSocket(wsUrl);
+            ws.onopen = () => {
+              clearTimeout(timer);
+              ws.close();
+              finish(true);
+            };
+            ws.onerror = () => {
+              clearTimeout(timer);
+              finish(false);
+            };
+          } catch {
+            clearTimeout(timer);
+            finish(false);
+          }
+        });
 
     // Security headers & HTTP error responses check
     let httpOk = false;
     const httpErrEl = document.getElementById("http-response-errors");
-    (async () => {
+    const httpProbe = (async () => {
       const fetchOne = async (url) => {
         try {
           const r = await fetch(url);
@@ -590,10 +631,16 @@
       ]);
 
       const errors = [];
-      for (const h of ["x-frame-options", "x-content-type-options", "referrer-policy", "content-security-policy"]) {
-        if (!apiCfg.headers.get(h)) errors.push(`/api/config missing ${h}`);
+      if (apiCfg.status !== 200) {
+        errors.push(`/api/config returned HTTP ${apiCfg.status}`);
+      } else {
+        for (const h of ["x-frame-options", "x-content-type-options", "referrer-policy", "content-security-policy"]) {
+          if (!apiCfg.headers.get(h)) errors.push(`/api/config missing ${h}`);
+        }
       }
-      if (connector.headers.get("x-frame-options") || connector.headers.get("content-security-policy")) {
+      if (connector.status !== 200) {
+        errors.push(`/webauthn-connector.html returned HTTP ${connector.status}`);
+      } else if (connector.headers.get("x-frame-options") || connector.headers.get("content-security-policy")) {
         errors.push("/webauthn-connector.html should omit X-Frame-Options and CSP");
       }
       if (notFound.status !== 404 || !notFound.text.includes("return to the web-vault")) {
@@ -619,14 +666,15 @@
     genBtn?.addEventListener("click", async () => {
       genBtn.disabled = true;
       try {
-        const cfg = await adminApi("GET", "/admin/diagnostics/config");
+        const [cfg] = await Promise.all([adminApi("GET", "/admin/diagnostics/config"), wsProbe, httpProbe]);
+        const dbLabel = dj.db_version ? `${dj.db_type} ${dj.db_version}` : dj.db_type;
         const lines = [
           "### vwcf Diagnostics",
           "",
           `- vwcf version: v${dj.current_release}`,
           `- Web vault version: v${dj.active_web_release}`,
           `- Runtime: ${dj.host_os} (${dj.host_arch})`,
-          `- Database: ${dj.db_type} ${dj.db_version}`,
+          `- Database: ${dbLabel}`,
           `- R2 storage: ${dj.r2_configured ? "bound" : "not configured"}`,
           `- Mail transport: ${dj.mail_transport}`,
           `- Internet access: ${dj.has_http_access}`,

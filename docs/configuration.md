@@ -15,13 +15,13 @@ dashboard on every deploy.
 | `DISABLE_ADMIN_TOKEN` | `false` | Allow access to `/admin` without an `ADMIN_TOKEN`. Only use this when `/admin` is protected externally (for example with Cloudflare Access). |
 | `ADMIN_SESSION_LIFETIME` | `20` | Minutes before an `/admin` panel session cookie expires (at least `1`). |
 | `SIGNUPS_ALLOWED` | `true` | Whether anyone can create an account. Set it to `false` once you have created yours. |
-| `INVITATIONS_ALLOWED` | `true` | Controls whether invited users can open the registration form when `SIGNUPS_ALLOWED` is `false` and email is disabled. |
+| `INVITATIONS_ALLOWED` | `true` | Controls whether admins can invite new users and whether invited users can complete registration. |
 | `INVITATION_ORG_NAME` | `Vaultwarden` | Organization name shown in admin invitation emails. |
 | `SIGNUPS_DOMAINS_WHITELIST` | | Comma-separated email domains, like `example.com,example.org`. When set, only addresses from these domains can create an account, even when `SIGNUPS_ALLOWED` is `false`. |
 | `SIGNUPS_VERIFY` | `false` | Require email verification during registration and before logging in (when email is configured). |
 | `SIGNUPS_VERIFY_RESEND_TIME` | `3600` | Minimum seconds between automatic verification email resends on unverified login attempts. |
 | `SIGNUPS_VERIFY_RESEND_LIMIT` | `6` | Maximum automatic verification emails resent on unverified login attempts (`0` means no limit). |
-| `INVITATION_EXPIRATION_HOURS` | `120` | Hours before signup/account email verification links and account deletion recovery links expire (at least `1`). |
+| `INVITATION_EXPIRATION_HOURS` | `120` | Hours before admin invitation links, signup/account email verification links, and account deletion recovery links expire (at least `1`). |
 | `EMAIL_CHANGE_ALLOWED` | `true` | Whether users can change their account email address. |
 | `PASSWORD_HINTS_ALLOWED` | `true` | Whether users can set a password hint. |
 | `SHOW_PASSWORD_HINT` | `false` | When email is disabled, return the user's password hint directly in the API response instead of emailing it. |
@@ -82,8 +82,9 @@ pnpm exec wrangler secret put ADMIN_TOKEN
 
 A long random token (for example `openssl rand -base64 48`) is compared in constant time and works
 on the Workers Free plan. Argon2 PHC hashes (`$argon2id$...`) are also supported, though heavy
-memory/iteration parameters require the Workers Paid plan (and must stay within the 128 MiB Worker
-isolate memory limit).
+memory/iteration parameters require the Workers Paid plan and are bounded to fit within the 128 MiB
+Worker isolate limit (`m <= 66000` KiB, `t <= 10`, `p <= 4`, which accommodates Vaultwarden's
+`-k 65540` example).
 
 Because Cloudflare Workers are stateless, settings shown on `/admin` are read-only — manage them via
 Cloudflare Worker variables and secrets instead of a `config.json` file. User management, user

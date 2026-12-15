@@ -175,20 +175,14 @@ fn require_json_content_type(headers: &HeaderMap) -> EmptyResult {
     Ok(())
 }
 
-/// Validates and normalizes the optional `redirect` form parameter so login can only redirect to
-/// a safe relative path under `/admin/`.
-fn sanitize_admin_redirect(redirect: Option<&str>) -> Option<String> {
-    let raw = redirect?.trim();
-    if raw.is_empty() || !raw.starts_with('/') || raw.starts_with("//") {
-        return None;
+/// Restricts the optional `redirect` form parameter to known HTML subpages under `/admin/`.
+fn sanitize_admin_redirect(redirect: Option<&str>) -> Option<&'static str> {
+    match redirect?.trim() {
+        "/users/overview" => Some("/users/overview"),
+        "/organizations/overview" => Some("/organizations/overview"),
+        "/diagnostics" => Some("/diagnostics"),
+        _ => None,
     }
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
-        return None;
-    }
-    if raw.split('/').any(|seg| seg == "..") {
-        return None;
-    }
-    Some(raw.to_owned())
 }
 
 fn render_admin_login(msg: Option<&str>, redirect: Option<&str>) -> ApiResult<Html<String>> {
@@ -212,6 +206,7 @@ struct AdminTemplateData {
     logged_in: bool,
     urlpath: String,
     sso_enabled: bool,
+    disable_admin_token: bool,
 }
 
 impl AdminTemplateData {
@@ -222,6 +217,7 @@ impl AdminTemplateData {
             logged_in: true,
             urlpath: CONFIG.domain_path(),
             sso_enabled: CONFIG.sso_enabled(),
+            disable_admin_token: CONFIG.disable_admin_token(),
         }
     }
 
@@ -261,41 +257,15 @@ fn render_admin_page() -> ApiResult<Html<String>> {
     Ok(Html(text))
 }
 
-const MAX_ARGON2_MEMORY_KIB: u32 = 65_536;
-const MAX_ARGON2_TIME_COST: u32 = 10;
-const MAX_ARGON2_PARALLELISM: u32 = 4;
-
 fn validate_token_against(configured: Option<&str>, candidate: &str) -> bool {
     match configured {
         None => false,
         Some(t) if t.starts_with("$argon2") => {
-            use argon2::password_hash::{PasswordVerifier, phc::PasswordHash};
-            match PasswordHash::new(t) {
-                Ok(h) => {
-                    let Ok(params) = argon2::Params::try_from(&h) else {
-                        error!("The configured Argon2 PHC parameters in `ADMIN_TOKEN` are invalid");
-                        return false;
-                    };
-                    if params.m_cost() > MAX_ARGON2_MEMORY_KIB
-                        || params.t_cost() > MAX_ARGON2_TIME_COST
-                        || params.p_cost() > MAX_ARGON2_PARALLELISM
-                    {
-                        error!(
-                            "The configured Argon2 PHC in `ADMIN_TOKEN` exceeds Cloudflare Workers resource limits \
-                             (m={} KiB, t={}, p={}; max m={}, t={}, p={})",
-                            params.m_cost(),
-                            params.t_cost(),
-                            params.p_cost(),
-                            MAX_ARGON2_MEMORY_KIB,
-                            MAX_ARGON2_TIME_COST,
-                            MAX_ARGON2_PARALLELISM,
-                        );
-                        return false;
-                    }
-                    argon2::Argon2::default().verify_password(candidate.trim().as_bytes(), &h).is_ok()
-                }
+            use argon2::password_hash::PasswordVerifier;
+            match crate::config::validate_argon2_phc(t) {
+                Ok(h) => argon2::Argon2::default().verify_password(candidate.trim().as_bytes(), &h).is_ok(),
                 Err(e) => {
-                    error!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}");
+                    error!("{e}");
                     false
                 }
             }
@@ -410,7 +380,7 @@ async fn post_admin_login(headers: HeaderMap, ip: ClientIp, data: Form<LoginForm
 
     let data = data.into_inner();
     let safe_redirect = sanitize_admin_redirect(data.redirect.as_deref());
-    let redirect_attr = safe_redirect.as_deref().and_then(|r| r.strip_prefix('/'));
+    let redirect_attr = safe_redirect.and_then(|r| r.strip_prefix('/'));
 
     if crate::ratelimit::check_limit_admin(&ip.ip).await.is_err() {
         return (
@@ -429,11 +399,11 @@ async fn post_admin_login(headers: HeaderMap, ip: ClientIp, data: Form<LoginForm
         let max_age = i64::from(CONFIG.admin_session_lifetime()) * 60;
         let cookie = build_admin_cookie(&jwt, max_age, is_https_request(&headers));
 
-        let mut resp = if let Some(redirect) = safe_redirect {
-            Redirect::to(&format!("{}{redirect}", admin_path())).into_response()
-        } else {
-            render_admin_page().into_response()
+        let target = match safe_redirect {
+            Some(redirect) => format!("{}{redirect}", admin_path()),
+            None => admin_path(),
         };
+        let mut resp = Redirect::to(&target).into_response();
         resp.headers_mut().append(header::SET_COOKIE, cookie);
         resp
     } else {
@@ -471,28 +441,39 @@ async fn get_user_or_404(user_id: &UserId, conn: &DbConn) -> ApiResult<User> {
 async fn invite_user(headers: HeaderMap, _token: AdminToken, data: Json<InviteData>, conn: DbConn) -> JsonResult {
     require_json_content_type(&headers)?;
 
+    if !CONFIG.invitations_allowed() {
+        err!("Invitations are not allowed")
+    }
+
     let data = data.into_inner();
     let email = data.email.trim();
     if !is_valid_email(email) {
         err!("Invalid email address")
     }
-    if User::find_by_mail(email, &conn).await.is_some() {
-        err_code!("User already exists", StatusCode::CONFLICT.as_u16());
-    }
 
     let mut user = User::new(email, None);
 
     if CONFIG.mail_enabled() {
-        // Persist the pending user before sending the invite link so the recipient never receives
-        // a link for an unsaved account.
-        user.save(&conn).await.map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
+        // Atomically insert the pending user before sending the invite link so concurrent invites
+        // return 409 and recipients never receive links for unsaved accounts.
+        let results = conn
+            .batch_results(vec![user.insert_new_query(&conn, false)?])
+            .await
+            .map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
+        if !User::was_updated(&results[0])? {
+            err_code!("User already exists", StatusCode::CONFLICT.as_u16());
+        }
         mail::send_invite(&user, FAKE_ADMIN_UUID, FAKE_ADMIN_UUID, &CONFIG.invitation_org_name(), None)
             .await
             .map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
     } else {
         let invitation = Invitation::new(&user.email);
-        let queries = vec![invitation.save_query(&conn)?, user.save_query(&conn)?];
-        conn.batch(queries).await.map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
+        let queries = vec![user.insert_new_query(&conn, false)?, invitation.save_query(&conn)?];
+        let results =
+            conn.batch_results(queries).await.map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
+        if !User::was_updated(&results[0])? {
+            err_code!("User already exists", StatusCode::CONFLICT.as_u16());
+        }
     }
 
     Ok(Json(user.to_json_with_twofactor(false)))
@@ -743,13 +724,16 @@ async fn enable_user(headers: HeaderMap, user_id: UserId, _token: AdminToken, co
 async fn remove_2fa(headers: HeaderMap, user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
     require_json_content_type(&headers)?;
     let user = get_user_or_404(&user_id, &conn).await?;
+    let lower_email = user.email.to_lowercase();
     let queries = vec![
         TwoFactor::delete_all_by_user_query(&user.uuid, &conn),
         Device::clear_twofactor_remember_by_user_query(&user.uuid, &conn),
+        conn.query("DELETE FROM twofactor_incomplete WHERE user_uuid = ?").bind(&user.uuid),
+        conn.query("DELETE FROM twofactor_duo_ctx WHERE user_email = ?").bind(&lower_email),
         User::clear_totp_recover_query(&user.uuid, &conn),
     ];
     let results = conn.batch_results(queries).await?;
-    if !User::was_updated(&results[2])? {
+    if !User::was_updated(&results[4])? {
         err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16());
     }
     Ok(())
@@ -758,16 +742,15 @@ async fn remove_2fa(headers: HeaderMap, user_id: UserId, _token: AdminToken, con
 #[worker::send]
 async fn resend_user_invite(headers: HeaderMap, user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
     require_json_content_type(&headers)?;
+    if !CONFIG.mail_enabled() {
+        err!("Mail is not enabled")
+    }
     let user = get_user_or_404(&user_id, &conn).await?;
     if !user.password_hash.is_empty() {
         err_code!("User already accepted invitation", StatusCode::BAD_REQUEST.as_u16());
     }
 
-    if CONFIG.mail_enabled() {
-        mail::send_invite(&user, FAKE_ADMIN_UUID, FAKE_ADMIN_UUID, &CONFIG.invitation_org_name(), None).await
-    } else {
-        Ok(())
-    }
+    mail::send_invite(&user, FAKE_ADMIN_UUID, FAKE_ADMIN_UUID, &CONFIG.invitation_org_name(), None).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1102,15 +1085,18 @@ mod tests {
 
     #[test]
     fn sanitize_admin_redirect_blocks_open_redirects_and_traversal() {
-        assert_eq!(sanitize_admin_redirect(Some("/users/overview")), Some("/users/overview".to_owned()));
-        assert_eq!(sanitize_admin_redirect(Some("/diagnostics")), Some("/diagnostics".to_owned()));
+        assert_eq!(sanitize_admin_redirect(Some("/users/overview")), Some("/users/overview"));
+        assert_eq!(sanitize_admin_redirect(Some("/organizations/overview")), Some("/organizations/overview"));
+        assert_eq!(sanitize_admin_redirect(Some("/diagnostics")), Some("/diagnostics"));
         assert_eq!(sanitize_admin_redirect(None), None);
         assert_eq!(sanitize_admin_redirect(Some("")), None);
         assert_eq!(sanitize_admin_redirect(Some("users/overview")), None);
         assert_eq!(sanitize_admin_redirect(Some("//evil.com")), None);
         assert_eq!(sanitize_admin_redirect(Some("/\\evil.com")), None);
         assert_eq!(sanitize_admin_redirect(Some("/../api/config")), None);
+        assert_eq!(sanitize_admin_redirect(Some("/logout")), None);
         assert_eq!(sanitize_admin_redirect(Some("/users\r\nSet-Cookie: x=1")), None);
+        assert_eq!(sanitize_admin_redirect(Some("/users/über")), None);
         assert_eq!(admin_subpath("/admin/users/overview").strip_prefix('/'), Some("users/overview"));
         assert_eq!(admin_subpath("/users/overview").strip_prefix('/'), Some("users/overview"));
     }
@@ -1199,6 +1185,36 @@ mod tests {
         assert!(!users_html.contains("Resend invite email"));
         let orgs_html = AdminTemplateData::new("admin/organizations", json!([])).render().unwrap();
         assert!(orgs_html.contains("Organizations"));
+        let diag_html = AdminTemplateData::new(
+            "admin/diagnostics",
+            json!({
+                "current_release": "0.1.0",
+                "latest_release": "-",
+                "latest_commit": "abcdef12",
+                "active_web_release": "2026.10.1",
+                "latest_web_release": "2026.10.1",
+                "web_vault_compare": 0,
+                "db_type": "SQLite (Cloudflare D1)",
+                "db_version": "",
+                "host_os": "cloudflare-workers",
+                "host_arch": "wasm32",
+                "r2_configured": false,
+                "mail_transport": "Disabled",
+                "ip_header_exists": false,
+                "ip_header_name": "",
+                "has_http_access": true,
+                "dns_resolved": "140.82.121.3",
+                "enable_websocket": true,
+                "server_time": "2026-01-01 00:00:00 UTC",
+                "ntp_time": "2026-01-01 00:00:00 UTC",
+                "admin_url": "https://vault.example.com/admin/diagnostics",
+                "invalid_feature_flags": "bad-flag",
+            }),
+        )
+        .render()
+        .unwrap();
+        assert!(diag_html.contains("Diagnostics"));
+        assert!(diag_html.contains("bad-flag"));
         let not_found_html = CONFIG.render_template("404", &json!({ "urlpath": "" })).unwrap();
         assert!(not_found_html.contains("return to the web-vault"));
     }

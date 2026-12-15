@@ -81,7 +81,7 @@ impl RequestInfo {
             .is_some_and(|v| v.starts_with("image/"));
         let headers = res.headers_mut();
 
-        // NOTE: When modifying or adding security headers be sure to also update the diagnostic checks in `src/static/scripts/admin_diagnostics.js` in `checkSecurityHeaders`
+        // NOTE: When modifying or adding security headers be sure to also update the diagnostic checks in `src/static/admin/assets/admin.js`
         set(
             headers,
             "Permissions-Policy",

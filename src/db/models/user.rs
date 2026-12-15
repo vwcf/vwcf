@@ -366,32 +366,85 @@ impl User {
     }
 
     pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
-        self.save_query_inner(conn, false)
-    }
-
-    fn save_query_inner<'a>(&mut self, conn: &'a DbConn, only_if_pending: bool) -> ApiResult<Query<'a>> {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
         self.updated_at = Utc::now().naive_utc();
-        let sql = if only_if_pending {
+        Ok(conn
+            .query(
+                "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                    login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                    password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                    security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                    client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                    key_id)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+                ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
+                    last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
+                    email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
+                    password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
+                    totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
+                    excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
+                    client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
+            )
+            .bind(&self.uuid)
+            .bind(self.enabled)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(self.verified_at)
+            .bind(self.last_verifying_at)
+            .bind(self.login_verify_count)
+            .bind(&self.email)
+            .bind(&self.email_new)
+            .bind(&self.email_new_token)
+            .bind(&self.name)
+            .bind(&self.password_hash)
+            .bind(&self.salt)
+            .bind(self.password_iterations)
+            .bind(&self.password_hint)
+            .bind(&self.akey)
+            .bind(&self.private_key)
+            .bind(&self.public_key)
+            .bind(&self._totp_secret)
+            .bind(&self.totp_recover)
+            .bind(&self.security_stamp)
+            .bind(&self.stamp_exception)
+            .bind(&self.equivalent_domains)
+            .bind(&self.excluded_globals)
+            .bind(self.client_kdf_type)
+            .bind(self.client_kdf_iter)
+            .bind(self.client_kdf_memory)
+            .bind(self.client_kdf_parallelism)
+            .bind(&self.api_key)
+            .bind(&self.avatar_color)
+            .bind(&self.external_id)
+            .bind(&self.key_id))
+    }
+
+    /// Inserts a brand-new user row without overwriting an existing account on `email` conflict,
+    /// returning `uuid` only if inserted. When `require_invitation` is true, also requires a
+    /// matching row in `invitations` in the same SQL statement so registration and invite
+    /// consumption are atomic when batched.
+    pub fn insert_new_query<'a>(&mut self, conn: &'a DbConn, require_invitation: bool) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+        let sql = if require_invitation {
             "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
                 login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
                 password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
                 security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
                 client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
                 key_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
-                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
-                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
-                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
-                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
-                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
-                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32
-            WHERE length(users.password_hash) = 0"
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
+            WHERE EXISTS (SELECT 1 FROM invitations WHERE email = ?8)
+            ON CONFLICT (email) DO NOTHING
+            RETURNING uuid"
         } else {
             "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
                 login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
@@ -401,13 +454,8 @@ impl User {
                 key_id)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
                 ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
-                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
-                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
-                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
-                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
-                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
-                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32"
+            ON CONFLICT (email) DO NOTHING
+            RETURNING uuid"
         };
 
         Ok(conn
@@ -446,15 +494,65 @@ impl User {
             .bind(&self.key_id))
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.save_query(conn)?.execute().await.map_res("Error saving user")
+    /// Finalizes an existing pending (invited) user row only while it still exists and has an empty
+    /// `password_hash`, preventing both concurrent double-registration and resurrecting a revoked
+    /// invitation.
+    pub fn finalize_pending_query<'a>(&mut self, conn: &'a DbConn, require_invitation: bool) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+        let sql = if require_invitation {
+            "UPDATE users
+            SET updated_at = ?2, verified_at = ?3, last_verifying_at = ?4, name = ?5, password_hash = ?6,
+                salt = ?7, password_iterations = ?8, password_hint = ?9, akey = ?10, private_key = ?11,
+                public_key = ?12, security_stamp = ?13, stamp_exception = ?14, client_kdf_type = ?15,
+                client_kdf_iter = ?16, client_kdf_memory = ?17, client_kdf_parallelism = ?18
+            WHERE uuid = ?1
+              AND length(password_hash) = 0
+              AND EXISTS (SELECT 1 FROM invitations WHERE email = ?19)
+            RETURNING uuid"
+        } else {
+            "UPDATE users
+            SET updated_at = ?2, verified_at = ?3, last_verifying_at = ?4, name = ?5, password_hash = ?6,
+                salt = ?7, password_iterations = ?8, password_hint = ?9, akey = ?10, private_key = ?11,
+                public_key = ?12, security_stamp = ?13, stamp_exception = ?14, client_kdf_type = ?15,
+                client_kdf_iter = ?16, client_kdf_memory = ?17, client_kdf_parallelism = ?18
+            WHERE uuid = ?1
+              AND length(password_hash) = 0
+            RETURNING uuid"
+        };
+
+        let q = conn
+            .query(sql)
+            .bind(&self.uuid)
+            .bind(self.updated_at)
+            .bind(self.verified_at)
+            .bind(self.last_verifying_at)
+            .bind(&self.name)
+            .bind(&self.password_hash)
+            .bind(&self.salt)
+            .bind(self.password_iterations)
+            .bind(&self.password_hint)
+            .bind(&self.akey)
+            .bind(&self.private_key)
+            .bind(&self.public_key)
+            .bind(&self.security_stamp)
+            .bind(&self.stamp_exception)
+            .bind(self.client_kdf_type)
+            .bind(self.client_kdf_iter)
+            .bind(self.client_kdf_memory)
+            .bind(self.client_kdf_parallelism);
+        Ok(if require_invitation {
+            q.bind(&self.email)
+        } else {
+            q
+        })
     }
 
-    /// Saves a newly registering user, refusing to overwrite an existing user that already has a
-    /// `password_hash` (so concurrent registration attempts on a pending invite cannot race).
-    pub async fn save_if_pending(&mut self, conn: &DbConn) -> ApiResult<bool> {
-        let changed = self.save_query_inner(conn, true)?.execute().await?;
-        Ok(changed > 0)
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        self.save_query(conn)?.execute().await.map_res("Error saving user")
     }
 
     /// Builds the queries that delete the user and all owned rows in foreign-key-safe order.
@@ -784,7 +882,12 @@ impl Invitation {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("Invitation email {} is not a valid email address", self.email.escape_debug()))
         }
-        Ok(conn.query("INSERT OR IGNORE INTO invitations (email) VALUES (?)").bind(&self.email))
+        Ok(conn
+            .query(
+                "INSERT OR IGNORE INTO invitations (email)
+                SELECT ?1 WHERE EXISTS (SELECT 1 FROM users WHERE email = ?1 AND length(password_hash) = 0)",
+            )
+            .bind(&self.email))
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -792,15 +895,8 @@ impl Invitation {
         conn.query("SELECT * FROM invitations WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
     }
 
-    /// Atomically deletes the invitation row for `mail` and returns `true` only if a row was
-    /// actually removed (so concurrent callers cannot both claim the same invitation).
-    pub async fn take(mail: &str, conn: &DbConn) -> bool {
-        let lower_mail = mail.to_lowercase();
-        conn.query("DELETE FROM invitations WHERE email = ?")
-            .bind(lower_mail)
-            .execute()
-            .await
-            .is_ok_and(|changes| changes > 0)
+    pub fn delete_query<'a>(mail: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query("DELETE FROM invitations WHERE email = ?").bind(mail.to_lowercase())
     }
 }
 

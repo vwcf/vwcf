@@ -4645,7 +4645,8 @@ async function verifyEmailSmtp() {
     headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
     body: new URLSearchParams({ token: ADMIN_TOKEN }),
   });
-  assert.equal(adminLoginRes.status, 200);
+  assert.equal(adminLoginRes.status, 303);
+  assert.equal(adminLoginRes.headers.get('location'), '/admin');
   const adminCookie = adminLoginRes.headers.get('set-cookie')?.split(';')[0];
   assert.ok(adminCookie?.startsWith('VW_ADMIN='), `missing VW_ADMIN cookie: ${adminCookie}`);
 
@@ -4692,7 +4693,16 @@ async function verifyEmailSmtp() {
   assert.equal(messages.length, 1);
   assert.equal(messages[0].envelopeTo, invitedMail);
 
-  // Complete registration using the emailed orgInviteToken
+  // Complete registration using the Bitwarden Web Vault accept-organization flow
+  const orgId = inviteParams.get('organizationId');
+  const orgUserId = inviteParams.get('organizationUserId');
+  const invToken = inviteParams.get('token');
+  const policiesRes = await api(
+    `/api/organizations/${orgId}/policies/token?token=${encodeURIComponent(invToken)}&email=${encodeURIComponent(invitedMail)}&organizationUserId=${encodeURIComponent(orgUserId)}`,
+  );
+  assert.equal(policiesRes.object, 'list');
+  assert.deepEqual(policiesRes.data, []);
+
   const invPass = `Password-${randomUUID()}`;
   const invMasterKey = pbkdf2Sync(invPass, invitedMail, KDF_ITERATIONS, 32, 'sha256');
   const invHash = pbkdf2Sync(invMasterKey, invPass, 1, 32, 'sha256').toString('base64');
@@ -4705,9 +4715,28 @@ async function verifyEmailSmtp() {
       userSymmetricKey: invProtectedKey,
       kdf: 0,
       kdfIterations: KDF_ITERATIONS,
-      organizationUserId: inviteParams.get('organizationUserId'),
-      orgInviteToken: inviteParams.get('token'),
+      organizationUserId: orgUserId,
+      orgInviteToken: invToken,
     },
+  });
+
+  // Web Vault logs in and calls POST /api/organizations/{orgId}/users/{orgUserId}/accept
+  const invLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: invitedMail,
+      password: invHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'smtp-invite-e2e',
+    },
+  });
+  await api(`/api/organizations/${orgId}/users/${orgUserId}/accept`, {
+    method: 'POST',
+    token: invLogin.access_token,
+    json: { token: invToken },
   });
 
   // Resending after acceptance fails with 400
@@ -4716,6 +4745,47 @@ async function verifyEmailSmtp() {
     headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
   });
   assert.equal(resendAfter.status, 400);
+
+  // Revoking (deleting) a pending email invite invalidates its token even when SIGNUPS_ALLOWED=true
+  await smtpMockApi('/__mock/reset', 'POST');
+  const revokedMail = `smtp-revoked-${randomUUID()}@example.com`;
+  const revokedInviteRes = await fetch(`${BASE_URL}/admin/invite`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: JSON.stringify({ email: revokedMail }),
+  });
+  assert.equal(revokedInviteRes.status, 200);
+  const revokedUser = await revokedInviteRes.json();
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const revokedLink = messages[0].text.match(/#\/accept-organization\/?\?([^\s]+)/);
+  assert.ok(revokedLink);
+  const revokedParams = new URLSearchParams(revokedLink[1]);
+
+  const delRevokedRes = await fetch(`${BASE_URL}/admin/users/${revokedUser.id}/delete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: '{}',
+  });
+  assert.equal(delRevokedRes.status, 200);
+
+  const revokedPolicies = await apiRaw(
+    `/api/organizations/${revokedParams.get('organizationId')}/policies/token?token=${encodeURIComponent(revokedParams.get('token'))}&email=${encodeURIComponent(revokedMail)}&organizationUserId=${encodeURIComponent(revokedParams.get('organizationUserId'))}`,
+  );
+  assert.equal(revokedPolicies.status, 400);
+
+  const revokedFinish = await apiRaw('/identity/accounts/register/finish', {
+    json: {
+      email: revokedMail,
+      masterPasswordHash: invHash,
+      userSymmetricKey: invProtectedKey,
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+      organizationUserId: revokedParams.get('organizationUserId'),
+      orgInviteToken: revokedParams.get('token'),
+    },
+  });
+  assert.equal(revokedFinish.status, 400);
 }
 
 async function verifyAdminPage() {
@@ -4744,15 +4814,15 @@ async function verifyAdminPage() {
   assert.equal(badLogin.status, 401);
   assert.equal(badLogin.headers.get('set-cookie'), null);
 
-  // Open-redirect attempt in redirect field is ignored
+  // Open-redirect attempt in redirect field is ignored and falls back to PRG redirect to /admin
   const evilRedirect = await fetch(`${BASE_URL}/admin`, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
     body: new URLSearchParams({ token: ADMIN_TOKEN, redirect: '//evil.example.com' }),
   });
-  assert.equal(evilRedirect.status, 200);
-  assert.equal(evilRedirect.headers.get('location'), null);
+  assert.equal(evilRedirect.status, 303);
+  assert.equal(evilRedirect.headers.get('location'), '/admin');
 
   // Valid login with safe redirect returns 303 to /admin/users/overview and sets hardened cookie
   const okLogin = await fetch(`${BASE_URL}/admin`, {
@@ -4820,9 +4890,11 @@ async function verifyAdminPage() {
   assert.equal(invitedUser.email, invitedEmail);
   assert.equal(invitedUser._status, 1);
 
-  // Duplicate invite returns 409 Conflict
+  // Duplicate invite returns 409 Conflict; resend returns 400 when mail is disabled
   const dupInvite = await adminFetch('/admin/invite', { method: 'POST', json: { email: invitedEmail } });
   assert.equal(dupInvite.status, 409);
+  const noMailResend = await adminFetch(`/admin/users/${invitedUser.id}/invite/resend`, { method: 'POST', json: {} });
+  assert.equal(noMailResend.status, 400);
 
   // Invited user finishes signup
   const expandKey = (mk, info) => createHmac('sha256', mk).update(`${info}\x01`).digest();
