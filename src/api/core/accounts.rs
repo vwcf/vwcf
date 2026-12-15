@@ -1105,12 +1105,6 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
 
     if CONFIG.mail_enabled() {
         mail::send_change_email(&new_email, &token).await?;
-    } else {
-        debug!(
-            "Email change request for user ({}) to email ({}) with token ({token})",
-            user.uuid,
-            new_email.escape_debug()
-        );
     }
 
     User::set_email_change_pending(&user.uuid, &new_email, &token, &conn).await

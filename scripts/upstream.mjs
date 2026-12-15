@@ -111,7 +111,10 @@ async function pinWebVault(current) {
   const base = `https://github.com/${WEB_VAULT_REPO}/releases/download/${version}`;
   const archive = `vwcf_web_${version}.tar.gz`;
   const sums = (await download(`${base}/sha256sums.txt`)).toString('utf8');
-  const listed = sums.match(new RegExp(`^([0-9a-f]{64})\\s+\\*?${archive.replace(/\./g, '\\.')}$`, 'm'))?.[1];
+  const listed = sums
+    .split(/\r?\n/)
+    .map((line) => line.match(/^([0-9a-f]{64})\s+\*?(.+)$/))
+    .find((match) => match?.[2] === archive)?.[1];
   if (!listed) throw new Error(`${archive} is missing from sha256sums.txt`);
   if (current?.version === version && current?.sha256 === listed) return current;
 
