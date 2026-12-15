@@ -4790,7 +4790,7 @@ async function verifyAdminPage() {
   assert.ok(settingsHtml.includes('id="smtpTest"'));
   assert.ok(!settingsHtml.includes(ADMIN_TOKEN), 'raw ADMIN_TOKEN must never be rendered in HTML');
 
-  for (const asset of ['/vw_static/admin.js', '/vw_static/admin.css', '/vw_static/bootstrap.css', '/vw_static/datatables.js']) {
+  for (const asset of ['/vw_static/admin.js', '/vw_static/admin.css', '/vw_static/inter.woff2']) {
     const assetRes = await fetch(`${BASE_URL}${asset}`, { headers: { connection: 'close' } });
     assert.equal(assetRes.status, 200, `expected 200 for ${asset}`);
   }

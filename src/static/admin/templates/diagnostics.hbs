@@ -1,0 +1,159 @@
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Diagnostics</h1>
+    <p class="page-subtitle">Runtime versions, Cloudflare bindings, and live connectivity checks.</p>
+  </div>
+</div>
+
+<div class="diag-grid">
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Runtime &amp; Bindings</h2>
+    </div>
+    <dl class="kv-list">
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>vwcf version</span>
+          <span id="server-ver-badge" class="badge badge-gray">{{#if (eq page_data.latest_release "-")}}Local{{else}}Checking{{/if}}</span>
+        </dt>
+        <dd class="kv-val mono">v{{page_data.current_release}} <span class="meta-sub">(latest: {{page_data.latest_release}})</span></dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>Web Vault</span>
+          <span id="web-ver-badge" class="badge badge-gray">{{#if (eq page_data.latest_web_release "-")}}Pinned{{else}}Checking{{/if}}</span>
+        </dt>
+        <dd class="kv-val mono">{{page_data.active_web_release}} <span class="meta-sub">(latest: {{page_data.latest_web_release}})</span></dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">Database</dt>
+        <dd class="kv-val">{{page_data.db_type}} <span class="meta-sub mono">{{page_data.db_version}}</span></dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">Runtime</dt>
+        <dd class="kv-val mono">{{page_data.host_os}} / {{page_data.host_arch}}</dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">R2 Storage</dt>
+        <dd class="kv-val">
+          {{#if page_data.r2_configured}}
+            <span class="badge badge-success">Bound</span>
+          {{else}}
+            <span class="badge badge-gray">Not configured</span>
+          {{/if}}
+        </dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">Outbound Email</dt>
+        <dd class="kv-val">{{page_data.mail_transport}}</dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">IP Header</dt>
+        <dd class="kv-val mono">
+          {{#if page_data.ip_header_exists}}
+            {{page_data.ip_header_name}}
+          {{else}}
+            <span class="meta-sub">None (local dev)</span>
+          {{/if}}
+        </dd>
+      </div>
+    </dl>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Live Health Checks</h2>
+    </div>
+    <dl class="kv-list">
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>Internet access</span>
+          {{#if page_data.has_http_access}}
+            <span class="badge badge-success">Ok</span>
+          {{else}}
+            <span class="badge badge-warning">Offline</span>
+          {{/if}}
+        </dt>
+        <dd class="kv-val">{{#if page_data.has_http_access}}Reachable{{else}}Unavailable{{/if}}</dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>DNS (github.com)</span>
+          <span id="dns-badge" class="badge badge-gray">Checking</span>
+        </dt>
+        <dd class="kv-val mono" id="dns-resolved">{{page_data.dns_resolved}}</dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>WebSockets</span>
+          {{#if page_data.enable_websocket}}
+            <span id="ws-badge" class="badge badge-gray">Checking</span>
+          {{else}}
+            <span class="badge badge-gray">Disabled</span>
+          {{/if}}
+        </dt>
+        <dd class="kv-val">{{#if page_data.enable_websocket}}Enabled{{else}}Disabled{{/if}}</dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>Clock sync (UTC)</span>
+          <span id="clock-badge" class="badge badge-gray">Checking</span>
+        </dt>
+        <dd class="kv-val kv-stack mono">
+          <span>Server: {{page_data.server_time}}</span>
+          <span>Browser: <span id="time-browser-string">...</span></span>
+          <span>NTP: {{page_data.ntp_time}}</span>
+        </dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>Domain &amp; HTTPS</span>
+          <span id="domain-badge" class="badge badge-gray">Checking</span>
+          <span id="https-badge" class="badge badge-gray">Checking</span>
+        </dt>
+        <dd class="kv-val kv-stack mono">
+          <span>{{page_data.admin_url}}</span>
+          <span class="meta-sub" id="domain-browser-string"></span>
+        </dd>
+      </div>
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>HTTP &amp; Security Headers</span>
+          <span id="http-badge" class="badge badge-gray">Checking</span>
+        </dt>
+        <dd class="kv-val meta-sub" id="http-response-errors">Running checks...</dd>
+      </div>
+      {{#if page_data.invalid_feature_flags}}
+      <div class="kv-row">
+        <dt class="kv-key">
+          <span>Invalid Feature Flags</span>
+          <span class="badge badge-warning">Warning</span>
+        </dt>
+        <dd class="kv-val mono">{{page_data.invalid_feature_flags}}</dd>
+      </div>
+      {{/if}}
+    </dl>
+  </section>
+</div>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Support Information</h2>
+      <p class="card-desc">
+        Generate a sanitized diagnostics block for bug reports on
+        <a href="https://github.com/vwcf/vwcf/issues" target="_blank" rel="noreferrer noopener">vwcf/vwcf</a>.
+        Secrets and sensitive settings are masked automatically — still review before sharing.
+      </p>
+    </div>
+    <div class="page-actions">
+      <button type="button" id="copy-support" class="btn btn-secondary btn-sm hidden">Copy to clipboard</button>
+      <button type="button" id="gen-support" class="btn btn-primary btn-sm">Generate support info</button>
+    </div>
+  </div>
+  <div class="card-body">
+    <pre id="support-string" class="support-pre hidden"></pre>
+  </div>
+</section>
+
+<script type="application/json" id="diagnostics_json">{{to_json page_data}}</script>

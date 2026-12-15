@@ -1,0 +1,113 @@
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Settings</h1>
+    <p class="page-subtitle">Active Cloudflare Worker configuration and outbound email testing.</p>
+  </div>
+</div>
+
+{{!-- Hidden state inputs used by admin_settings checkAdminToken notice --}}
+<input type="hidden" id="input_admin_token" value="{{page_data.admin_token_masked}}" />
+<input type="checkbox" id="input_disable_admin_token" class="hidden" {{#if page_data.disable_admin_token}}checked{{/if}} />
+
+<div id="admin_token_warning" class="callout callout-warning hidden" role="status">
+  <div>
+    <strong>Plaintext <code>ADMIN_TOKEN</code> detected.</strong>
+    A high-entropy random token stored via <code>wrangler secret put ADMIN_TOKEN</code> works well on the Workers Free plan.
+    If you are on Workers Paid, you can optionally replace it with an Argon2id PHC hash.
+  </div>
+  <button type="button" class="callout-close" aria-label="Dismiss for 30 days">×</button>
+</div>
+
+<div class="callout">
+  <div>
+    <strong>Managed by Cloudflare Workers.</strong>
+    Settings are read-only here — update them via <strong>Workers &amp; Pages → vwcf → Settings → Variables and Secrets</strong> or <code>wrangler.jsonc</code>. Secret values are masked.
+  </div>
+</div>
+
+<section class="card">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Test Outbound Email</h2>
+      <p class="card-desc">
+        {{#if page_data.mail_enabled}}
+          Active transport: <strong>{{page_data.mail_transport}}</strong>. Send a test message to verify delivery.
+        {{else}}
+          Email sending is currently disabled. Configure <code>SMTP_HOST</code> + <code>SMTP_FROM</code> or bind Cloudflare Email Service (<code>EMAIL</code>).
+        {{/if}}
+      </p>
+    </div>
+    {{#if page_data.mail_enabled}}
+      <span class="badge badge-success">Enabled</span>
+    {{else}}
+      <span class="badge badge-gray">Disabled</span>
+    {{/if}}
+  </div>
+  <div class="card-body">
+    <div class="inline-form">
+      <input id="smtp-test-email" class="input" type="email" placeholder="recipient@example.com" spellcheck="false" {{#unless page_data.mail_enabled}}disabled{{/unless}} />
+      <button type="button" class="btn btn-primary btn-sm" id="smtpTest" {{#unless page_data.mail_enabled}}disabled{{/unless}}>
+        Send test email
+      </button>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="toolbar">
+    <div class="search-box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input id="config-search" class="input" type="search" placeholder="Filter settings by name or variable..." aria-label="Filter settings" />
+    </div>
+    <span class="meta-sub">Read-only snapshot</span>
+  </div>
+</section>
+
+<div class="config-group-list">
+  {{#each page_data.config}}
+  <section class="card" data-config-group>
+    <div class="card-header">
+      <h2 class="card-title">{{groupdoc}}</h2>
+    </div>
+    <div>
+      {{#each elements}}
+      <div class="config-row" data-config-row="{{doc.name}} {{env_name}} {{doc.description}}">
+        <div>
+          <div class="config-name">
+            <span>{{doc.name}}</span>
+            <span class="config-env">{{env_name}}</span>
+          </div>
+          <div class="config-desc">{{doc.description}}</div>
+        </div>
+        <div class="config-val">
+          {{#case type "checkbox"}}
+            {{#if value}}
+              <span class="badge badge-success">Enabled</span>
+            {{else}}
+              <span class="badge badge-gray">Disabled</span>
+            {{/if}}
+          {{/case}}
+          {{#case type "password"}}
+            {{#if value}}
+              <span class="badge badge-brand">Configured (masked)</span>
+            {{else}}
+              <span class="config-val-empty">Not set</span>
+            {{/if}}
+          {{/case}}
+          {{#case type "text" "number"}}
+            {{#if has_value}}
+              <span class="config-val-text">{{value}}</span>
+            {{else}}
+              <span class="config-val-empty">Not set</span>
+            {{/if}}
+          {{/case}}
+        </div>
+      </div>
+      {{/each}}
+    </div>
+  </section>
+  {{/each}}
+</div>

@@ -494,10 +494,17 @@ impl Config {
                     ty: &'static str,
                     value: serde_json::Value,
                     default: serde_json::Value| {
+            let has_value = match &value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(s) => !s.is_empty(),
+                _ => true,
+            };
             json!({
                 "editable": false,
                 "name": name,
+                "env_name": name.to_uppercase(),
                 "value": value,
+                "has_value": has_value,
                 "default": default,
                 "type": ty,
                 "doc": { "name": label, "description": description },
@@ -509,7 +516,7 @@ impl Config {
             {
                 "group": "general",
                 "grouptoggle": "",
-                "groupdoc": "",
+                "groupdoc": "General & Signups",
                 "elements": [
                     elem("domain", "Domain URL", "The URL used to access the server, including 'https://'.", "text", json!(items.domain), json!(def.domain)),
                     elem("admin_token", "Admin token", "Token for accessing the admin panel (masked).", "password", masked_admin_token, serde_json::Value::Null),
@@ -524,25 +531,21 @@ impl Config {
                     elem("email_change_allowed", "Allow email change", "Controls whether users can change their email.", "checkbox", json!(items.email_change_allowed), json!(def.email_change_allowed)),
                     elem("password_hints_allowed", "Allow password hints", "Controls whether users can set password hints.", "checkbox", json!(items.password_hints_allowed), json!(def.password_hints_allowed)),
                     elem("show_password_hint", "Show password hints without email", "Return hints directly in API response when email is disabled.", "checkbox", json!(items.show_password_hint), json!(def.show_password_hint)),
-                    elem("sends_allowed", "Allow Sends", "Controls whether users can create Bitwarden Sends.", "checkbox", json!(items.sends_allowed), json!(def.sends_allowed)),
-                    elem("user_attachment_limit", "Per-user attachment limit (KB)", "Max KB of attachments per user.", "number", json!(items.user_attachment_limit), json!(def.user_attachment_limit)),
-                    elem("user_send_limit", "Per-user Send limit (KB)", "Max KB of file Sends per user.", "number", json!(items.user_send_limit), json!(def.user_send_limit)),
                     elem("password_iterations", "Password iterations", "Server-side PBKDF2 password hash iterations.", "number", json!(items.password_iterations), json!(def.password_iterations)),
+                ]
+            },
+            {
+                "group": "two_factor",
+                "grouptoggle": "",
+                "groupdoc": "Two-Step Login (2FA)",
+                "elements": [
                     elem("disable_2fa_remember", "Disable 2FA remember", "Disables remembering 2FA on devices.", "checkbox", json!(items.disable_2fa_remember), json!(def.disable_2fa_remember)),
                     elem("two_factor_remember_days", "2FA remember duration (days)", "Days a remembered 2FA device stays valid.", "number", json!(items.two_factor_remember_days), json!(def.two_factor_remember_days)),
                     elem("authenticator_disable_time_drift", "Disable TOTP time drift", "Only allow current 30-second TOTP step.", "checkbox", json!(items.authenticator_disable_time_drift), json!(def.authenticator_disable_time_drift)),
-                    elem("enable_websocket", "Enable WebSocket notifications", "Enable live sync over WebSockets.", "checkbox", json!(items.enable_websocket), json!(def.enable_websocket)),
-                    elem("push_enabled", "Enable push notifications", "Enable mobile push notifications via Bitwarden push relay.", "checkbox", json!(items.push_enabled), json!(def.push_enabled)),
-                    elem("push_relay_uri", "Push relay URI", "Bitwarden push relay base URL.", "text", json!(items.push_relay_uri), json!(def.push_relay_uri)),
-                    elem("push_identity_uri", "Push identity URI", "Bitwarden identity server URL for push relay.", "text", json!(items.push_identity_uri), json!(def.push_identity_uri)),
-                    elem("push_installation_id", "Push installation ID", "Bitwarden push relay installation ID.", "text", json!(items.push_installation_id), json!(def.push_installation_id)),
-                    elem("push_installation_key", "Push installation key", "Bitwarden push relay installation key (masked).", "password", mask_secret_str(&items.push_installation_key), json!("")),
-                    elem("icon_service", "Icon service", "Website icon redirect service.", "text", json!(items.icon_service), json!(def.icon_service)),
-                    elem("icon_redirect_code", "Icon redirect code", "HTTP status code for icon redirects.", "number", json!(items.icon_redirect_code), json!(def.icon_redirect_code)),
-                    elem("client_suppress_onboarding", "Suppress client onboarding", "Hide onboarding dialogs and upsells in clients.", "checkbox", json!(items.client_suppress_onboarding), json!(def.client_suppress_onboarding)),
-                    elem("fill_assist_rules_url", "Fill Assist Rules URL", "HTTPS URL for Fill Assist rules feed.", "text", json!(items.fill_assist_rules_url), json!(def.fill_assist_rules_url)),
-                    elem("experimental_client_feature_flags", "Experimental client feature flags", "Comma-separated feature flags enabled on clients.", "text", json!(items.experimental_client_feature_flags), json!(def.experimental_client_feature_flags)),
-                    elem("increase_note_size_limit", "Increase note size limit", "Allow secure notes up to 100,000 characters.", "checkbox", json!(items.increase_note_size_limit), json!(def.increase_note_size_limit)),
+                    elem("_enable_email_2fa", "Enable email 2FA", "Enable email two-step login.", "checkbox", json!(items.enable_email_2fa), json!(false)),
+                    elem("email_token_size", "Email token size", "Digits in email 2FA and protected-action codes.", "number", json!(items.email_token_size), json!(def.email_token_size)),
+                    elem("email_expiration_time", "Email token expiration (seconds)", "Lifetime of email OTP codes.", "number", json!(items.email_expiration_time), json!(def.email_expiration_time)),
+                    elem("email_attempts_limit", "Email token attempts limit", "Max failed attempts for email OTP codes.", "number", json!(items.email_attempts_limit), json!(def.email_attempts_limit)),
                     elem("_enable_yubico", "Enable Yubico OTP", "Enable YubiKey OTP 2FA when credentials are set.", "checkbox", json!(items._enable_yubico), json!(def._enable_yubico)),
                     elem("yubico_client_id", "Yubico Client ID", "Yubico Cloud API client ID.", "text", json!(items.yubico_client_id), serde_json::Value::Null),
                     elem("yubico_secret_key", "Yubico Secret Key", "Yubico Cloud API secret key (masked).", "password", mask_secret(&items.yubico_secret_key), serde_json::Value::Null),
@@ -554,10 +557,9 @@ impl Config {
                 ]
             },
             {
-                // Keep a non-empty `groupdoc` on the `smtp` group so `admin/settings.hbs` renders the Test SMTP card.
                 "group": "smtp",
                 "grouptoggle": "",
-                "groupdoc": "SMTP / Email Settings",
+                "groupdoc": "Email / SMTP",
                 "elements": [
                     elem("_enable_smtp", "Enable mail", "Master toggle for outbound email.", "checkbox", json!(items._enable_smtp), json!(def._enable_smtp)),
                     elem("smtp_host", "SMTP host", "SMTP server hostname (leave unset to use Cloudflare EMAIL binding).", "text", json!(items.smtp_host), serde_json::Value::Null),
@@ -571,10 +573,44 @@ impl Config {
                     elem("smtp_timeout", "SMTP timeout (seconds)", "SMTP socket timeout in seconds.", "number", json!(items.smtp_timeout), json!(def.smtp_timeout)),
                     elem("helo_name", "EHLO domain name", "Domain sent in SMTP EHLO.", "text", json!(items.helo_name), serde_json::Value::Null),
                     elem("smtp_embed_images", "Embed images in emails", "Embed header/footer logos as inline CID attachments.", "checkbox", json!(items.smtp_embed_images), json!(def.smtp_embed_images)),
-                    elem("_enable_email_2fa", "Enable email 2FA", "Enable email two-step login.", "checkbox", json!(items.enable_email_2fa), json!(false)),
-                    elem("email_token_size", "Email token size", "Digits in email 2FA and protected-action codes.", "number", json!(items.email_token_size), json!(def.email_token_size)),
-                    elem("email_expiration_time", "Email token expiration (seconds)", "Lifetime of email OTP codes.", "number", json!(items.email_expiration_time), json!(def.email_expiration_time)),
-                    elem("email_attempts_limit", "Email token attempts limit", "Max failed attempts for email OTP codes.", "number", json!(items.email_attempts_limit), json!(def.email_attempts_limit)),
+                    elem("require_device_email", "Require new device emails", "Fail logins from new devices if notification email fails.", "checkbox", json!(items.require_device_email), json!(def.require_device_email)),
+                    elem("incomplete_2fa_time_limit", "Incomplete 2FA delay (minutes)", "Minutes before abandoned 2FA login triggers an alert email.", "number", json!(items.incomplete_2fa_time_limit), json!(def.incomplete_2fa_time_limit)),
+                ]
+            },
+            {
+                "group": "sync_push",
+                "grouptoggle": "",
+                "groupdoc": "Live Sync & Mobile Push",
+                "elements": [
+                    elem("enable_websocket", "Enable WebSocket notifications", "Enable live sync over WebSockets.", "checkbox", json!(items.enable_websocket), json!(def.enable_websocket)),
+                    elem("push_enabled", "Enable push notifications", "Enable mobile push notifications via Bitwarden push relay.", "checkbox", json!(items.push_enabled), json!(def.push_enabled)),
+                    elem("push_relay_uri", "Push relay URI", "Bitwarden push relay base URL.", "text", json!(items.push_relay_uri), json!(def.push_relay_uri)),
+                    elem("push_identity_uri", "Push identity URI", "Bitwarden identity server URL for push relay.", "text", json!(items.push_identity_uri), json!(def.push_identity_uri)),
+                    elem("push_installation_id", "Push installation ID", "Bitwarden push relay installation ID.", "text", json!(items.push_installation_id), json!(def.push_installation_id)),
+                    elem("push_installation_key", "Push installation key", "Bitwarden push relay installation key (masked).", "password", mask_secret_str(&items.push_installation_key), json!("")),
+                ]
+            },
+            {
+                "group": "storage",
+                "grouptoggle": "",
+                "groupdoc": "Storage & Limits",
+                "elements": [
+                    elem("sends_allowed", "Allow Sends", "Controls whether users can create Bitwarden Sends.", "checkbox", json!(items.sends_allowed), json!(def.sends_allowed)),
+                    elem("user_attachment_limit", "Per-user attachment limit (KB)", "Max KB of attachments per user (0 disables).", "number", json!(items.user_attachment_limit), json!(def.user_attachment_limit)),
+                    elem("user_send_limit", "Per-user Send limit (KB)", "Max KB of file Sends per user (0 disables).", "number", json!(items.user_send_limit), json!(def.user_send_limit)),
+                    elem("increase_note_size_limit", "Increase note size limit", "Allow secure notes up to 100,000 characters.", "checkbox", json!(items.increase_note_size_limit), json!(def.increase_note_size_limit)),
+                ]
+            },
+            {
+                "group": "client",
+                "grouptoggle": "",
+                "groupdoc": "Clients & Website Icons",
+                "elements": [
+                    elem("icon_service", "Icon service", "Website icon redirect service.", "text", json!(items.icon_service), json!(def.icon_service)),
+                    elem("icon_redirect_code", "Icon redirect code", "HTTP status code for icon redirects.", "number", json!(items.icon_redirect_code), json!(def.icon_redirect_code)),
+                    elem("client_suppress_onboarding", "Suppress client onboarding", "Hide onboarding dialogs and upsells in clients.", "checkbox", json!(items.client_suppress_onboarding), json!(def.client_suppress_onboarding)),
+                    elem("fill_assist_rules_url", "Fill Assist Rules URL", "HTTPS URL for Fill Assist rules feed.", "text", json!(items.fill_assist_rules_url), json!(def.fill_assist_rules_url)),
+                    elem("experimental_client_feature_flags", "Experimental client feature flags", "Comma-separated feature flags enabled on clients.", "text", json!(items.experimental_client_feature_flags), json!(def.experimental_client_feature_flags)),
                 ]
             }
         ])
@@ -1102,14 +1138,20 @@ fn load_templates() -> Handlebars<'static> {
     reg!("email/welcome_must_verify", ".html");
     reg!("email/welcome", ".html");
 
-    reg!("admin/base");
-    reg!("admin/login");
-    reg!("admin/settings");
-    reg!("admin/users");
-    reg!("admin/organizations");
-    reg!("admin/diagnostics");
+    macro_rules! reg_admin {
+        ($name:expr, $file:expr) => {{
+            let template = include_str!(concat!("static/admin/templates/", $file));
+            hb.register_template_string($name, template).expect("Valid vwcf admin template");
+        }};
+    }
 
-    reg!("404");
+    reg_admin!("admin/base", "base.hbs");
+    reg_admin!("admin/login", "login.hbs");
+    reg_admin!("admin/settings", "settings.hbs");
+    reg_admin!("admin/users", "users.hbs");
+    reg_admin!("admin/organizations", "organizations.hbs");
+    reg_admin!("admin/diagnostics", "diagnostics.hbs");
+    reg_admin!("404", "404.hbs");
 
     hb
 }

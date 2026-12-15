@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex,nofollow" />
+  <link rel="icon" type="image/png" href="{{urlpath}}/vw_static/vaultwarden-favicon.png" />
+  <title>vwcf Admin Console</title>
+  <link rel="stylesheet" href="{{urlpath}}/vw_static/admin.css" />
+  <script src="{{urlpath}}/vw_static/admin.js" defer></script>
+</head>
+<body>
+{{#if logged_in}}
+  <div class="shell">
+    <aside id="sidebar" class="sidebar" aria-label="Admin navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-brand" href="{{urlpath}}/admin/users/overview">
+          <img src="{{urlpath}}/images/logo-white.svg" alt="vwcf" />
+          <span class="sidebar-pill">Admin</span>
+        </a>
+      </div>
+
+      <nav class="sidebar-nav">
+        <span class="sidebar-section">Console</span>
+        <a class="nav-link" href="{{urlpath}}/admin/users/overview" data-nav-match="{{urlpath}}/admin/users/overview">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          Users
+        </a>
+        <a class="nav-link" href="{{urlpath}}/admin" data-nav-match="{{urlpath}}/admin">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+          </svg>
+          Settings
+        </a>
+        <a class="nav-link" href="{{urlpath}}/admin/diagnostics" data-nav-match="{{urlpath}}/admin/diagnostics">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+          </svg>
+          Diagnostics
+        </a>
+
+        <span class="sidebar-section">Shortcuts</span>
+        <a class="nav-link" href="{{urlpath}}/" target="_blank" rel="noreferrer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          Open Web Vault
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="theme-segmented" role="group" aria-label="Color theme">
+          <button type="button" class="theme-btn" data-theme-set="light" aria-pressed="false">Light</button>
+          <button type="button" class="theme-btn" data-theme-set="dark" aria-pressed="false">Dark</button>
+          <button type="button" class="theme-btn" data-theme-set="auto" aria-pressed="true">Auto</button>
+        </div>
+        <a class="nav-link" href="{{urlpath}}/admin/logout">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+          Log out
+        </a>
+      </div>
+    </aside>
+
+    <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+    <div class="main-col">
+      <header class="mobile-bar">
+        <a class="sidebar-brand" href="{{urlpath}}/admin/users/overview">
+          <img src="{{urlpath}}/images/logo-white.svg" alt="vwcf" />
+          <span class="sidebar-pill">Admin</span>
+        </a>
+        <button id="mobile-menu-toggle" type="button" class="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6" />
+            <line x1="3" y1="12" x2="21" y2="12" />
+            <line x1="3" y1="18" x2="21" y2="18" />
+          </svg>
+        </button>
+      </header>
+
+      <main class="page">
+        {{> (lookup this "page_content") }}
+      </main>
+    </div>
+  </div>
+
+  <dialog id="confirm-modal" class="modal">
+    <div class="modal-header">
+      <h3 class="modal-title" data-modal-title>Confirm action</h3>
+      <button type="button" class="callout-close" data-modal-close aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <p data-modal-message style="margin: 0;"></p>
+      <div class="field hidden" data-modal-match-wrap style="margin-top: 14px;">
+        <label class="label" for="confirm-match-input" data-modal-match-label></label>
+        <input id="confirm-match-input" class="input" type="text" autocomplete="off" spellcheck="false" data-modal-match-input />
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary btn-sm" data-modal-cancel>Cancel</button>
+      <button type="button" class="btn btn-primary btn-sm" data-modal-confirm>Confirm</button>
+    </div>
+  </dialog>
+{{else}}
+  {{> (lookup this "page_content") }}
+{{/if}}
+</body>
+</html>

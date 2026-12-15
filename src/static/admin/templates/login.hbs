@@ -1,0 +1,62 @@
+<main class="auth-page">
+  <div class="auth-brand">
+    <img class="logo-light" src="{{urlpath}}/images/logo.svg" alt="vwcf" />
+    <img class="logo-dark" src="{{urlpath}}/images/logo-white.svg" alt="vwcf" />
+    <span class="badge badge-brand">Admin Console</span>
+  </div>
+
+  <div class="auth-card">
+    <h1 class="auth-title">Log in to Admin Console</h1>
+    <p class="auth-subtitle">Authentication key needed to continue</p>
+
+    {{#if error}}
+    <div class="callout callout-danger" role="alert">
+      <span>{{error}}</span>
+    </div>
+    {{/if}}
+
+    <form method="post" action="{{urlpath}}/admin">
+      <div class="field">
+        <label class="label" for="admin-token-input">Admin token</label>
+        <div class="input-wrap">
+          <input
+            id="admin-token-input"
+            class="input input-has-btn"
+            type="password"
+            name="token"
+            autocomplete="current-password"
+            placeholder="Enter ADMIN_TOKEN"
+            required
+            autofocus
+          />
+          <button
+            type="button"
+            class="input-icon-btn"
+            data-pw-toggle="admin-token-input"
+            aria-label="Show token"
+            title="Show/hide token"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {{#if redirect}}
+      <input type="hidden" id="redirect" name="redirect" value="/{{redirect}}" />
+      {{/if}}
+
+      <button type="submit" class="btn btn-primary btn-block">Log in</button>
+    </form>
+  </div>
+
+  <div class="auth-footer">
+    <a href="{{urlpath}}/">Back to Web Vault</a>
+    <span>·</span>
+    <button type="button" class="btn btn-ghost btn-sm" data-theme-set="light">Light</button>
+    <button type="button" class="btn btn-ghost btn-sm" data-theme-set="dark">Dark</button>
+    <button type="button" class="btn btn-ghost btn-sm" data-theme-set="auto">Auto</button>
+  </div>
+</main>

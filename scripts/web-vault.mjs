@@ -22,8 +22,15 @@ const vars = wranglerConfig.vars ?? {};
 if (!isInstalled()) await install();
 mkdirSync(join(TARGET, 'css'), { recursive: true });
 writeFileSync(join(TARGET, 'css', 'vaultwarden.css'), renderCss());
+rmSync(join(TARGET, 'vw_static'), { recursive: true, force: true });
 cpSync(join(ROOT, 'src', 'static', 'images'), join(TARGET, 'vw_static'), { recursive: true });
-cpSync(join(ROOT, 'src', 'static', 'scripts'), join(TARGET, 'vw_static'), { recursive: true });
+cpSync(join(ROOT, 'src', 'static', 'admin', 'assets'), join(TARGET, 'vw_static'), { recursive: true });
+const interFont = existsSync(join(TARGET, 'fonts'))
+  ? readdirSync(join(TARGET, 'fonts')).find((name) => /^inter\..+\.woff2$/i.test(name))
+  : null;
+if (interFont) {
+  copyFileSync(join(TARGET, 'fonts', interFont), join(TARGET, 'vw_static', 'inter.woff2'));
+}
 copyFileSync(join(TARGET, 'images', 'icon-dark.png'), join(TARGET, 'vw_static', 'vaultwarden-icon.png'));
 copyFileSync(join(TARGET, 'images', 'icons', 'favicon-32x32.png'), join(TARGET, 'vw_static', 'vaultwarden-favicon.png'));
 writeFileSync(join(TARGET, '_headers'), securityHeaders());

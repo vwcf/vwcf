@@ -224,10 +224,32 @@ impl AdminTemplateData {
     }
 }
 
+fn mail_transport_label() -> String {
+    if !CONFIG.mail_enabled() {
+        return "Disabled".to_owned();
+    }
+    if let Some(host) = CONFIG.smtp_host() {
+        format!("SMTP ({host}:{})", CONFIG.smtp_port())
+    } else if CONFIG.email_binding_available() {
+        "Cloudflare Email Service (EMAIL binding)".to_owned()
+    } else {
+        "Disabled".to_owned()
+    }
+}
+
 fn render_admin_page() -> ApiResult<Html<String>> {
+    let admin_token_masked = match CONFIG.admin_token().as_deref() {
+        Some(v) if v.starts_with("$argon2") => "$argon2id$***",
+        Some(v) if !v.is_empty() => "***",
+        _ => "",
+    };
     let settings_json = json!({
         "config": CONFIG.prepare_json(),
         "can_backup": false,
+        "admin_token_masked": admin_token_masked,
+        "disable_admin_token": CONFIG.disable_admin_token(),
+        "mail_enabled": CONFIG.mail_enabled(),
+        "mail_transport": mail_transport_label(),
     });
     let text = AdminTemplateData::new("admin/settings", settings_json).render()?;
     Ok(Html(text))
@@ -500,10 +522,37 @@ async fn users_overview(_token: AdminToken, conn: DbConn) -> ApiResult<Html<Stri
     let attachment_stats = Attachment::stats_map_from_result(&results[4])?;
 
     let mut users_json = Vec::with_capacity(users.len());
+    let mut invited_users: usize = 0;
+    let mut disabled_users: usize = 0;
+    let mut twofactor_count: usize = 0;
+    let mut verified_users: usize = 0;
+    let mut total_ciphers: i64 = 0;
+    let mut total_attachments: i64 = 0;
+    let mut total_attachment_bytes: i64 = 0;
+
     for u in users {
-        let mut usr = u.to_json_with_twofactor(twofactor_users.contains(&u.uuid));
+        let has_2fa = twofactor_users.contains(&u.uuid);
+        let mut usr = u.to_json_with_twofactor(has_2fa);
+        let cipher_count = cipher_counts.get(&u.uuid).copied().unwrap_or(0);
         let (att_count, att_size) = attachment_stats.get(&u.uuid).copied().unwrap_or((0, 0));
-        usr["cipher_count"] = json!(cipher_counts.get(&u.uuid).copied().unwrap_or(0));
+
+        if u.password_hash.is_empty() {
+            invited_users += 1;
+        }
+        if !u.enabled {
+            disabled_users += 1;
+        }
+        if has_2fa {
+            twofactor_count += 1;
+        }
+        if u.verified() {
+            verified_users += 1;
+        }
+        total_ciphers += cipher_count;
+        total_attachments += att_count;
+        total_attachment_bytes += att_size;
+
+        usr["cipher_count"] = json!(cipher_count);
         usr["attachment_count"] = json!(att_count);
         usr["attachment_size"] = json!(get_display_size(att_size));
         usr["user_enabled"] = json!(u.enabled);
@@ -516,7 +565,22 @@ async fn users_overview(_token: AdminToken, conn: DbConn) -> ApiResult<Html<Stri
         users_json.push(usr);
     }
 
-    let text = AdminTemplateData::new("admin/users", json!(users_json)).render()?;
+    let page_data = json!({
+        "users": users_json,
+        "mail_enabled": CONFIG.mail_enabled(),
+        "summary": {
+            "total_users": users_json.len(),
+            "invited_users": invited_users,
+            "disabled_users": disabled_users,
+            "twofactor_users": twofactor_count,
+            "verified_users": verified_users,
+            "total_ciphers": total_ciphers,
+            "total_attachments": total_attachments,
+            "total_attachment_size": get_display_size(total_attachment_bytes),
+        },
+    });
+
+    let text = AdminTemplateData::new("admin/users", page_data).render()?;
     Ok(Html(text))
 }
 
@@ -932,6 +996,8 @@ async fn diagnostics(headers: HeaderMap, _token: AdminToken, conn: DbConn) -> Ap
         "enable_websocket": CONFIG.enable_websocket(),
         "db_type": "SQLite (Cloudflare D1)",
         "db_version": db_version,
+        "r2_configured": crate::storage::is_configured(),
+        "mail_transport": mail_transport_label(),
         "admin_url": format!("{}/diagnostics", admin_url()),
         "overrides": "",
         "config_file_status": "NotFound",
@@ -1050,8 +1116,26 @@ mod tests {
         assert!(render_admin_login(None, Some("users/overview")).is_ok());
         assert!(render_admin_login(Some("Invalid token"), None).is_ok());
         assert!(render_admin_page().is_ok());
-        let users_html = AdminTemplateData::new("admin/users", json!([])).render().unwrap();
-        assert!(users_html.contains("Registered Users"));
+        let users_html = AdminTemplateData::new(
+            "admin/users",
+            json!({
+                "users": [],
+                "mail_enabled": false,
+                "summary": {
+                    "total_users": 0,
+                    "invited_users": 0,
+                    "disabled_users": 0,
+                    "twofactor_users": 0,
+                    "verified_users": 0,
+                    "total_ciphers": 0,
+                    "total_attachments": 0,
+                    "total_attachment_size": "0.00 bytes",
+                },
+            }),
+        )
+        .render()
+        .unwrap();
+        assert!(users_html.contains("Users"));
         let orgs_html = AdminTemplateData::new("admin/organizations", json!([])).render().unwrap();
         assert!(orgs_html.contains("Organizations"));
         let not_found_html = CONFIG.render_template("404", &json!({ "urlpath": "" })).unwrap();
