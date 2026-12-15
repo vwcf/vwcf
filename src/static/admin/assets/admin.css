@@ -701,6 +701,16 @@ code {
   flex-wrap: wrap;
 }
 
+.card-header > div:first-child {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.card-header:last-child,
+.card-header:has(+ .hidden) {
+  border-bottom: none;
+}
+
 .card-title {
   font-size: 16px;
   font-weight: 600;
@@ -1092,6 +1102,10 @@ code {
   color: var(--fg-subtle);
 }
 
+.nowrap {
+  white-space: nowrap;
+}
+
 .empty-state {
   text-align: center;
   padding: 40px 20px;
@@ -1107,16 +1121,14 @@ code {
 }
 
 .menu-list {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
+  position: fixed;
   min-width: 210px;
   background: var(--bg-surface);
   border: 1px solid var(--border-base);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   padding: 6px;
-  z-index: 50;
+  z-index: 120;
   text-align: left;
 }
 
@@ -1296,7 +1308,7 @@ code {
 }
 
 .support-pre {
-  margin: 14px 0 0;
+  margin: 0;
   padding: 14px 16px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-base);

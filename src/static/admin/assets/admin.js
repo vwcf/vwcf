@@ -323,10 +323,23 @@
       });
     });
 
-    // Action menus
+    // Action menus (viewport-fixed so .table-wrap overflow never clips them)
     const closeAllMenus = () => {
       document.querySelectorAll(".menu-list:not(.hidden)").forEach((m) => m.classList.add("hidden"));
       document.querySelectorAll("[data-menu-btn]").forEach((b) => b.setAttribute("aria-expanded", "false"));
+    };
+
+    const positionMenu = (btn, menu) => {
+      const rect = btn.getBoundingClientRect();
+      const pad = 8;
+      const gap = 4;
+      const mw = menu.offsetWidth;
+      const mh = menu.offsetHeight;
+      const left = Math.max(pad, Math.min(rect.right - mw, window.innerWidth - mw - pad));
+      const fitsBelow = rect.bottom + gap + mh <= window.innerHeight - pad;
+      const top = fitsBelow ? rect.bottom + gap : Math.max(pad, rect.top - mh - gap);
+      menu.style.left = `${left}px`;
+      menu.style.top = `${top}px`;
     };
 
     document.addEventListener("click", (e) => {
@@ -338,6 +351,7 @@
         closeAllMenus();
         if (!wasOpen) {
           menu.classList.remove("hidden");
+          positionMenu(btn, menu);
           btn.setAttribute("aria-expanded", "true");
         }
         return;
@@ -348,6 +362,9 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") closeAllMenus();
     });
+    window.addEventListener("scroll", closeAllMenus, { passive: true });
+    window.addEventListener("resize", closeAllMenus, { passive: true });
+    table.closest(".table-wrap")?.addEventListener("scroll", closeAllMenus, { passive: true });
 
     // User row actions
     const runUserAction = async (method, path, successMsg) => {
@@ -588,6 +605,7 @@
     // Support string generator
     const genBtn = document.getElementById("gen-support");
     const copyBtn = document.getElementById("copy-support");
+    const bodyEl = document.getElementById("support-body");
     const preEl = document.getElementById("support-string");
     genBtn?.addEventListener("click", async () => {
       genBtn.disabled = true;
@@ -618,7 +636,7 @@
           "</details>",
         ];
         preEl.textContent = lines.join("\n");
-        preEl.classList.remove("hidden");
+        bodyEl?.classList.remove("hidden");
         copyBtn.classList.remove("hidden");
       } catch (err) {
         showToast(`Failed to generate support info: ${err.message}`, "error");

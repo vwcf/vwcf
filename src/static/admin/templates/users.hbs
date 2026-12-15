@@ -85,7 +85,9 @@
               <div class="avatar" data-avatar-seed="{{email}}" data-avatar-name="{{name}}" aria-hidden="true"></div>
               <div>
                 <div class="user-name">{{name}}</div>
-                <div class="user-email">{{email}}</div>
+                {{#unless (eq name email)}}
+                  <div class="user-email">{{email}}</div>
+                {{/unless}}
                 <div class="badge-row">
                   {{#unless user_enabled}}
                     <span class="badge badge-danger">Disabled</span>
@@ -93,11 +95,12 @@
                   {{#if twoFactorEnabled}}
                     <span class="badge badge-success">2FA</span>
                   {{/if}}
-                  {{#case _status 1}}
+                  {{#if (eq _status 1)}}
                     <span class="badge badge-warning">Invited</span>
-                  {{/case}}
-                  {{#if emailVerified}}
-                    <span class="badge badge-brand">Verified</span>
+                  {{else}}
+                    {{#if emailVerified}}
+                      <span class="badge badge-brand">Verified</span>
+                    {{/if}}
                   {{/if}}
                 </div>
               </div>
@@ -107,11 +110,11 @@
           <td>
             <div class="meta-primary">{{attachment_count}}</div>
             {{#if attachment_count}}
-              <div class="meta-sub">{{attachment_size}}</div>
+              <div class="meta-sub nowrap">{{attachment_size}}</div>
             {{/if}}
           </td>
-          <td><span class="meta-sub">{{created_at}}</span></td>
-          <td><span class="meta-sub">{{last_active}}</span></td>
+          <td><span class="meta-sub nowrap">{{created_at}}</span></td>
+          <td><span class="meta-sub nowrap">{{last_active}}</span></td>
           <td class="text-right">
             <div class="menu-wrap">
               <button type="button" class="btn btn-ghost btn-sm" data-menu-btn aria-haspopup="menu" aria-expanded="false" aria-label="Actions for {{email}}">
