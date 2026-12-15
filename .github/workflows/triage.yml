@@ -1,0 +1,103 @@
+name: Triage
+
+on:
+  issues:
+    types: [opened, reopened]
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  group: triage-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage-issue:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const existing = new Set((issue.labels || []).map(l => l.name));
+            const toAdd = [];
+
+            if (!existing.has('triage')) {
+              toAdd.push('triage');
+            }
+
+            const body = issue.body || '';
+            const areaMatch = body.match(/### Area\s*\r?\n+([^\r\n]+)/);
+            if (areaMatch) {
+              const area = areaMatch[1].trim();
+              const map = {
+                'Worker / API / Auth': 'worker',
+                'Sync / Push / Attachments / Email': 'worker',
+                'Web vault': 'web-vault',
+                'Upstream Vaultwarden sync': 'upstream',
+                'Deploy / Configuration': 'worker',
+                'Documentation': 'documentation',
+              };
+              const mapped = map[area];
+              if (mapped && !existing.has(mapped)) {
+                toAdd.push(mapped);
+              }
+            }
+
+            if (toAdd.length > 0) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                labels: toAdd,
+              });
+            }
+
+  label-pr:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Label PR by changed paths and branch
+        if: github.event.action != 'edited'
+        uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Label PR by conventional title
+        if: github.event.action != 'synchronize'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const title = pr.title || '';
+            const match = title.match(/^([a-z]+)(?:\([^)]+\))?!?:\s/);
+            if (!match) return;
+
+            const typeMap = {
+              feat: 'enhancement',
+              fix: 'bug',
+              docs: 'documentation',
+              ci: 'ci',
+            };
+            const label = typeMap[match[1]];
+            if (!label) return;
+
+            const existing = new Set((pr.labels || []).map(l => l.name));
+            if (!existing.has(label)) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                labels: [label],
+              });
+            }

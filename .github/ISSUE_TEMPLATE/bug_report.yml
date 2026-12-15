@@ -1,0 +1,54 @@
+name: Bug report
+description: Report a bug in vwcf
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: Do not report security vulnerabilities here — use [private vulnerability reporting](https://github.com/vwcf/vwcf/security/advisories/new).
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Worker / API / Auth
+        - Sync / Push / Attachments / Email
+        - Web vault
+        - Upstream Vaultwarden sync
+        - Deploy / Configuration
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: plan
+    attributes:
+      label: Cloudflare Workers plan
+      options:
+        - Free
+        - Paid
+        - Local dev (wrangler dev)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: vwcf commit / version & Bitwarden client
+      placeholder: e.g. 0.1.0 (or commit SHA), Bitwarden browser extension 2026.x / CLI / web vault
+    validations:
+      required: true
