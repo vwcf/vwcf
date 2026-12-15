@@ -45,6 +45,7 @@ rmpv = "1.3.1"
 derive_more = { version = "2.1.1", features = ["as_ref", "deref", "display", "from", "into"] }
 
 # Crypto, pure Rust like upstream's jsonwebtoken backend
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 data-encoding = "2.11.1"
 getrandom = { version = "0.4.3", features = ["wasm_js"] }
 hmac = "0.13.0"

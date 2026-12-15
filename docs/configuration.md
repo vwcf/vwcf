@@ -12,7 +12,11 @@ dashboard on every deploy.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DOMAIN` | The URL of the Worker | The URL of your vault, for example `https://vault.example.com`. Set it when you use a custom domain. |
+| `DISABLE_ADMIN_TOKEN` | `false` | Allow access to `/admin` without an `ADMIN_TOKEN`. Only use this when `/admin` is protected externally (for example with Cloudflare Access). |
+| `ADMIN_SESSION_LIFETIME` | `20` | Minutes before an `/admin` panel session cookie expires (at least `1`). |
 | `SIGNUPS_ALLOWED` | `true` | Whether anyone can create an account. Set it to `false` once you have created yours. |
+| `INVITATIONS_ALLOWED` | `true` | Controls whether invited users can open the registration form when `SIGNUPS_ALLOWED` is `false` and email is disabled. |
+| `INVITATION_ORG_NAME` | `Vaultwarden` | Organization name shown in admin invitation emails. |
 | `SIGNUPS_DOMAINS_WHITELIST` | | Comma-separated email domains, like `example.com,example.org`. When set, only addresses from these domains can create an account, even when `SIGNUPS_ALLOWED` is `false`. |
 | `SIGNUPS_VERIFY` | `false` | Require email verification during registration and before logging in (when email is configured). |
 | `SIGNUPS_VERIFY_RESEND_TIME` | `3600` | Minimum seconds between automatic verification email resends on unverified login attempts. |
@@ -63,10 +67,27 @@ dashboard on every deploy.
 | `EXPERIMENTAL_CLIENT_FEATURE_FLAGS` | | Comma-separated feature flags to enable in the clients. Only the [flags Vaultwarden supports](https://github.com/dani-garcia/vaultwarden/blob/1.37.5/src/config.rs#L1497) apply. |
 | `INCREASE_NOTE_SIZE_LIMIT` | `false` | Allow notes of up to 100,000 characters instead of 10,000. Some clients may not handle them. |
 
-`SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `ICON_SERVICE`, `PASSWORD_HINTS_ALLOWED`,
+`SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `INVITATIONS_ALLOWED`, `ICON_SERVICE`, `PASSWORD_HINTS_ALLOWED`,
 `SENDS_ALLOWED`, `DISABLE_2FA_REMEMBER`, `_ENABLE_YUBICO`, `YUBICO_CLIENT_ID`, `_ENABLE_SMTP`,
 `SMTP_HOST`, `_ENABLE_EMAIL_2FA`, `EMAIL_CHANGE_ALLOWED`, and `DOMAIN` also change the web
 vault's static CSS or headers. For that part, set them in `wrangler.jsonc` and deploy.
+
+## Admin page
+
+The admin page at `/admin` is disabled by default. To enable it, set the `ADMIN_TOKEN` secret:
+
+```sh
+pnpm exec wrangler secret put ADMIN_TOKEN
+```
+
+A long random token (for example `openssl rand -base64 48`) is compared in constant time and works
+on the Workers Free plan. Argon2 PHC hashes (`$argon2id$...`) are also supported, though heavy
+memory/iteration parameters require the Workers Paid plan (and must stay within the 128 MiB Worker
+isolate memory limit).
+
+Because Cloudflare Workers are stateless, settings shown on `/admin` are read-only — manage them via
+Cloudflare Worker variables and secrets instead of a `config.json` file. User management, user
+invitations, SMTP testing, and diagnostics all work from `/admin`.
 
 ## Email
 
@@ -110,6 +131,7 @@ automatically every hour by the Worker's cron trigger.
 | Secret | Description |
 | --- | --- |
 | `RSA_KEY` | The key that signs login sessions, created by `pnpm run deploy`. Changing it logs out every device. |
+| `ADMIN_TOKEN` | Enables the `/admin` panel. Accepts a high-entropy random secret (Free plan) or an Argon2 PHC string (Paid plan). |
 | `PUSH_INSTALLATION_KEY` | Installation key for Bitwarden's push relay, required when `PUSH_ENABLED` is `true`. |
 | `YUBICO_SECRET_KEY` | Yubico Cloud secret key, required when `YUBICO_CLIENT_ID` is set. |
 | `DUO_SKEY` | Global Duo Client Secret (SKEY), required when `DUO_HOST` and `DUO_IKEY` are set. |

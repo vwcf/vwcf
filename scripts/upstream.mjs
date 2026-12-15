@@ -16,8 +16,14 @@ const WEB_VAULT_REPO = 'vwcf/vwcf_web_builds';
 const CHECKOUT = join(CACHE, 'vaultwarden');
 
 // Upstream files vwcf uses unchanged, copied to the same path.
-const VENDORED = ['src/static/global_domains.json'];
-const VENDORED_DIRS = ['src/static/images', 'src/static/templates/email', 'src/static/templates/scss'];
+const VENDORED = ['src/static/global_domains.json', 'src/static/templates/404.hbs'];
+const VENDORED_DIRS = [
+  'src/static/images',
+  'src/static/scripts',
+  'src/static/templates/admin',
+  'src/static/templates/email',
+  'src/static/templates/scss',
+];
 
 const args = process.argv.slice(2);
 const reportIndex = args.indexOf('--report');

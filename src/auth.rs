@@ -52,6 +52,8 @@ pub static DEFAULT_ACCESS_VALIDITY: LazyLock<TimeDelta> = LazyLock::new(|| TimeD
 const JWT_HEADER: &str = r#"{"typ":"JWT","alg":"RS256"}"#;
 
 pub static JWT_LOGIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|login", CONFIG.domain_origin()));
+static JWT_INVITE_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|invite", CONFIG.domain_origin()));
+static JWT_ADMIN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|admin", CONFIG.domain_origin()));
 pub(crate) static JWT_SEND_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|send", CONFIG.domain_origin()));
 static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|file_download", CONFIG.domain_origin()));
@@ -207,6 +209,14 @@ pub fn decode_delete(token: &str) -> Result<BasicJwtClaims, Error> {
 
 pub fn decode_verify_email(token: &str) -> Result<BasicJwtClaims, Error> {
     decode_jwt(token, JWT_VERIFYEMAIL_ISSUER.to_string())
+}
+
+pub fn decode_invite(token: &str) -> Result<InviteJwtClaims, Error> {
+    decode_jwt(token, JWT_INVITE_ISSUER.to_string())
+}
+
+pub fn decode_admin(token: &str) -> Result<BasicJwtClaims, Error> {
+    decode_jwt(token, JWT_ADMIN_ISSUER.to_string())
 }
 
 pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberClaims, Error> {
@@ -397,6 +407,61 @@ pub fn generate_verify_email_claims(user_id: &UserId) -> Result<BasicJwtClaims, 
         exp: exp.timestamp(),
         iss: JWT_VERIFYEMAIL_ISSUER.to_string(),
         sub: user_id.to_string(),
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct InviteJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: UserId,
+
+    pub email: String,
+    pub org_id: String,
+    pub member_id: String,
+    pub invited_by_email: Option<String>,
+}
+
+pub fn generate_invite_claims(
+    user_id: UserId,
+    email: String,
+    org_id: String,
+    member_id: String,
+    invited_by_email: Option<String>,
+) -> Result<InviteJwtClaims, Error> {
+    let time_now = Utc::now();
+    let exp = calculate_invite_expire_hours(&time_now)?;
+    Ok(InviteJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: exp.timestamp(),
+        iss: JWT_INVITE_ISSUER.to_string(),
+        sub: user_id,
+        email,
+        org_id,
+        member_id,
+        invited_by_email,
+    })
+}
+
+pub fn generate_admin_claims() -> Result<BasicJwtClaims, Error> {
+    let time_now = Utc::now();
+    let lifetime_minutes = i64::from(CONFIG.admin_session_lifetime());
+    let Some(minutes_delta) = TimeDelta::try_minutes(lifetime_minutes) else {
+        err!("Unable to calculate time delta for admin session lifetime. Check `ADMIN_SESSION_LIFETIME`.");
+    };
+    let Some(exp) = time_now.checked_add_signed(minutes_delta) else {
+        err!("Unable to calculate admin session lifetime. Check `ADMIN_SESSION_LIFETIME`.");
+    };
+    Ok(BasicJwtClaims {
+        nbf: time_now.timestamp(),
+        exp: exp.timestamp(),
+        iss: JWT_ADMIN_ISSUER.to_string(),
+        sub: "admin_panel".to_owned(),
     })
 }
 

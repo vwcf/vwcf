@@ -38,3 +38,12 @@ pub async fn check_limit_login_2fa(user_id: &UserId) -> Result<(), Error> {
         err_code!("Too many login requests", 429);
     }
 }
+
+/// Per-IP rate limit for `/admin` login attempts.
+pub async fn check_limit_admin(ip: &IpAddr) -> Result<(), Error> {
+    if is_allowed("LOGIN_RATELIMIT", format!("admin:{ip}")).await {
+        Ok(())
+    } else {
+        err_code!("Too many admin login requests", 429);
+    }
+}

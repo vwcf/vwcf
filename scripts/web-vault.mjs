@@ -23,6 +23,7 @@ if (!isInstalled()) await install();
 mkdirSync(join(TARGET, 'css'), { recursive: true });
 writeFileSync(join(TARGET, 'css', 'vaultwarden.css'), renderCss());
 cpSync(join(ROOT, 'src', 'static', 'images'), join(TARGET, 'vw_static'), { recursive: true });
+cpSync(join(ROOT, 'src', 'static', 'scripts'), join(TARGET, 'vw_static'), { recursive: true });
 copyFileSync(join(TARGET, 'images', 'icon-dark.png'), join(TARGET, 'vw_static', 'vaultwarden-icon.png'));
 copyFileSync(join(TARGET, 'images', 'icons', 'favicon-32x32.png'), join(TARGET, 'vw_static', 'vaultwarden-favicon.png'));
 writeFileSync(join(TARGET, '_headers'), securityHeaders());
@@ -121,8 +122,7 @@ function renderCss() {
     sends_allowed: envBool(vars, 'SENDS_ALLOWED', true),
     remember_2fa_disabled: envBool(vars, 'DISABLE_2FA_REMEMBER', false),
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
-    // Invitations are not ported yet, so signup is disabled when neither signups nor a whitelist is enabled
-    signup_disabled: !signupsAllowed && !whitelist,
+    signup_disabled: !signupsAllowed && !whitelist && (mailEnabled || !envBool(vars, 'INVITATIONS_ALLOWED', true)),
     sso_enabled: false,
     sso_only: false,
     webauthn_2fa_supported: webauthnSupported,

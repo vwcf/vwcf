@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use derive_more::{AsRef, Display, From};
 use serde_json::Value;
 
 use crate::{
     api::{ApiResult, EmptyResult},
-    db::{DbConn, Query, first_row, id_to_sql, sqlite},
+    db::{DbConn, Query, first_row, id_to_sql, rows, sqlite},
     error::MapResult,
 };
 
@@ -252,6 +254,22 @@ impl TwoFactor {
             .first()
             .await
             .map_res("Error loading twofactor")
+    }
+
+    pub fn delete_all_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("DELETE FROM twofactor WHERE user_uuid = ?").bind(user_uuid)
+    }
+
+    pub fn user_uuids_with_twofactor_query(conn: &DbConn) -> Query<'_> {
+        conn.query("SELECT DISTINCT user_uuid FROM twofactor WHERE atype < 1000")
+    }
+
+    pub fn user_uuids_from_result(result: &worker::D1Result) -> ApiResult<HashSet<UserId>> {
+        #[derive(Deserialize)]
+        struct UserRow {
+            user_uuid: UserId,
+        }
+        Ok(rows::<UserRow>(result)?.into_iter().map(|r| r.user_uuid).collect())
     }
 
     /// Deletes all 2FA rows for `user_uuid` only while `users.totp_recover` still matches

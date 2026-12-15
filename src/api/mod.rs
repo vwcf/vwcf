@@ -1,3 +1,4 @@
+mod admin;
 pub mod core;
 mod icons;
 mod identity;
@@ -46,6 +47,7 @@ pub type EmptyResult = ApiResult<()>;
 pub fn router() -> Router {
     static ROUTER: LazyLock<Router> = LazyLock::new(|| {
         Router::new()
+            .nest("/admin", admin::routes())
             .nest("/api", core::routes())
             .nest("/identity", identity::routes())
             .nest("/icons", icons::routes())
@@ -70,6 +72,13 @@ pub async fn handle(req: worker::HttpRequest, ctx: worker::Context) -> Response 
     }
 }
 
+pub(crate) fn render_404() -> Response {
+    match crate::CONFIG.render_template("404", &json!({ "urlpath": crate::CONFIG.domain_path() })) {
+        Ok(html) => (StatusCode::NOT_FOUND, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn not_found(parts: Parts) -> Response {
     if parts.uri.path().starts_with("/api/") {
         // Upstream's `api_not_found` catcher
@@ -82,7 +91,7 @@ async fn not_found(parts: Parts) -> Response {
         }))
         .with_status(StatusCode::NOT_FOUND);
     }
-    StatusCode::NOT_FOUND.into_response()
+    render_404()
 }
 
 #[derive(Clone)]

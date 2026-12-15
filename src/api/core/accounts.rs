@@ -20,7 +20,7 @@ use crate::{
         },
         master_password_policy, register_push_device, unregister_push_device,
     },
-    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_verify_email},
+    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
     crypto,
     db::{
         DbConn,
@@ -102,6 +102,9 @@ pub struct RegisterData {
     master_password_hint: Option<String>,
 
     email_verification_token: Option<String>,
+    organization_user_id: Option<String>,
+    #[serde(alias = "token")]
+    org_invite_token: Option<String>,
 }
 
 impl RegisterData {
@@ -234,9 +237,10 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     }
 
     // First, validate the provided verification tokens
-    let email_verified = match &data.email_verification_token {
+    let mut email_verified = match (&data.email_verification_token, &data.organization_user_id, &data.org_invite_token)
+    {
         // Normal user registration, when email verification is required
-        Some(email_verification_token) => {
+        (Some(email_verification_token), None, None) => {
             let claims = crate::auth::decode_register_verify(email_verification_token)?;
             if claims.sub != data.email {
                 err!("Email verification token does not match email");
@@ -245,6 +249,22 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // During this call we don't get the name, so extract it from the claims
             name = claims.name;
             claims.verified
+        }
+
+        // Admin / org invite token registration
+        (None, Some(organization_user_id), Some(org_invite_token)) => {
+            let claims = decode_invite(org_invite_token)?;
+
+            if !claims.email.eq_ignore_ascii_case(&data.email) {
+                err!("Claim email does not match email");
+            }
+
+            if &claims.member_id != organization_user_id {
+                err!("Claim org_user_id does not match organization_user_id");
+            }
+
+            name = None;
+            true
         }
 
         _ => {
@@ -271,7 +291,15 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
                 err!("Registration not allowed or user already exists")
             }
 
-            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
+            if let Some(token) = data.org_invite_token.as_ref() {
+                let claims = decode_invite(token)?;
+                if claims.email.eq_ignore_ascii_case(&email) {
+                    email_verified = true;
+                    user
+                } else {
+                    err!("Registration email does not match invite email")
+                }
+            } else if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
                 user
             } else {
                 err!("Registration not allowed or user already exists")
@@ -1253,7 +1281,7 @@ async fn post_delete_recover_token(
     delete_user_and_cleanup(&user, &conn, &nt).await
 }
 
-async fn delete_user_and_cleanup(user: &User, conn: &DbConn, nt: &Notify) -> EmptyResult {
+pub(crate) async fn delete_user_and_cleanup(user: &User, conn: &DbConn, nt: &Notify) -> EmptyResult {
     // Capture active push UUIDs and stored R2 keys atomically in the same batch right before deleting rows.
     let capture_push = CONFIG.push_enabled();
     let capture_r2 = storage::is_configured();

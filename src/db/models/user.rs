@@ -287,6 +287,12 @@ impl User {
     pub fn reset_stamp_exception(&mut self) {
         self.stamp_exception = None;
     }
+
+    /// Resets the security stamp and clears any stamp exception in memory.
+    pub fn reset_security_stamp(&mut self) {
+        self.security_stamp = get_uuid();
+        self.reset_stamp_exception();
+    }
 }
 
 /// Database methods
@@ -635,6 +641,33 @@ impl User {
         Self::find_by_uuid_query(uuid, conn).first().await.ok().flatten()
     }
 
+    pub fn get_all_query(conn: &DbConn) -> Query<'_> {
+        conn.query("SELECT * FROM users ORDER BY created_at ASC")
+    }
+
+    pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
+        conn.query("UPDATE users SET updated_at = ?")
+            .bind(Utc::now().naive_utc())
+            .execute()
+            .await
+            .map_res("Error updating user revisions")
+    }
+
+    pub async fn last_active(&self, conn: &DbConn) -> Option<NaiveDateTime> {
+        #[derive(Deserialize)]
+        struct LastActiveRow {
+            #[serde(deserialize_with = "sqlite::opt_datetime")]
+            last_active: Option<NaiveDateTime>,
+        }
+        conn.query("SELECT MAX(updated_at) AS last_active FROM devices WHERE user_uuid = ?")
+            .bind(&self.uuid)
+            .first::<LastActiveRow>()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.last_active)
+    }
+
     /// Resolves a user from a device identifier only when a single user has a pending 2FA login
     /// on that device; returns `None` if zero or multiple users match so codes are never sent to
     /// the wrong account.
@@ -656,6 +689,19 @@ impl User {
 }
 
 impl Invitation {
+    pub fn new(email: &str) -> Self {
+        Self {
+            email: email.to_lowercase(),
+        }
+    }
+
+    pub fn save_query<'a>(&self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("Invitation email {} is not a valid email address", self.email.escape_debug()))
+        }
+        Ok(conn.query("INSERT OR IGNORE INTO invitations (email) VALUES (?)").bind(&self.email))
+    }
+
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         conn.query("DELETE FROM invitations WHERE email = ?")
             .bind(self.email)

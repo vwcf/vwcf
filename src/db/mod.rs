@@ -63,6 +63,19 @@ impl<S: Send + Sync> FromRequestParts<S> for DbConn {
     }
 }
 
+pub async fn get_sql_server_version(conn: &DbConn) -> String {
+    #[derive(Deserialize)]
+    struct VersionRow {
+        version: String,
+    }
+    conn.query("SELECT sqlite_version() AS version")
+        .first::<VersionRow>()
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "Unknown".to_owned(), |r| r.version)
+}
+
 pub struct Query<'a> {
     conn: &'a DbConn,
     sql: String,

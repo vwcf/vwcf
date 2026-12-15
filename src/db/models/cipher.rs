@@ -1,4 +1,4 @@
-use std::{borrow::Cow, fmt::Write};
+use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 use chrono::{NaiveDateTime, Utc};
 use derive_more::{AsRef, Deref, Display, From};
@@ -1132,6 +1132,21 @@ impl Cipher {
 
     pub fn find_owned_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("SELECT * FROM ciphers WHERE user_uuid = ? AND organization_uuid IS NULL").bind(user_uuid)
+    }
+
+    pub fn counts_owned_by_user_query(conn: &DbConn) -> Query<'_> {
+        conn.query(
+            "SELECT user_uuid, COUNT(*) AS count FROM ciphers WHERE user_uuid IS NOT NULL AND organization_uuid IS NULL GROUP BY user_uuid",
+        )
+    }
+
+    pub fn counts_map_from_result(result: &worker::D1Result) -> ApiResult<HashMap<UserId, i64>> {
+        #[derive(Deserialize)]
+        struct CountRow {
+            user_uuid: UserId,
+            count: i64,
+        }
+        Ok(rows::<CountRow>(result)?.into_iter().map(|r| (r.user_uuid, r.count)).collect())
     }
 
     pub fn find_by_user_visible_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {

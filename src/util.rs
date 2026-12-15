@@ -471,6 +471,7 @@ pub fn convert_json_key_lcase_first(src_json: Value) -> Value {
 
 pub enum FeatureFlagFilter {
     ValidOnly,
+    InvalidOnly,
 }
 
 /// Parses the experimental client feature flags string into a HashMap.
@@ -484,6 +485,7 @@ pub fn parse_experimental_client_feature_flags(
         .filter(|flag| !flag.is_empty())
         .filter(|flag| match filter_mode {
             FeatureFlagFilter::ValidOnly => SUPPORTED_FEATURE_FLAGS.contains(flag),
+            FeatureFlagFilter::InvalidOnly => !SUPPORTED_FEATURE_FLAGS.contains(flag),
         })
         .map(|flag| (flag.to_owned(), true))
         .collect()

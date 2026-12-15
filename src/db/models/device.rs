@@ -581,6 +581,27 @@ impl Device {
         conn.query("DELETE FROM devices WHERE user_uuid = ?").bind(user_uuid)
     }
 
+    pub fn clear_twofactor_remember_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("UPDATE devices SET twofactor_remember = NULL WHERE user_uuid = ?").bind(user_uuid)
+    }
+
+    pub fn last_active_by_user_query(conn: &DbConn) -> Query<'_> {
+        conn.query("SELECT user_uuid, MAX(updated_at) AS last_active FROM devices GROUP BY user_uuid")
+    }
+
+    pub fn last_active_map_from_result(result: &worker::D1Result) -> ApiResult<HashMap<UserId, NaiveDateTime>> {
+        #[derive(Deserialize)]
+        struct LastActiveRow {
+            user_uuid: UserId,
+            #[serde(deserialize_with = "sqlite::opt_datetime")]
+            last_active: Option<NaiveDateTime>,
+        }
+        Ok(rows::<LastActiveRow>(result)?
+            .into_iter()
+            .filter_map(|r| r.last_active.map(|dt| (r.user_uuid, dt)))
+            .collect())
+    }
+
     pub fn clear_push_token_by_uuid_query<'a>(uuid: &DeviceId, conn: &'a DbConn) -> Query<'a> {
         // Clear both `push_token` and `push_uuid` only when a token is stored (without touching
         // `updated_at`, matching upstream so `is_new()` cannot regress), so repeated or non-push
