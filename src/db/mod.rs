@@ -63,6 +63,19 @@ impl<S: Send + Sync> FromRequestParts<S> for DbConn {
     }
 }
 
+pub async fn get_sql_server_version(conn: &DbConn) -> String {
+    // Cloudflare D1 blocks SQLite's `sqlite_version()` function, so verify connectivity with a
+    // lightweight query instead of showing an error or "Unknown".
+    #[derive(Deserialize)]
+    struct PingRow {
+        ok: i32,
+    }
+    match conn.query("SELECT 1 AS ok").first::<PingRow>().await {
+        Ok(Some(row)) if row.ok == 1 => String::new(),
+        _ => String::from("Unreachable"),
+    }
+}
+
 pub struct Query<'a> {
     conn: &'a DbConn,
     sql: String,

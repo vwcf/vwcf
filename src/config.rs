@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::http::Uri;
-use handlebars::Handlebars;
+use handlebars::{Context, Handlebars, Helper, HelperResult, Output, RenderContext, RenderErrorReason, Renderable};
 use url::{Host, Url};
 
 use crate::{error::Error, util::is_valid_email};
@@ -71,6 +71,8 @@ pub fn email_expiration_time_for_scheduled() -> Option<i64> {
 fn finalize_and_store_config(mut items: ConfigItems) -> Result<(), Error> {
     items.domain.truncate(items.domain.trim_end_matches('/').len());
     items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
+    trim_opt_in_place(&mut items.admin_token, false);
+    trim_in_place(&mut items.invitation_org_name, false);
     trim_in_place(&mut items.push_relay_uri, true);
     trim_in_place(&mut items.push_identity_uri, true);
     trim_in_place(&mut items.push_installation_id, false);
@@ -256,8 +258,18 @@ fn get_env<T: ConfigValue>(env: &worker::Env, name: &str) -> Result<Option<T>, E
 make_config! {
     /// Domain URL |> The URL used to access the server, including 'https://'. Defaults to the URL of the Worker.
     domain:                 String = String::new();
+    /// Admin token |> Token used to access the `/admin` panel (plaintext secret or Argon2 PHC string). Unset disables the admin panel.
+    admin_token:            Option<String> = None;
+    /// Disable admin token |> Allow access to `/admin` without an admin token (use only when protected externally, e.g. Cloudflare Access).
+    disable_admin_token:    bool = false;
+    /// Admin session lifetime (minutes) |> How many minutes an admin panel session cookie remains valid (min 1).
+    admin_session_lifetime: u16 = 20;
     /// Allow new signups |> Controls whether new users can register
     signups_allowed:        bool = true;
+    /// Allow invitations |> Controls whether invited users can register when `SIGNUPS_ALLOWED` is `false`.
+    invitations_allowed:    bool = true;
+    /// Invitation organization name |> Organization name shown in admin invitation emails.
+    invitation_org_name:    String = "Vaultwarden".to_owned();
     /// Email domain whitelist |> Allow signups only from this list of comma-separated domains, even when signups are otherwise disabled
     signups_domains_whitelist: String = String::new();
     /// Require email verification on signups |> Requires verifying email before registration finishes or logging in when mail is enabled.
@@ -427,19 +439,304 @@ impl Config {
         generate_smtp_img_src(self.items().smtp_embed_images, &self.items().domain)
     }
 
+    pub fn is_admin_token_set(&self) -> bool {
+        self.items().admin_token.as_ref().is_some_and(|t| !t.is_empty())
+    }
+
+    pub fn is_admin_enabled(&self) -> bool {
+        self.disable_admin_token() || self.is_admin_token_set()
+    }
+
+    #[expect(clippy::unused_self, reason = "Same accessor signature as upstream")]
+    pub fn web_vault_enabled(&self) -> bool {
+        true
+    }
+
+    #[expect(clippy::unused_self, reason = "Same accessor signature as upstream")]
+    pub fn ip_header(&self) -> String {
+        String::from("CF-Connecting-IP")
+    }
+
     #[expect(clippy::unused_self, reason = "Same method signature as upstream")]
     pub fn render_template<T: serde::Serialize>(&self, name: &str, data: &T) -> Result<String, Error> {
-        EMAIL_TEMPLATES.render(name, data).map_err(Into::into)
+        TEMPLATES.render(name, data).map_err(Into::into)
+    }
+
+    /// Prepares the grouped settings structure rendered by `admin/settings.hbs`.
+    /// On Cloudflare Workers settings are managed via Worker variables and secrets, so all items are
+    /// read-only and secret values are masked (while preserving the `$argon2` prefix check in `admin.js`).
+    pub fn prepare_json(&self) -> serde_json::Value {
+        let items = self.items();
+        let def = ConfigItems::default();
+
+        let mask_secret = |opt: &Option<String>| -> serde_json::Value {
+            match opt.as_deref() {
+                Some(v) if !v.is_empty() => json!("***"),
+                _ => serde_json::Value::Null,
+            }
+        };
+        let mask_secret_str = |val: &str| -> serde_json::Value {
+            if val.is_empty() {
+                json!("")
+            } else {
+                json!("***")
+            }
+        };
+        let masked_admin_token = match items.admin_token.as_deref() {
+            Some(v) if v.starts_with("$argon2") => json!("$argon2id$***"),
+            Some(v) if !v.is_empty() => json!("***"),
+            _ => serde_json::Value::Null,
+        };
+
+        let elem = |name: &'static str,
+                    label: &'static str,
+                    description: &'static str,
+                    ty: &'static str,
+                    value: serde_json::Value,
+                    default: serde_json::Value| {
+            let has_value = match &value {
+                serde_json::Value::Null => false,
+                serde_json::Value::String(s) => !s.is_empty(),
+                _ => true,
+            };
+            json!({
+                "editable": false,
+                "name": name,
+                "env_name": name.to_uppercase(),
+                "value": value,
+                "has_value": has_value,
+                "default": default,
+                "type": ty,
+                "doc": { "name": label, "description": description },
+                "overridden": false,
+            })
+        };
+
+        json!([
+            {
+                "group": "general",
+                "grouptoggle": "",
+                "groupdoc": "General & Signups",
+                "elements": [
+                    elem("domain", "Domain URL", "The URL used to access the server, including 'https://'.", "text", json!(items.domain), json!(def.domain)),
+                    elem("admin_token", "Admin token", "Token for accessing the admin panel (masked).", "password", masked_admin_token, serde_json::Value::Null),
+                    elem("disable_admin_token", "Disable admin token", "Allow access to /admin without a token.", "checkbox", json!(items.disable_admin_token), json!(def.disable_admin_token)),
+                    elem("admin_session_lifetime", "Admin session lifetime (minutes)", "Minutes before an admin session expires.", "number", json!(items.admin_session_lifetime), json!(def.admin_session_lifetime)),
+                    elem("signups_allowed", "Allow new signups", "Controls whether new users can register.", "checkbox", json!(items.signups_allowed), json!(def.signups_allowed)),
+                    elem("signups_domains_whitelist", "Email domain whitelist", "Comma-separated domains allowed to register.", "text", json!(items.signups_domains_whitelist), json!(def.signups_domains_whitelist)),
+                    elem("signups_verify", "Require email verification on signups", "Requires email verification before login.", "checkbox", json!(items.signups_verify), json!(def.signups_verify)),
+                    elem("invitations_allowed", "Allow invitations", "Controls whether invited users can register.", "checkbox", json!(items.invitations_allowed), json!(def.invitations_allowed)),
+                    elem("invitation_org_name", "Invitation organization name", "Name shown in admin invitation emails.", "text", json!(items.invitation_org_name), json!(def.invitation_org_name)),
+                    elem("invitation_expiration_hours", "Invitation expiration (hours)", "Hours before verification/invite links expire.", "number", json!(items.invitation_expiration_hours), json!(def.invitation_expiration_hours)),
+                    elem("email_change_allowed", "Allow email change", "Controls whether users can change their email.", "checkbox", json!(items.email_change_allowed), json!(def.email_change_allowed)),
+                    elem("password_hints_allowed", "Allow password hints", "Controls whether users can set password hints.", "checkbox", json!(items.password_hints_allowed), json!(def.password_hints_allowed)),
+                    elem("show_password_hint", "Show password hints without email", "Return hints directly in API response when email is disabled.", "checkbox", json!(items.show_password_hint), json!(def.show_password_hint)),
+                    elem("password_iterations", "Password iterations", "Server-side PBKDF2 password hash iterations.", "number", json!(items.password_iterations), json!(def.password_iterations)),
+                ]
+            },
+            {
+                "group": "two_factor",
+                "grouptoggle": "",
+                "groupdoc": "Two-Step Login (2FA)",
+                "elements": [
+                    elem("disable_2fa_remember", "Disable 2FA remember", "Disables remembering 2FA on devices.", "checkbox", json!(items.disable_2fa_remember), json!(def.disable_2fa_remember)),
+                    elem("two_factor_remember_days", "2FA remember duration (days)", "Days a remembered 2FA device stays valid.", "number", json!(items.two_factor_remember_days), json!(def.two_factor_remember_days)),
+                    elem("authenticator_disable_time_drift", "Disable TOTP time drift", "Only allow current 30-second TOTP step.", "checkbox", json!(items.authenticator_disable_time_drift), json!(def.authenticator_disable_time_drift)),
+                    elem("_enable_email_2fa", "Enable email 2FA", "Enable email two-step login.", "checkbox", json!(items.enable_email_2fa), json!(false)),
+                    elem("email_token_size", "Email token size", "Digits in email 2FA and protected-action codes.", "number", json!(items.email_token_size), json!(def.email_token_size)),
+                    elem("email_expiration_time", "Email token expiration (seconds)", "Lifetime of email OTP codes.", "number", json!(items.email_expiration_time), json!(def.email_expiration_time)),
+                    elem("email_attempts_limit", "Email token attempts limit", "Max failed attempts for email OTP codes.", "number", json!(items.email_attempts_limit), json!(def.email_attempts_limit)),
+                    elem("_enable_yubico", "Enable Yubico OTP", "Enable YubiKey OTP 2FA when credentials are set.", "checkbox", json!(items._enable_yubico), json!(def._enable_yubico)),
+                    elem("yubico_client_id", "Yubico Client ID", "Yubico Cloud API client ID.", "text", json!(items.yubico_client_id), serde_json::Value::Null),
+                    elem("yubico_secret_key", "Yubico Secret Key", "Yubico Cloud API secret key (masked).", "password", mask_secret(&items.yubico_secret_key), serde_json::Value::Null),
+                    elem("yubico_server", "Yubico Server", "Custom Yubico validation server URL.", "text", json!(items.yubico_server), serde_json::Value::Null),
+                    elem("_enable_duo", "Enable global Duo", "Enable global Duo Web SDK v4 credentials.", "checkbox", json!(items._enable_duo), json!(def._enable_duo)),
+                    elem("duo_host", "Duo API Hostname", "Global Duo API hostname.", "text", json!(items.duo_host), serde_json::Value::Null),
+                    elem("duo_ikey", "Duo Client ID (IKEY)", "Global Duo Client ID.", "text", json!(items.duo_ikey), serde_json::Value::Null),
+                    elem("duo_skey", "Duo Client Secret (SKEY)", "Global Duo Client Secret (masked).", "password", mask_secret(&items.duo_skey), serde_json::Value::Null),
+                ]
+            },
+            {
+                "group": "smtp",
+                "grouptoggle": "",
+                "groupdoc": "Email / SMTP",
+                "elements": [
+                    elem("_enable_smtp", "Enable mail", "Master toggle for outbound email.", "checkbox", json!(items._enable_smtp), json!(def._enable_smtp)),
+                    elem("smtp_host", "SMTP host", "SMTP server hostname (leave unset to use Cloudflare EMAIL binding).", "text", json!(items.smtp_host), serde_json::Value::Null),
+                    elem("smtp_security", "SMTP security", "TLS mode: starttls, force_tls, or off.", "text", json!(items.smtp_security), json!(def.smtp_security)),
+                    elem("smtp_port", "SMTP port", "SMTP server port.", "number", json!(items.smtp_port), json!(587)),
+                    elem("smtp_from", "From email address", "Sender email address for outgoing mail.", "text", json!(items.smtp_from), json!(def.smtp_from)),
+                    elem("smtp_from_name", "From display name", "Sender display name for outgoing mail.", "text", json!(items.smtp_from_name), json!(def.smtp_from_name)),
+                    elem("smtp_username", "SMTP username", "Username for SMTP authentication.", "text", json!(items.smtp_username), serde_json::Value::Null),
+                    elem("smtp_password", "SMTP password", "Password for SMTP authentication (masked).", "password", mask_secret(&items.smtp_password), serde_json::Value::Null),
+                    elem("smtp_auth_mechanism", "SMTP auth mechanisms", "Preferred SMTP AUTH mechanisms.", "text", json!(items.smtp_auth_mechanism), serde_json::Value::Null),
+                    elem("smtp_timeout", "SMTP timeout (seconds)", "SMTP socket timeout in seconds.", "number", json!(items.smtp_timeout), json!(def.smtp_timeout)),
+                    elem("helo_name", "EHLO domain name", "Domain sent in SMTP EHLO.", "text", json!(items.helo_name), serde_json::Value::Null),
+                    elem("smtp_embed_images", "Embed images in emails", "Embed header/footer logos as inline CID attachments.", "checkbox", json!(items.smtp_embed_images), json!(def.smtp_embed_images)),
+                    elem("require_device_email", "Require new device emails", "Fail logins from new devices if notification email fails.", "checkbox", json!(items.require_device_email), json!(def.require_device_email)),
+                    elem("incomplete_2fa_time_limit", "Incomplete 2FA delay (minutes)", "Minutes before abandoned 2FA login triggers an alert email.", "number", json!(items.incomplete_2fa_time_limit), json!(def.incomplete_2fa_time_limit)),
+                ]
+            },
+            {
+                "group": "sync_push",
+                "grouptoggle": "",
+                "groupdoc": "Live Sync & Mobile Push",
+                "elements": [
+                    elem("enable_websocket", "Enable WebSocket notifications", "Enable live sync over WebSockets.", "checkbox", json!(items.enable_websocket), json!(def.enable_websocket)),
+                    elem("push_enabled", "Enable push notifications", "Enable mobile push notifications via Bitwarden push relay.", "checkbox", json!(items.push_enabled), json!(def.push_enabled)),
+                    elem("push_relay_uri", "Push relay URI", "Bitwarden push relay base URL.", "text", json!(items.push_relay_uri), json!(def.push_relay_uri)),
+                    elem("push_identity_uri", "Push identity URI", "Bitwarden identity server URL for push relay.", "text", json!(items.push_identity_uri), json!(def.push_identity_uri)),
+                    elem("push_installation_id", "Push installation ID", "Bitwarden push relay installation ID.", "text", json!(items.push_installation_id), json!(def.push_installation_id)),
+                    elem("push_installation_key", "Push installation key", "Bitwarden push relay installation key (masked).", "password", mask_secret_str(&items.push_installation_key), json!("")),
+                ]
+            },
+            {
+                "group": "storage",
+                "grouptoggle": "",
+                "groupdoc": "Storage & Limits",
+                "elements": [
+                    elem("sends_allowed", "Allow Sends", "Controls whether users can create Bitwarden Sends.", "checkbox", json!(items.sends_allowed), json!(def.sends_allowed)),
+                    elem("user_attachment_limit", "Per-user attachment limit (KB)", "Max KB of attachments per user (0 disables).", "number", json!(items.user_attachment_limit), json!(def.user_attachment_limit)),
+                    elem("user_send_limit", "Per-user Send limit (KB)", "Max KB of file Sends per user (0 disables).", "number", json!(items.user_send_limit), json!(def.user_send_limit)),
+                    elem("increase_note_size_limit", "Increase note size limit", "Allow secure notes up to 100,000 characters.", "checkbox", json!(items.increase_note_size_limit), json!(def.increase_note_size_limit)),
+                ]
+            },
+            {
+                "group": "client",
+                "grouptoggle": "",
+                "groupdoc": "Clients & Website Icons",
+                "elements": [
+                    elem("icon_service", "Icon service", "Website icon redirect service.", "text", json!(items.icon_service), json!(def.icon_service)),
+                    elem("icon_redirect_code", "Icon redirect code", "HTTP status code for icon redirects.", "number", json!(items.icon_redirect_code), json!(def.icon_redirect_code)),
+                    elem("client_suppress_onboarding", "Suppress client onboarding", "Hide onboarding dialogs and upsells in clients.", "checkbox", json!(items.client_suppress_onboarding), json!(def.client_suppress_onboarding)),
+                    elem("fill_assist_rules_url", "Fill Assist Rules URL", "HTTPS URL for Fill Assist rules feed.", "text", json!(items.fill_assist_rules_url), json!(def.fill_assist_rules_url)),
+                    elem("experimental_client_feature_flags", "Experimental client feature flags", "Comma-separated feature flags enabled on clients.", "text", json!(items.experimental_client_feature_flags), json!(def.experimental_client_feature_flags)),
+                ]
+            }
+        ])
+    }
+
+    /// Returns a privacy-masked JSON snapshot of the configuration for `/admin/diagnostics/config`.
+    pub fn get_support_json(&self) -> serde_json::Value {
+        const PRIVACY_CONFIG: &[&str] = &[
+            "allowed_connect_src",
+            "allowed_iframe_ancestors",
+            "domain_origin",
+            "domain_path",
+            "domain",
+            "duo_ikey",
+            "duo_host",
+            "helo_name",
+            "push_installation_id",
+            "signups_domains_whitelist",
+            "_smtp_img_src",
+            "smtp_from_name",
+            "smtp_from",
+            "smtp_host",
+            "smtp_username",
+            "yubico_client_id",
+            "yubico_server",
+        ];
+
+        let items = self.items();
+        let mask_pass = |opt: &Option<String>| -> serde_json::Value {
+            match opt.as_deref() {
+                Some(v) if !v.is_empty() => json!("***"),
+                _ => serde_json::Value::Null,
+            }
+        };
+
+        let mut map = serde_json::Map::new();
+        map.insert("domain".into(), json!(items.domain));
+        map.insert("domain_origin".into(), json!(self.domain_origin()));
+        map.insert("domain_path".into(), json!(self.domain_path()));
+        map.insert("domain_set".into(), json!(items.domain_set));
+        map.insert("admin_token".into(), mask_pass(&items.admin_token));
+        map.insert("disable_admin_token".into(), json!(items.disable_admin_token));
+        map.insert("admin_session_lifetime".into(), json!(items.admin_session_lifetime));
+        map.insert("signups_allowed".into(), json!(items.signups_allowed));
+        map.insert("signups_domains_whitelist".into(), json!(items.signups_domains_whitelist));
+        map.insert("signups_verify".into(), json!(items.signups_verify));
+        map.insert("signups_verify_resend_time".into(), json!(items.signups_verify_resend_time));
+        map.insert("signups_verify_resend_limit".into(), json!(items.signups_verify_resend_limit));
+        map.insert("invitations_allowed".into(), json!(items.invitations_allowed));
+        map.insert("invitation_org_name".into(), json!(items.invitation_org_name));
+        map.insert("invitation_expiration_hours".into(), json!(items.invitation_expiration_hours));
+        map.insert("email_change_allowed".into(), json!(items.email_change_allowed));
+        map.insert("require_device_email".into(), json!(items.require_device_email));
+        map.insert("incomplete_2fa_time_limit".into(), json!(items.incomplete_2fa_time_limit));
+        map.insert("password_hints_allowed".into(), json!(items.password_hints_allowed));
+        map.insert("show_password_hint".into(), json!(items.show_password_hint));
+        map.insert("sends_allowed".into(), json!(items.sends_allowed));
+        map.insert("user_attachment_limit".into(), json!(items.user_attachment_limit));
+        map.insert("user_send_limit".into(), json!(items.user_send_limit));
+        map.insert("password_iterations".into(), json!(items.password_iterations));
+        map.insert("disable_2fa_remember".into(), json!(items.disable_2fa_remember));
+        map.insert("two_factor_remember_days".into(), json!(items.two_factor_remember_days));
+        map.insert("authenticator_disable_time_drift".into(), json!(items.authenticator_disable_time_drift));
+        map.insert("_enable_yubico".into(), json!(items._enable_yubico));
+        map.insert("yubico_client_id".into(), json!(items.yubico_client_id));
+        map.insert("yubico_secret_key".into(), mask_pass(&items.yubico_secret_key));
+        map.insert("yubico_server".into(), json!(sanitize_support_url(items.yubico_server.as_deref().unwrap_or(""))));
+        map.insert("_enable_duo".into(), json!(items._enable_duo));
+        map.insert("duo_host".into(), json!(items.duo_host));
+        map.insert("duo_ikey".into(), json!(items.duo_ikey));
+        map.insert("duo_skey".into(), mask_pass(&items.duo_skey));
+        map.insert("_enable_smtp".into(), json!(items._enable_smtp));
+        map.insert("email_binding_available".into(), json!(items.email_binding));
+        map.insert("smtp_host".into(), json!(items.smtp_host));
+        map.insert("smtp_security".into(), json!(items.smtp_security));
+        map.insert("smtp_port".into(), json!(items.smtp_port));
+        map.insert("smtp_from".into(), json!(items.smtp_from));
+        map.insert("smtp_from_name".into(), json!(items.smtp_from_name));
+        map.insert("smtp_username".into(), json!(items.smtp_username));
+        map.insert("smtp_password".into(), mask_pass(&items.smtp_password));
+        map.insert("smtp_auth_mechanism".into(), json!(items.smtp_auth_mechanism));
+        map.insert("smtp_timeout".into(), json!(items.smtp_timeout));
+        map.insert("helo_name".into(), json!(items.helo_name));
+        map.insert("smtp_embed_images".into(), json!(items.smtp_embed_images));
+        map.insert("_smtp_img_src".into(), json!(self._smtp_img_src()));
+        map.insert("_enable_email_2fa".into(), json!(items.enable_email_2fa));
+        map.insert("email_token_size".into(), json!(items.email_token_size));
+        map.insert("email_expiration_time".into(), json!(items.email_expiration_time));
+        map.insert("email_attempts_limit".into(), json!(items.email_attempts_limit));
+        map.insert("enable_websocket".into(), json!(items.enable_websocket));
+        map.insert("push_enabled".into(), json!(items.push_enabled));
+        map.insert("push_relay_uri".into(), json!(sanitize_support_url(&items.push_relay_uri)));
+        map.insert("push_identity_uri".into(), json!(sanitize_support_url(&items.push_identity_uri)));
+        map.insert("push_installation_id".into(), json!(items.push_installation_id));
+        map.insert(
+            "push_installation_key".into(),
+            if items.push_installation_key.is_empty() {
+                json!("")
+            } else {
+                json!("***")
+            },
+        );
+        map.insert("icon_service".into(), json!(sanitize_support_url(&items.icon_service)));
+        map.insert("icon_redirect_code".into(), json!(items.icon_redirect_code));
+        map.insert("client_suppress_onboarding".into(), json!(items.client_suppress_onboarding));
+        map.insert("fill_assist_rules_url".into(), json!(sanitize_support_url(&items.fill_assist_rules_url)));
+        map.insert("experimental_client_feature_flags".into(), json!(items.experimental_client_feature_flags));
+        map.insert("increase_note_size_limit".into(), json!(items.increase_note_size_limit));
+        map.insert("allowed_iframe_ancestors".into(), json!(items.allowed_iframe_ancestors));
+        map.insert("allowed_connect_src".into(), json!(items.allowed_connect_src));
+
+        for mask_key in PRIVACY_CONFIG {
+            if let Some(value) = map.get_mut(*mask_key)
+                && let Some(s) = value.as_str()
+            {
+                *value = privacy_mask(s).into();
+            }
+        }
+
+        serde_json::Value::Object(map)
     }
 }
 
 /// Features that are not ported yet
 #[expect(clippy::unused_self, reason = "Same accessors as upstream")]
 impl Config {
-    pub fn invitations_allowed(&self) -> bool {
-        false
-    }
-
     pub fn sso_enabled(&self) -> bool {
         false
     }
@@ -516,6 +813,17 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
 
     if cfg.invitation_expiration_hours < 1 {
         err!("`INVITATION_EXPIRATION_HOURS` has a minimum duration of 1 hour");
+    }
+
+    if cfg.admin_session_lifetime < 1 {
+        err!("`ADMIN_SESSION_LIFETIME` must be at least 1 minute");
+    }
+
+    if let Some(token) = &cfg.admin_token
+        && token.starts_with("$argon2")
+        && let Err(e) = validate_argon2_phc(token)
+    {
+        err!(e);
     }
 
     if cfg._enable_smtp {
@@ -769,16 +1077,38 @@ fn generate_smtp_img_src(embed_images: bool, domain: &str) -> String {
     }
 }
 
-static EMAIL_TEMPLATES: LazyLock<Handlebars<'static>> = LazyLock::new(load_email_templates);
+fn privacy_mask(value: &str) -> String {
+    let mut n: u16 = 0;
+    let mut colon_match = false;
+    value
+        .chars()
+        .map(|c| {
+            n += 1;
+            match c {
+                ':' if n <= 11 => {
+                    colon_match = true;
+                    c
+                }
+                '/' if n <= 13 && colon_match => c,
+                ',' => c,
+                _ => '*',
+            }
+        })
+        .collect::<String>()
+}
 
-fn load_email_templates() -> Handlebars<'static> {
+static TEMPLATES: LazyLock<Handlebars<'static>> = LazyLock::new(load_templates);
+
+fn load_templates() -> Handlebars<'static> {
     let mut hb = Handlebars::new();
     hb.set_strict_mode(true);
+    hb.register_helper("case", Box::new(case_helper));
+    hb.register_helper("to_json", Box::new(to_json));
 
     macro_rules! reg {
         ($name:expr) => {{
             let template = include_str!(concat!("static/templates/", $name, ".hbs"));
-            hb.register_template_string($name, template).expect("Valid vendored email template");
+            hb.register_template_string($name, template).expect("Valid vendored template");
         }};
         ($name:expr, $ext:expr) => {{
             reg!($name);
@@ -801,13 +1131,116 @@ fn load_email_templates() -> Handlebars<'static> {
     reg!("email/pw_hint_some", ".html");
     reg!("email/recover_twofactor", ".html");
     reg!("email/register_verify_email", ".html");
+    reg!("email/send_org_invite", ".html");
     reg!("email/smtp_test", ".html");
     reg!("email/twofactor_email", ".html");
     reg!("email/verify_email", ".html");
     reg!("email/welcome_must_verify", ".html");
     reg!("email/welcome", ".html");
 
+    macro_rules! reg_admin {
+        ($name:expr, $file:expr) => {{
+            let template = include_str!(concat!("static/admin/templates/", $file));
+            hb.register_template_string($name, template).expect("Valid vwcf admin template");
+        }};
+    }
+
+    reg_admin!("admin/base", "base.hbs");
+    reg_admin!("admin/login", "login.hbs");
+    reg_admin!("admin/settings", "settings.hbs");
+    reg_admin!("admin/users", "users.hbs");
+    reg_admin!("admin/organizations", "organizations.hbs");
+    reg_admin!("admin/diagnostics", "diagnostics.hbs");
+    reg_admin!("404", "404.hbs");
+
     hb
+}
+
+fn case_helper<'reg, 'rc>(
+    h: &Helper<'rc>,
+    r: &'reg Handlebars<'_>,
+    ctx: &'rc Context,
+    rc: &mut RenderContext<'reg, 'rc>,
+    out: &mut dyn Output,
+) -> HelperResult {
+    let param =
+        h.param(0).ok_or_else(|| RenderErrorReason::Other(String::from("Param not found for helper \"case\"")))?;
+    let value = param.value().clone();
+
+    if h.params().iter().skip(1).any(|x| x.value() == &value) {
+        h.template().map_or(Ok(()), |t| t.render(r, ctx, rc, out))
+    } else {
+        Ok(())
+    }
+}
+
+fn to_json<'reg, 'rc>(
+    h: &Helper<'rc>,
+    _r: &'reg Handlebars<'_>,
+    _ctx: &'rc Context,
+    _rc: &mut RenderContext<'reg, 'rc>,
+    out: &mut dyn Output,
+) -> HelperResult {
+    let param = h
+        .param(0)
+        .ok_or_else(|| RenderErrorReason::Other(String::from("Expected 1 parameter for \"to_json\"")))?
+        .value();
+    let json = serde_json::to_string(param)
+        .map_err(|e| RenderErrorReason::Other(format!("Can't serialize parameter to JSON: {e}")))?;
+    // Escape HTML-sensitive characters so values containing `</script>` cannot break out of
+    // `<script type="application/json">` elements.
+    let safe_json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
+    out.write(&safe_json)?;
+    Ok(())
+}
+
+/// Maximum Argon2 PHC parameters accepted for `ADMIN_TOKEN` on Cloudflare Workers (128 MiB isolate
+/// cap; `66_000` KiB accommodates Vaultwarden's documented `-k 65540` example with headroom).
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 66_000;
+pub const MAX_ARGON2_TIME_COST: u32 = 10;
+pub const MAX_ARGON2_PARALLELISM: u32 = 4;
+
+/// Parses and validates an Argon2 PHC string for `ADMIN_TOKEN`, enforcing algorithm validity and
+/// Cloudflare Workers resource bounds so misconfigured hashes fail fast at startup and login.
+pub fn validate_argon2_phc(token: &str) -> Result<argon2::password_hash::phc::PasswordHash, String> {
+    let hash = argon2::password_hash::phc::PasswordHash::new(token)
+        .map_err(|e| format!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}"))?;
+    argon2::Algorithm::try_from(hash.algorithm.as_str())
+        .map_err(|e| format!("The configured Argon2 algorithm in `ADMIN_TOKEN` is unsupported: {e}"))?;
+    let params = argon2::Params::try_from(&hash)
+        .map_err(|e| format!("The configured Argon2 PHC parameters in `ADMIN_TOKEN` are invalid: {e}"))?;
+    if params.m_cost() > MAX_ARGON2_MEMORY_KIB
+        || params.t_cost() > MAX_ARGON2_TIME_COST
+        || params.p_cost() > MAX_ARGON2_PARALLELISM
+    {
+        return Err(format!(
+            "The configured Argon2 PHC in `ADMIN_TOKEN` exceeds Cloudflare Workers resource limits \
+             (m={} KiB, t={}, p={}; max m={}, t={}, p={})",
+            params.m_cost(),
+            params.t_cost(),
+            params.p_cost(),
+            MAX_ARGON2_MEMORY_KIB,
+            MAX_ARGON2_TIME_COST,
+            MAX_ARGON2_PARALLELISM,
+        ));
+    }
+    Ok(hash)
+}
+
+/// Strips embedded credentials and query strings from URLs before exposing them in support output.
+fn sanitize_support_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains("://") {
+        return trimmed.to_owned();
+    }
+    let Ok(mut url) = Url::parse(trimmed) else {
+        return String::from("***");
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 /// Generate the correct URL for the icon service.
@@ -1104,10 +1537,33 @@ mod tests {
         };
         let mut items = default_items();
         items.signups_allowed = false;
+        items.invitations_allowed = false;
         cfg.items.set(items).ok();
 
         assert!(cfg.is_signup_disabled());
         assert!(!cfg.is_signup_allowed("alice@example.com"));
+
+        // When mail is disabled and invitations are allowed, the signup link stays visible so invited users can register.
+        let cfg_inv = Config {
+            items: OnceLock::new(),
+        };
+        let mut inv_items = default_items();
+        inv_items.signups_allowed = false;
+        inv_items.invitations_allowed = true;
+        cfg_inv.items.set(inv_items).ok();
+        assert!(!cfg_inv.is_signup_disabled());
+
+        // When mail is enabled, invitations come by email link so the signup link is hidden even with invitations allowed.
+        let cfg_mail = Config {
+            items: OnceLock::new(),
+        };
+        let mut mail_items = default_items();
+        mail_items.signups_allowed = false;
+        mail_items.invitations_allowed = true;
+        mail_items.smtp_host = Some("smtp.example.com".to_owned());
+        mail_items.smtp_from = "vault@example.com".to_owned();
+        cfg_mail.items.set(mail_items).ok();
+        assert!(cfg_mail.is_signup_disabled());
     }
 
     #[test]
@@ -1180,5 +1636,53 @@ mod tests {
         // Image source
         assert_eq!(generate_smtp_img_src(true, "https://vault.example.com"), "cid:");
         assert_eq!(generate_smtp_img_src(false, "https://vault.example.com"), "https://vault.example.com/vw_static/");
+    }
+
+    #[test]
+    fn validate_argon2_phc_enforces_workers_bounds_and_allows_upstream_example() {
+        // Vaultwarden's documented CLI example uses m=65540, t=3, p=4
+        let upstream_example =
+            "$argon2id$v=19$m=65540,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo";
+        assert!(validate_argon2_phc(upstream_example).is_ok());
+
+        // Oversized memory, iterations, parallelism, or unknown algorithm are rejected
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=131072,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=1024,t=20,p=1$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2id$v=19$m=1024,t=1,p=8$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_argon2_phc(
+                "$argon2foo$v=19$m=1024,t=1,p=1$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo"
+            )
+            .is_err()
+        );
+
+        // validate_config fails fast on oversized Argon2 ADMIN_TOKEN
+        let mut oversized = default_items();
+        oversized.admin_token = Some(
+            "$argon2id$v=19$m=131072,t=3,p=4$c29tZXNhbHRzb21lc2FsdA$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo".to_owned(),
+        );
+        assert!(validate_config(&oversized).is_err());
+
+        // Support URL sanitization strips credentials and query parameters
+        assert_eq!(
+            sanitize_support_url("https://user:secret@push.example.com/path?api_key=123#frag"),
+            "https://push.example.com/path"
+        );
+        assert_eq!(sanitize_support_url("bitwarden"), "bitwarden");
     }
 }

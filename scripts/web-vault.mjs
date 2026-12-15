@@ -22,7 +22,15 @@ const vars = wranglerConfig.vars ?? {};
 if (!isInstalled()) await install();
 mkdirSync(join(TARGET, 'css'), { recursive: true });
 writeFileSync(join(TARGET, 'css', 'vaultwarden.css'), renderCss());
+rmSync(join(TARGET, 'vw_static'), { recursive: true, force: true });
 cpSync(join(ROOT, 'src', 'static', 'images'), join(TARGET, 'vw_static'), { recursive: true });
+cpSync(join(ROOT, 'src', 'static', 'admin', 'assets'), join(TARGET, 'vw_static'), { recursive: true });
+const interFont = existsSync(join(TARGET, 'fonts'))
+  ? readdirSync(join(TARGET, 'fonts')).find((name) => /^inter\..+\.woff2$/i.test(name))
+  : null;
+if (interFont) {
+  copyFileSync(join(TARGET, 'fonts', interFont), join(TARGET, 'vw_static', 'inter.woff2'));
+}
 copyFileSync(join(TARGET, 'images', 'icon-dark.png'), join(TARGET, 'vw_static', 'vaultwarden-icon.png'));
 copyFileSync(join(TARGET, 'images', 'icons', 'favicon-32x32.png'), join(TARGET, 'vw_static', 'vaultwarden-favicon.png'));
 writeFileSync(join(TARGET, '_headers'), securityHeaders());
@@ -121,8 +129,7 @@ function renderCss() {
     sends_allowed: envBool(vars, 'SENDS_ALLOWED', true),
     remember_2fa_disabled: envBool(vars, 'DISABLE_2FA_REMEMBER', false),
     password_hints_allowed: envBool(vars, 'PASSWORD_HINTS_ALLOWED', true),
-    // Invitations are not ported yet, so signup is disabled when neither signups nor a whitelist is enabled
-    signup_disabled: !signupsAllowed && !whitelist,
+    signup_disabled: !signupsAllowed && !whitelist && (mailEnabled || !envBool(vars, 'INVITATIONS_ALLOWED', true)),
     sso_enabled: false,
     sso_only: false,
     webauthn_2fa_supported: webauthnSupported,
@@ -212,6 +219,10 @@ function securityHeaders() {
   X-Frame-Options: SAMEORIGIN
 
 /*connector.html
+  ! Content-Security-Policy
+  ! X-Frame-Options
+
+/*connector
   ! Content-Security-Policy
   ! X-Frame-Options
 `;

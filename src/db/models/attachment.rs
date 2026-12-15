@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use derive_more::{AsRef, Deref, Display, From};
 use serde_json::Value;
@@ -323,6 +325,26 @@ impl Attachment {
 
     pub fn keys_from_result(result: &worker::D1Result) -> ApiResult<Vec<String>> {
         Ok(rows::<AttachmentKeyRow>(result)?.into_iter().map(|r| r.storage_key()).collect())
+    }
+
+    pub fn stats_by_user_query(conn: &DbConn) -> Query<'_> {
+        conn.query(
+            "SELECT ciphers.user_uuid AS user_uuid, COUNT(*) AS count, COALESCE(SUM(attachments.file_size), 0) AS total_size
+            FROM attachments
+            INNER JOIN ciphers ON ciphers.uuid = attachments.cipher_uuid
+            WHERE ciphers.user_uuid IS NOT NULL AND ciphers.organization_uuid IS NULL
+            GROUP BY ciphers.user_uuid",
+        )
+    }
+
+    pub fn stats_map_from_result(result: &worker::D1Result) -> ApiResult<HashMap<UserId, (i64, i64)>> {
+        #[derive(Deserialize)]
+        struct StatsRow {
+            user_uuid: UserId,
+            count: i64,
+            total_size: i64,
+        }
+        Ok(rows::<StatsRow>(result)?.into_iter().map(|r| (r.user_uuid, (r.count, r.total_size))).collect())
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<i64> {

@@ -39,6 +39,8 @@ const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
 const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
 const EMAIL_SMTP_CHECK = process.env.VWCF_EMAIL_SMTP_CHECK === '1';
 const EMAIL_BINDING_CHECK = process.env.VWCF_EMAIL_BINDING_CHECK === '1';
+const ADMIN_CHECK = process.env.VWCF_ADMIN_CHECK === '1';
+const ADMIN_TOKEN = process.env.VWCF_ADMIN_TOKEN ?? 'e2e-admin-secret-token-0123456789';
 const LOCAL_E2E = process.env.VWCF_LOCAL_E2E === '1';
 const PUSH_INSTALL_ID = 'e2e-install-id';
 const PUSH_INSTALL_KEY = 'e2e-install-key';
@@ -3383,9 +3385,11 @@ async function testLocalWorker() {
   const state = join(dir, 'state');
   const stateSmtp = join(dir, 'state-smtp');
   const stateEmailBinding = join(dir, 'state-email-binding');
+  const stateAdmin = join(dir, 'state-admin');
   const vars = join(dir, '.env');
   const varsSmtp = join(dir, '.env.smtp');
   const varsEmailBinding = join(dir, '.env.email-binding');
+  const varsAdmin = join(dir, '.env.admin');
   const wranglerJs = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
   const pushMock = await startMockPushRelay();
   const yubicoMock = await startMockYubicoServer();
@@ -3436,6 +3440,17 @@ async function testLocalWorker() {
         `SMTP_PASSWORD=${SMTP_PASS}`,
         'SIGNUPS_VERIFY=true',
         'INCOMPLETE_2FA_TIME_LIMIT=1',
+        `ADMIN_TOKEN=${ADMIN_TOKEN}`,
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      varsAdmin,
+      [
+        `RSA_KEY=${JSON.stringify(privateKey)}`,
+        `DOMAIN=https://localhost:${LOCAL_PORT}`,
+        `ADMIN_TOKEN=${ADMIN_TOKEN}`,
+        'SIGNUPS_ALLOWED=false',
+        'INVITATIONS_ALLOWED=true',
       ].join('\n') + '\n',
     );
     writeFileSync(
@@ -3572,6 +3587,20 @@ async function testLocalWorker() {
       emailBindingOutput.includes('Attachment (inline): mail-github.png'),
       `expected inline github icon attachment in send_email output, got:\n${emailBindingOutput}`,
     );
+
+    // 5. Test the /admin panel (login, invitations with SIGNUPS_ALLOWED=false, user management,
+    //    diagnostics, 404 HTML, diagnostics WebSocket, and logout).
+    await startAndRun({
+      label: 'Starting local Worker with admin panel enabled (SIGNUPS_ALLOWED=false)',
+      persistTo: stateAdmin,
+      envFile: varsAdmin,
+      extraWranglerArgs: ['--config', r2Config],
+      childEnv: {
+        VWCF_LOCAL_E2E: '1',
+        VWCF_ADMIN_CHECK: '1',
+        VWCF_ADMIN_TOKEN: ADMIN_TOKEN,
+      },
+    });
   } finally {
     stopWorker(worker);
     await pushMock.close();
@@ -3582,6 +3611,13 @@ async function testLocalWorker() {
 }
 
 async function verifyWithoutR2() {
+  // Admin panel is disabled by default when ADMIN_TOKEN is unset
+  const disabledAdmin = await fetch(`${BASE_URL}/admin`, { headers: { connection: 'close' } });
+  assert.equal(disabledAdmin.status, 200);
+  assert.ok((await disabledAdmin.text()).includes('admin panel is disabled'));
+  const disabledAdminUsers = await fetch(`${BASE_URL}/admin/users`, { headers: { connection: 'close' } });
+  assert.equal(disabledAdminUsers.status, 404);
+
   const { masterPasswordHash } = await register();
   step('without R2 binding: Text Send works, attachments and File Sends fail cleanly without DB orphans');
   const login = await api('/identity/connect/token', {
@@ -4601,6 +4637,439 @@ async function verifyEmailSmtp() {
     },
   });
   assert.equal(loginAfterDel.status, 400);
+
+  // 9. Admin panel SMTP test & email invitation flow (invite -> resend -> register via invite token)
+  const adminLoginRes = await fetch(`${BASE_URL}/admin`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
+    body: new URLSearchParams({ token: ADMIN_TOKEN }),
+  });
+  assert.equal(adminLoginRes.status, 303);
+  assert.equal(adminLoginRes.headers.get('location'), '/admin');
+  const adminCookie = adminLoginRes.headers.get('set-cookie')?.split(';')[0];
+  assert.ok(adminCookie?.startsWith('VW_ADMIN='), `missing VW_ADMIN cookie: ${adminCookie}`);
+
+  await smtpMockApi('/__mock/reset', 'POST');
+  const testSmtpEmail = `smtp-admin-test-${randomUUID()}@example.com`;
+  const testSmtpRes = await fetch(`${BASE_URL}/admin/test/smtp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: JSON.stringify({ email: testSmtpEmail }),
+  });
+  assert.equal(testSmtpRes.status, 200, await testSmtpRes.text());
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, testSmtpEmail);
+  assert.ok(messages[0].subject.includes('SMTP Test'), `unexpected test subject: ${messages[0].subject}`);
+
+  await smtpMockApi('/__mock/reset', 'POST');
+  const invitedMail = `smtp-invited-${randomUUID()}@example.com`;
+  const inviteRes = await fetch(`${BASE_URL}/admin/invite`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: JSON.stringify({ email: invitedMail }),
+  });
+  assert.equal(inviteRes.status, 200);
+  const invitedUser = await inviteRes.json();
+  assert.equal(invitedUser.email, invitedMail);
+  assert.equal(invitedUser._status, 1);
+
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, invitedMail);
+  const inviteLink = messages[0].text.match(/#\/accept-organization\/?\?([^\s]+)/);
+  assert.ok(inviteLink, `missing accept-organization invite link:\n${messages[0].text}`);
+  const inviteParams = new URLSearchParams(inviteLink[1]);
+
+  // Resend invite before acceptance
+  await smtpMockApi('/__mock/reset', 'POST');
+  const resendRes = await fetch(`${BASE_URL}/admin/users/${invitedUser.id}/invite/resend`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+  });
+  assert.equal(resendRes.status, 200);
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].envelopeTo, invitedMail);
+
+  // Complete registration using the Bitwarden Web Vault accept-organization flow
+  const orgId = inviteParams.get('organizationId');
+  const orgUserId = inviteParams.get('organizationUserId');
+  const invToken = inviteParams.get('token');
+  const policiesRes = await api(
+    `/api/organizations/${orgId}/policies/token?token=${encodeURIComponent(invToken)}&email=${encodeURIComponent(invitedMail)}&organizationUserId=${encodeURIComponent(orgUserId)}`,
+  );
+  assert.equal(policiesRes.object, 'list');
+  assert.deepEqual(policiesRes.data, []);
+
+  const invPass = `Password-${randomUUID()}`;
+  const invMasterKey = pbkdf2Sync(invPass, invitedMail, KDF_ITERATIONS, 32, 'sha256');
+  const invHash = pbkdf2Sync(invMasterKey, invPass, 1, 32, 'sha256').toString('base64');
+  const invUserKey = randomBytes(64);
+  const invProtectedKey = encString(invUserKey, expandKey(invMasterKey, 'enc'), expandKey(invMasterKey, 'mac'));
+  await api('/identity/accounts/register/finish', {
+    json: {
+      email: invitedMail,
+      masterPasswordHash: invHash,
+      userSymmetricKey: invProtectedKey,
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+      organizationUserId: orgUserId,
+      orgInviteToken: invToken,
+    },
+  });
+
+  // Web Vault logs in and calls POST /api/organizations/{orgId}/users/{orgUserId}/accept
+  const invLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: invitedMail,
+      password: invHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'smtp-invite-e2e',
+    },
+  });
+  await api(`/api/organizations/${orgId}/users/${orgUserId}/accept`, {
+    method: 'POST',
+    token: invLogin.access_token,
+    json: { token: invToken },
+  });
+
+  // Resending after acceptance fails with 400
+  const resendAfter = await fetch(`${BASE_URL}/admin/users/${invitedUser.id}/invite/resend`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+  });
+  assert.equal(resendAfter.status, 400);
+
+  // Revoking (deleting) a pending email invite invalidates its token even when SIGNUPS_ALLOWED=true
+  await smtpMockApi('/__mock/reset', 'POST');
+  const revokedMail = `smtp-revoked-${randomUUID()}@example.com`;
+  const revokedInviteRes = await fetch(`${BASE_URL}/admin/invite`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: JSON.stringify({ email: revokedMail }),
+  });
+  assert.equal(revokedInviteRes.status, 200);
+  const revokedUser = await revokedInviteRes.json();
+  ({ messages } = await smtpMockApi('/__mock/messages'));
+  assert.equal(messages.length, 1);
+  const revokedLink = messages[0].text.match(/#\/accept-organization\/?\?([^\s]+)/);
+  assert.ok(revokedLink);
+  const revokedParams = new URLSearchParams(revokedLink[1]);
+
+  const delRevokedRes = await fetch(`${BASE_URL}/admin/users/${revokedUser.id}/delete`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: adminCookie, connection: 'close' },
+    body: '{}',
+  });
+  assert.equal(delRevokedRes.status, 200);
+
+  const revokedPolicies = await apiRaw(
+    `/api/organizations/${revokedParams.get('organizationId')}/policies/token?token=${encodeURIComponent(revokedParams.get('token'))}&email=${encodeURIComponent(revokedMail)}&organizationUserId=${encodeURIComponent(revokedParams.get('organizationUserId'))}`,
+  );
+  assert.equal(revokedPolicies.status, 400);
+
+  const revokedFinish = await apiRaw('/identity/accounts/register/finish', {
+    json: {
+      email: revokedMail,
+      masterPasswordHash: invHash,
+      userSymmetricKey: invProtectedKey,
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+      organizationUserId: revokedParams.get('organizationUserId'),
+      orgInviteToken: revokedParams.get('token'),
+    },
+  });
+  assert.equal(revokedFinish.status, 400);
+}
+
+async function verifyAdminPage() {
+  step('Admin panel: login, cookies, static assets, invitations, user management, diagnostics, logout');
+
+  // 1. Unauthenticated access: /admin renders login, /admin/users/overview returns 401 HTML with redirect, /admin/users returns 401 JSON
+  const loginPage = await fetch(`${BASE_URL}/admin`, { headers: { connection: 'close' } });
+  assert.equal(loginPage.status, 200);
+  assert.ok((await loginPage.text()).includes('Authentication key needed to continue'));
+
+  const unauthOverview = await fetch(`${BASE_URL}/admin/users/overview`, { headers: { connection: 'close' } });
+  assert.equal(unauthOverview.status, 401);
+  const unauthOverviewHtml = await unauthOverview.text();
+  assert.ok(unauthOverviewHtml.includes('value="/users/overview"'));
+
+  const unauthUsers = await fetch(`${BASE_URL}/admin/users`, { headers: { connection: 'close' } });
+  assert.equal(unauthUsers.status, 401);
+
+  // Wrong token returns 401
+  const badLogin = await fetch(`${BASE_URL}/admin`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
+    body: new URLSearchParams({ token: 'wrong-admin-token' }),
+  });
+  assert.equal(badLogin.status, 401);
+  assert.equal(badLogin.headers.get('set-cookie'), null);
+
+  // Open-redirect attempt in redirect field is ignored and falls back to PRG redirect to /admin
+  const evilRedirect = await fetch(`${BASE_URL}/admin`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
+    body: new URLSearchParams({ token: ADMIN_TOKEN, redirect: '//evil.example.com' }),
+  });
+  assert.equal(evilRedirect.status, 303);
+  assert.equal(evilRedirect.headers.get('location'), '/admin');
+
+  // Valid login with safe redirect returns 303 to /admin/users/overview and sets hardened cookie
+  const okLogin = await fetch(`${BASE_URL}/admin`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
+    body: new URLSearchParams({ token: ADMIN_TOKEN, redirect: '/users/overview' }),
+  });
+  assert.equal(okLogin.status, 303);
+  assert.equal(okLogin.headers.get('location'), '/admin/users/overview');
+  const setCookie = okLogin.headers.get('set-cookie') ?? '';
+  assert.ok(setCookie.includes('VW_ADMIN='), `missing cookie: ${setCookie}`);
+  assert.ok(setCookie.includes('HttpOnly'));
+  assert.ok(setCookie.includes('SameSite=Strict'));
+  assert.ok(setCookie.includes('Secure'));
+  assert.ok(setCookie.includes('Path=/admin'));
+  const adminCookie = setCookie.split(';')[0];
+
+  const adminFetch = (path, { method = 'GET', json, headers = {} } = {}) => {
+    const reqHeaders = { cookie: adminCookie, connection: 'close', ...headers };
+    let body;
+    if (json !== undefined) {
+      reqHeaders['content-type'] = 'application/json';
+      body = JSON.stringify(json);
+    }
+    return fetch(`${BASE_URL}${path}`, { method, redirect: 'manual', headers: reqHeaders, body });
+  };
+
+  // 2. Settings page & static assets under /vw_static/
+  const settingsRes = await adminFetch('/admin');
+  assert.equal(settingsRes.status, 200);
+  const settingsHtml = await settingsRes.text();
+  assert.ok(settingsHtml.includes('input_admin_token'));
+  assert.ok(settingsHtml.includes('input_disable_admin_token'));
+  assert.ok(settingsHtml.includes('id="smtpTest"'));
+  assert.ok(!settingsHtml.includes(ADMIN_TOKEN), 'raw ADMIN_TOKEN must never be rendered in HTML');
+
+  for (const asset of ['/vw_static/admin.js', '/vw_static/admin.css', '/vw_static/inter.woff2']) {
+    const assetRes = await fetch(`${BASE_URL}${asset}`, { headers: { connection: 'close' } });
+    assert.equal(assetRes.status, 200, `expected 200 for ${asset}`);
+  }
+
+  // State-changing endpoints enforce application/json Content-Type
+  const missingCt = await adminFetch('/admin/users/update_revision', { method: 'POST' });
+  assert.equal(missingCt.status, 415);
+
+  // Read-only config endpoints return clear 400 messages explaining Cloudflare management
+  for (const path of ['/admin/config', '/admin/config/delete', '/admin/config/backup_db']) {
+    const res = await adminFetch(path, { method: 'POST', json: {} });
+    assert.equal(res.status, 400);
+    assert.ok((await res.text()).includes('Cloudflare'));
+  }
+
+  // 3. With SIGNUPS_ALLOWED=false, uninvited signup is blocked, while admin-invited user can register
+  const uninvitedEmail = `uninvited-${randomUUID()}@example.com`;
+  const blockedSignup = await apiRaw('/identity/accounts/register/send-verification-email', {
+    json: { email: uninvitedEmail, name: 'Blocked' },
+  });
+  assert.equal(blockedSignup.status, 400);
+
+  const invitedEmail = `admin-invited-${randomUUID()}@example.com`;
+  const inviteRes = await adminFetch('/admin/invite', { method: 'POST', json: { email: invitedEmail } });
+  assert.equal(inviteRes.status, 200);
+  const invitedUser = await inviteRes.json();
+  assert.equal(invitedUser.email, invitedEmail);
+  assert.equal(invitedUser._status, 1);
+
+  // Duplicate invite returns 409 Conflict; resend returns 400 when mail is disabled
+  const dupInvite = await adminFetch('/admin/invite', { method: 'POST', json: { email: invitedEmail } });
+  assert.equal(dupInvite.status, 409);
+  const noMailResend = await adminFetch(`/admin/users/${invitedUser.id}/invite/resend`, { method: 'POST', json: {} });
+  assert.equal(noMailResend.status, 400);
+
+  // Invited user finishes signup
+  const expandKey = (mk, info) => createHmac('sha256', mk).update(`${info}\x01`).digest();
+  const userPass = `Password-${randomUUID()}`;
+  const masterKey = pbkdf2Sync(userPass, invitedEmail, KDF_ITERATIONS, 32, 'sha256');
+  const masterPasswordHash = pbkdf2Sync(masterKey, userPass, 1, 32, 'sha256').toString('base64');
+  const userKey = randomBytes(64);
+  const protectedUserKey = encString(userKey, expandKey(masterKey, 'enc'), expandKey(masterKey, 'mac'));
+  const regToken = await api('/identity/accounts/register/send-verification-email', {
+    json: { email: invitedEmail, name: 'Invited User' },
+  });
+  await api('/identity/accounts/register/finish', {
+    json: {
+      email: invitedEmail,
+      masterPasswordHash,
+      userSymmetricKey: protectedUserKey,
+      kdf: 0,
+      kdfIterations: KDF_ITERATIONS,
+      emailVerificationToken: regToken,
+    },
+  });
+
+  // Login as invited user, create a cipher, and enable Authenticator 2FA
+  const devId = randomUUID();
+  const userLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: invitedEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: devId,
+      deviceName: 'admin-e2e-browser',
+    },
+  });
+  const userToken = userLogin.access_token;
+  await api('/api/ciphers', {
+    token: userToken,
+    json: { type: 2, name: '2.admin-test-cipher', encryptedFor: invitedUser.id, secureNote: { type: 0 } },
+  });
+  const totpSetup = await api('/api/two-factor/get-authenticator', { token: userToken, json: { masterPasswordHash } });
+  const totpKey = totpSetup.authenticator.key;
+  const totpToken = generateTotp(totpKey, Math.floor(Date.now() / 1000));
+  await api('/api/two-factor/authenticator', {
+    token: userToken,
+    json: { key: totpKey, token: totpToken, userVerificationToken: totpSetup.userVerificationToken },
+  });
+
+  // 4. Users JSON, by-id, by-mail, overview
+  const usersListRes = await adminFetch('/admin/users');
+  assert.equal(usersListRes.status, 200);
+  const usersList = await usersListRes.json();
+  const foundUser = usersList.find((u) => u.id === invitedUser.id);
+  assert.ok(foundUser);
+  assert.equal(foundUser.twoFactorEnabled, true);
+  assert.equal(foundUser.userEnabled, true);
+  assert.ok(foundUser.lastActive);
+
+  const byIdRes = await adminFetch(`/admin/users/${invitedUser.id}`);
+  assert.equal(byIdRes.status, 200);
+  assert.equal((await byIdRes.json()).email, invitedEmail);
+
+  const byMailRes = await adminFetch(`/admin/users/by-mail/${encodeURIComponent(invitedEmail)}`);
+  assert.equal(byMailRes.status, 200);
+  assert.equal((await byMailRes.json()).id, invitedUser.id);
+
+  const overviewRes = await adminFetch('/admin/users/overview');
+  assert.equal(overviewRes.status, 200);
+  const overviewHtml = await overviewRes.text();
+  assert.ok(overviewHtml.includes(invitedEmail));
+  assert.ok(overviewHtml.includes('2FA'));
+
+  // 5. Remove 2FA, Deauth, Disable, Enable, Update revisions, Delete
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/remove-2fa`, { method: 'POST', json: {} })).status, 200);
+  const afterRemove2fa = await (await adminFetch(`/admin/users/${invitedUser.id}`)).json();
+  assert.equal(afterRemove2fa.twoFactorEnabled, false);
+
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/deauth`, { method: 'POST', json: {} })).status, 200);
+  assert.equal((await apiRaw('/api/accounts/profile', { token: userToken })).status, 401);
+
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/disable`, { method: 'POST', json: {} })).status, 200);
+  const disabledLogin = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: invitedEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'disabled-test',
+    },
+  });
+  assert.equal(disabledLogin.status, 400);
+  assert.ok(disabledLogin.text.includes('disabled'));
+
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/enable`, { method: 'POST', json: {} })).status, 200);
+  const reEnabledLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'password',
+      username: invitedEmail,
+      password: masterPasswordHash,
+      scope: 'api offline_access',
+      client_id: 'web',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'reenabled-test',
+    },
+  });
+  assert.ok(reEnabledLogin.access_token);
+
+  const revBefore = await api('/api/accounts/revision-date', { token: reEnabledLogin.access_token });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await adminFetch('/admin/users/update_revision', { method: 'POST', json: {} })).status, 200);
+  const revAfter = await api('/api/accounts/revision-date', { token: reEnabledLogin.access_token });
+  assert.ok(revAfter > revBefore, `expected revision date to advance (${revBefore} -> ${revAfter})`);
+
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/delete`, { method: 'POST', json: {} })).status, 200);
+  assert.equal((await adminFetch(`/admin/users/${invitedUser.id}`)).status, 404);
+
+  // 6. Organizations overview & Diagnostics
+  const orgsRes = await adminFetch('/admin/organizations/overview');
+  assert.equal(orgsRes.status, 200);
+  assert.ok((await orgsRes.text()).includes('Organizations'));
+
+  const diagRes = await adminFetch('/admin/diagnostics');
+  assert.equal(diagRes.status, 200);
+  const diagHtml = await diagRes.text();
+  assert.ok(diagHtml.includes('SQLite (Cloudflare D1)'));
+  assert.ok(diagHtml.includes('id="diagnostics_json"'));
+
+  const diagConfigRes = await adminFetch('/admin/diagnostics/config', { headers: { accept: 'application/json' } });
+  assert.equal(diagConfigRes.status, 200);
+  const diagConfig = await diagConfigRes.json();
+  assert.equal(diagConfig.admin_token, '***');
+  assert.ok(!JSON.stringify(diagConfig).includes(ADMIN_TOKEN));
+
+  for (const code of [400, 401, 403, 404]) {
+    const httpErrRes = await adminFetch(`/admin/diagnostics/http?code=${code}`);
+    assert.equal(httpErrRes.status, code);
+    assert.ok((await httpErrRes.text()).includes(`"message":"Testing error ${code} response",`));
+  }
+
+  // 404 HTML page and connector headers checked by admin diagnostics JS
+  const notFoundRes = await adminFetch('/admin/does-not-exist');
+  assert.equal(notFoundRes.status, 404);
+  assert.ok((await notFoundRes.text()).includes('return to the web-vault'));
+
+  const connectorRes = await fetch(`${BASE_URL}/webauthn-connector.html`, { redirect: 'follow' });
+  assert.equal(connectorRes.status, 200);
+  assert.equal(connectorRes.headers.get('x-frame-options'), null);
+  assert.equal(connectorRes.headers.get('content-security-policy'), null);
+
+  // Diagnostics WebSocket check (`anonymous-hub?token=admin-diagnostics`)
+  const wsUrl = `${BASE_URL.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')}/notifications/anonymous-hub?token=admin-diagnostics`;
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const timer = setTimeout(() => reject(new Error('admin-diagnostics WebSocket timed out')), 5_000);
+    ws.onopen = () => {
+      clearTimeout(timer);
+      ws.close();
+      resolve();
+    };
+    ws.onerror = (err) => {
+      clearTimeout(timer);
+      reject(new Error(`admin-diagnostics WebSocket failed: ${err?.message ?? err}`));
+    };
+  });
+
+  // 7. Logout clears cookie
+  const logoutRes = await adminFetch('/admin/logout');
+  assert.equal(logoutRes.status, 303);
+  assert.equal(logoutRes.headers.get('location'), '/admin');
+  assert.ok((logoutRes.headers.get('set-cookie') ?? '').includes('Max-Age=0'));
 }
 
 async function verifyEmailBinding() {
@@ -4636,6 +5105,9 @@ if (BASE_URL) {
   } else if (EMAIL_BINDING_CHECK) {
     await verifyEmailBinding();
     console.log('Cloudflare send_email binding checks passed');
+  } else if (ADMIN_CHECK) {
+    await verifyAdminPage();
+    console.log('Admin panel checks passed');
   } else {
     const { masterPasswordHash, publicKey } = await register();
     await tokens(masterPasswordHash);

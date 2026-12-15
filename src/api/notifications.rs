@@ -137,7 +137,22 @@ async fn anonymous_websockets_hub(uri: Uri, headers: HeaderMap, ip: ClientIp, co
 
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
-    let Some(token) = query_param_ci(&uri, "token").filter(|t| uuid::Uuid::parse_str(t).is_ok()) else {
+    let raw_token = query_param_ci(&uri, "token");
+    if raw_token.as_deref() == Some("admin-diagnostics") && CONFIG.is_admin_enabled() {
+        let is_ws = header_str(&headers, "Upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        if !is_ws {
+            err_code!("Expected WebSocket upgrade", 426)
+        }
+        let pair = worker::WebSocketPair::new()
+            .map_err(|e| Error::new("Error creating diagnostic WebSocket", e.to_string()))?;
+        pair.server.accept().map_err(|e| Error::new("Error accepting diagnostic WebSocket", e.to_string()))?;
+        drop(pair.server.close(Some(1000), Some("ok")));
+        let resp = worker::Response::from_websocket(pair.client)
+            .map_err(|e| Error::new("Error creating diagnostic WebSocket response", e.to_string()))?;
+        return Ok(Response::from(resp));
+    }
+
+    let Some(token) = raw_token.filter(|t| uuid::Uuid::parse_str(t).is_ok()) else {
         err_code!("Invalid token", 401)
     };
     let auth_request_id = AuthRequestId::from(token);

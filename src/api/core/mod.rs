@@ -13,14 +13,18 @@ pub use sends::SendData;
 
 use std::sync::LazyLock;
 
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    extract::{Path, Query},
+    routing::{get, post},
+};
 use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{Json, JsonResult, Notify, UpdateType},
-    auth::Headers,
-    db::DbConn,
+    api::{EmptyResult, Json, JsonResult, Notify, UpdateType, admin::FAKE_ADMIN_UUID},
+    auth::{Headers, decode_invite},
+    db::{DbConn, models::User},
     util::{FeatureFlagFilter, parse_experimental_client_feature_flags},
 };
 
@@ -34,7 +38,9 @@ pub fn routes() -> Router {
         .route("/config", get(config))
         .route("/webauthn", get(get_api_webauthn))
         .route("/emergency-access/trusted", get(get_emergency_access_empty))
-        .route("/emergency-access/granted", get(get_emergency_access_empty));
+        .route("/emergency-access/granted", get(get_emergency_access_empty))
+        .route("/organizations/{org_id}/policies/token", get(get_org_policies_token))
+        .route("/organizations/{org_id}/users/{org_user_id}/accept", post(accept_org_invite));
 
     Router::new()
         .merge(accounts::routes())
@@ -157,6 +163,79 @@ async fn get_emergency_access_empty(_headers: Headers) -> Json<Value> {
         "continuationToken": null,
         "object": "list"
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrgPolicyTokenQuery {
+    token: String,
+    email: Option<String>,
+    organization_user_id: Option<String>,
+}
+
+/// Compatibility endpoint for Bitwarden Web Vault's `/#/accept-organization/` flow used by admin
+/// invitation emails (`FAKE_ADMIN_UUID`). Real organizations are not ported yet.
+#[worker::send]
+async fn get_org_policies_token(
+    Path(org_id): Path<String>,
+    Query(query): Query<OrgPolicyTokenQuery>,
+    conn: DbConn,
+) -> JsonResult {
+    if org_id != FAKE_ADMIN_UUID {
+        err!("Organization doesn't exist");
+    }
+    if let Some(ref org_user_id) = query.organization_user_id
+        && org_user_id != FAKE_ADMIN_UUID
+    {
+        err!("Invalid invitation");
+    }
+    let claims = decode_invite(&query.token)?;
+    if claims.member_id != FAKE_ADMIN_UUID || claims.org_id != FAKE_ADMIN_UUID {
+        err!("Invalid invitation");
+    }
+    if let Some(ref email) = query.email
+        && !claims.email.eq_ignore_ascii_case(email)
+    {
+        err!("Email does not match invitation");
+    }
+    let Some(user) = User::find_by_mail(&claims.email, &conn).await else {
+        err!("Invitation is no longer valid");
+    };
+    if user.uuid != claims.sub {
+        err!("Invitation is no longer valid");
+    }
+    Ok(Json(json!({
+        "data": [],
+        "object": "list",
+        "continuationToken": null
+    })))
+}
+
+#[derive(Deserialize)]
+struct AcceptOrgInviteData {
+    token: String,
+}
+
+/// Compatibility endpoint for Bitwarden Web Vault's post-login acceptance of admin invitation
+/// emails (`FAKE_ADMIN_UUID`). Real organizations are not ported yet.
+#[worker::send]
+async fn accept_org_invite(
+    Path((org_id, org_user_id)): Path<(String, String)>,
+    headers: Headers,
+    data: Json<AcceptOrgInviteData>,
+) -> EmptyResult {
+    if org_id != FAKE_ADMIN_UUID || org_user_id != FAKE_ADMIN_UUID {
+        err!("Organization doesn't exist");
+    }
+    let claims = decode_invite(&data.token)?;
+    if claims.member_id != FAKE_ADMIN_UUID
+        || claims.org_id != FAKE_ADMIN_UUID
+        || claims.sub != headers.user.uuid
+        || !claims.email.eq_ignore_ascii_case(&headers.user.email)
+    {
+        err!("Invalid invitation");
+    }
+    Ok(())
 }
 
 #[worker::send]

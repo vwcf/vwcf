@@ -1,0 +1,184 @@
+<div class="page-header">
+  <div>
+    <h1 class="page-title">Users</h1>
+    <p class="page-subtitle">Manage registered accounts, invitations, two-step login, and active sessions.</p>
+  </div>
+  <div class="page-actions">
+    <button type="button" class="btn btn-secondary btn-sm" id="updateRevisions"
+      title="Bump all user revision dates so clients sync fresh vault data next time they connect.">
+      Force resync
+    </button>
+    <button type="button" class="btn btn-primary btn-sm" id="open-invite-modal">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+        <line x1="12" y1="5" x2="12" y2="19" />
+        <line x1="5" y1="12" x2="19" y2="12" />
+      </svg>
+      Invite user
+    </button>
+  </div>
+</div>
+
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Total users</div>
+    <div class="stat-value">{{page_data.summary.total_users}}</div>
+    <div class="stat-sub">{{page_data.summary.invited_users}} invited · {{page_data.summary.disabled_users}} disabled</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">2FA enabled</div>
+    <div class="stat-value">{{page_data.summary.twofactor_users}}</div>
+    <div class="stat-sub">{{page_data.summary.verified_users}} verified emails</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Vault items</div>
+    <div class="stat-value">{{page_data.summary.total_ciphers}}</div>
+    <div class="stat-sub">Encrypted personal entries</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Attachments</div>
+    <div class="stat-value">{{page_data.summary.total_attachments}}</div>
+    <div class="stat-sub">{{page_data.summary.total_attachment_size}}</div>
+  </div>
+</div>
+
+<section class="card">
+  <div class="toolbar">
+    <div class="search-box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input id="users-search" class="input" type="search" placeholder="Search users by name or email..." aria-label="Search users" />
+    </div>
+    <div class="filter-pills" role="group" aria-label="Filter users">
+      <button type="button" class="filter-pill active" data-user-filter="all">All</button>
+      <button type="button" class="filter-pill" data-user-filter="active">Active</button>
+      <button type="button" class="filter-pill" data-user-filter="invited">Invited</button>
+      <button type="button" class="filter-pill" data-user-filter="disabled">Disabled</button>
+      <button type="button" class="filter-pill" data-user-filter="2fa">2FA</button>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table id="users-table" class="table" data-mail-enabled="{{page_data.mail_enabled}}">
+      <thead>
+        <tr>
+          <th>User</th>
+          <th>Items</th>
+          <th>Attachments</th>
+          <th>Created</th>
+          <th>Last active</th>
+          <th class="text-right">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{#each page_data.users}}
+        <tr
+          data-user-row
+          data-user-search="{{name}} {{email}}"
+          data-user-status="{{_status}}"
+          data-user-enabled="{{user_enabled}}"
+          data-user-2fa="{{twoFactorEnabled}}"
+        >
+          <td>
+            <div class="user-cell">
+              <div class="avatar" data-avatar-seed="{{email}}" data-avatar-name="{{name}}" aria-hidden="true"></div>
+              <div class="user-info">
+                <div class="user-name" title="{{name}}">{{name}}</div>
+                {{#unless (eq name email)}}
+                  <div class="user-email" title="{{email}}">{{email}}</div>
+                {{/unless}}
+                <div class="badge-row">
+                  {{#unless user_enabled}}
+                    <span class="badge badge-danger">Disabled</span>
+                  {{/unless}}
+                  {{#if twoFactorEnabled}}
+                    <span class="badge badge-success">2FA</span>
+                  {{/if}}
+                  {{#if (eq _status 1)}}
+                    <span class="badge badge-warning">Invited</span>
+                  {{else}}
+                    {{#if emailVerified}}
+                      <span class="badge badge-brand">Verified</span>
+                    {{/if}}
+                  {{/if}}
+                </div>
+              </div>
+            </div>
+          </td>
+          <td><span class="meta-primary">{{cipher_count}}</span></td>
+          <td>
+            <div class="meta-primary">{{attachment_count}}</div>
+            {{#if attachment_count}}
+              <div class="meta-sub nowrap">{{attachment_size}}</div>
+            {{/if}}
+          </td>
+          <td><span class="meta-sub nowrap">{{created_at}}</span></td>
+          <td><span class="meta-sub nowrap">{{last_active}}</span></td>
+          <td class="text-right">
+            <div class="menu-wrap">
+              <button type="button" class="btn btn-ghost btn-sm" data-menu-btn aria-haspopup="menu" aria-expanded="false" aria-label="Actions for {{email}}">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <circle cx="12" cy="5" r="2" />
+                  <circle cx="12" cy="12" r="2" />
+                  <circle cx="12" cy="19" r="2" />
+                </svg>
+              </button>
+              <div class="menu-list hidden" role="menu">
+                {{#if (eq _status 1)}}
+                  {{#if ../mail_enabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="resend-invite" data-user-id="{{id}}" data-user-email="{{email}}">Resend invite email</button>
+                  <div class="menu-divider"></div>
+                  {{/if}}
+                  <button type="button" class="menu-item menu-item-danger" role="menuitem" data-user-action="revoke-invite" data-user-id="{{id}}" data-user-email="{{email}}">Revoke invitation</button>
+                {{else}}
+                  {{#if twoFactorEnabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="remove-2fa" data-user-id="{{id}}" data-user-email="{{email}}">Remove all 2FA</button>
+                  {{/if}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="deauth" data-user-id="{{id}}" data-user-email="{{email}}">Deauthorize sessions</button>
+                  {{#if user_enabled}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="disable" data-user-id="{{id}}" data-user-email="{{email}}">Disable user</button>
+                  {{else}}
+                  <button type="button" class="menu-item" role="menuitem" data-user-action="enable" data-user-id="{{id}}" data-user-email="{{email}}">Enable user</button>
+                  {{/if}}
+                  <div class="menu-divider"></div>
+                  <button type="button" class="menu-item menu-item-danger" role="menuitem" data-user-action="delete" data-user-id="{{id}}" data-user-email="{{email}}">Delete user</button>
+                {{/if}}
+              </div>
+            </div>
+          </td>
+        </tr>
+        {{/each}}
+        <tr id="users-empty-filter" class="hidden">
+          <td colspan="6" class="empty-state">No users match your search or filter.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<dialog id="invite-modal" class="modal">
+  <form id="inviteUserForm">
+    <div class="modal-header">
+      <h3 class="modal-title">Invite user</h3>
+      <button type="button" class="callout-close" data-invite-close aria-label="Close">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label class="label" for="inviteEmail">Email address</label>
+        <input id="inviteEmail" class="input" type="email" placeholder="user@example.com" required spellcheck="false" />
+      </div>
+      <p class="card-desc">
+        {{#if page_data.mail_enabled}}
+          An invitation email with a registration link will be sent to this address.
+        {{else}}
+          Email is not configured — this creates an invitation record allowing the user to register even when signups are disabled.
+        {{/if}}
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-secondary btn-sm" data-invite-close>Cancel</button>
+      <button type="submit" class="btn btn-primary btn-sm">{{#if page_data.mail_enabled}}Send invite{{else}}Create invite{{/if}}</button>
+    </div>
+  </form>
+</dialog>

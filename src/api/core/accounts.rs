@@ -20,7 +20,7 @@ use crate::{
         },
         master_password_policy, register_push_device, unregister_push_device,
     },
-    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_verify_email},
+    auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
     crypto,
     db::{
         DbConn,
@@ -102,6 +102,9 @@ pub struct RegisterData {
     master_password_hint: Option<String>,
 
     email_verification_token: Option<String>,
+    organization_user_id: Option<String>,
+    #[serde(alias = "token")]
+    org_invite_token: Option<String>,
 }
 
 impl RegisterData {
@@ -234,9 +237,11 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     }
 
     // First, validate the provided verification tokens
-    let email_verified = match &data.email_verification_token {
+    let mut invite_claims = None;
+    let mut email_verified = match (&data.email_verification_token, &data.organization_user_id, &data.org_invite_token)
+    {
         // Normal user registration, when email verification is required
-        Some(email_verification_token) => {
+        (Some(email_verification_token), None, None) => {
             let claims = crate::auth::decode_register_verify(email_verification_token)?;
             if claims.sub != data.email {
                 err!("Email verification token does not match email");
@@ -245,6 +250,26 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             // During this call we don't get the name, so extract it from the claims
             name = claims.name;
             claims.verified
+        }
+
+        // Admin / org invite token registration
+        (None, Some(organization_user_id), Some(org_invite_token)) => {
+            if !CONFIG.invitations_allowed() {
+                err!("Invitations are not allowed");
+            }
+            let claims = decode_invite(org_invite_token)?;
+
+            if !claims.email.eq_ignore_ascii_case(&data.email) {
+                err!("Claim email does not match email");
+            }
+
+            if &claims.member_id != organization_user_id {
+                err!("Claim org_user_id does not match organization_user_id");
+            }
+
+            invite_claims = Some(claims);
+            name = None;
+            true
         }
 
         _ => {
@@ -265,33 +290,46 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    let mut user = match User::find_by_mail(&email, &conn).await {
-        Some(user) => {
-            if !user.password_hash.is_empty() {
-                err!("Registration not allowed or user already exists")
-            }
-
-            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
-                user
-            } else {
-                err!("Registration not allowed or user already exists")
-            }
+    let signup_allowed = CONFIG.is_signup_allowed(&email);
+    let mut requires_invitation_claim = false;
+    let (mut user, is_existing_pending) = if let Some(user) = User::find_by_mail(&email, &conn).await {
+        if !user.password_hash.is_empty() {
+            err!("Registration not allowed or user already exists")
         }
-        None => {
-            // Order is important here; the invitation check must come first
-            // because the vaultwarden admin can invite anyone, regardless
-            // of other signup restrictions.
-            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
-                User::new(&email, None)
+
+        if let Some(ref claims) = invite_claims {
+            if claims.email.eq_ignore_ascii_case(&email) && claims.sub == user.uuid {
+                email_verified = true;
+                (user, true)
             } else {
-                err!("Registration not allowed or user already exists")
+                err!("Registration email does not match invite email")
             }
+        } else if signup_allowed {
+            (user, true)
+        } else if CONFIG.invitations_allowed() && Invitation::find_by_mail(&email, &conn).await.is_some() {
+            requires_invitation_claim = true;
+            (user, true)
+        } else {
+            err!("Registration not allowed or user already exists")
+        }
+    } else {
+        // A signed invite token must match an existing pending user row; if the admin revoked
+        // (deleted) the pending user, never fall back to open signups with `email_verified = true`.
+        if invite_claims.is_some() {
+            err!("Invitation is no longer valid")
+        }
+        if signup_allowed {
+            (User::new(&email, None), false)
+        } else if CONFIG.invitations_allowed() && Invitation::find_by_mail(&email, &conn).await.is_some() {
+            requires_invitation_claim = true;
+            (User::new(&email, None), false)
+        } else {
+            err!("Registration not allowed or user already exists")
         }
     };
 
-    // Make sure we don't leave a lingering invitation.
-    Invitation::take(&email, &conn).await;
-
+    // Validate KDF and password before claiming/removing any invitation so validation errors
+    // do not burn a pending user's invite.
     set_kdf_data(&mut user, data.kdf())?;
 
     user.apply_password_change(&data.hash(), Some(data.key()), true, None).await?;
@@ -311,18 +349,32 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         user.verified_at = Some(Utc::now().naive_utc());
     }
 
+    // Atomically write the user (guarded by `length(password_hash) = 0` for existing pending rows,
+    // `ON CONFLICT (email) DO NOTHING` for new users, and `EXISTS (invitations)` when claiming an
+    // invitation) and remove any matching invitation row in a single D1 transaction.
+    let write_query = if is_existing_pending {
+        user.finalize_pending_query(&conn, requires_invitation_claim)?
+    } else {
+        user.insert_new_query(&conn, requires_invitation_claim)?
+    };
+    let results = conn.batch_results(vec![write_query, Invitation::delete_query(&email, &conn)]).await?;
+    if !User::was_updated(&results[0])? {
+        err!("Registration not allowed or user already exists")
+    }
+
     if CONFIG.mail_enabled() {
         if CONFIG.signups_verify() && !email_verified {
             if let Err(e) = mail::send_welcome_must_verify(&user.email, &user.uuid).await {
                 error!("Error sending welcome email: {e:#?}");
             }
             user.last_verifying_at = Some(user.created_at);
+            if let Err(e) = user.save(&conn).await {
+                error!("Error updating last_verifying_at: {e:#?}");
+            }
         } else if let Err(e) = mail::send_welcome(&user.email).await {
             error!("Error sending welcome email: {e:#?}");
         }
     }
-
-    user.save(&conn).await?;
 
     Ok(Json(json!({
       "object": "registerFinish",
@@ -1253,7 +1305,7 @@ async fn post_delete_recover_token(
     delete_user_and_cleanup(&user, &conn, &nt).await
 }
 
-async fn delete_user_and_cleanup(user: &User, conn: &DbConn, nt: &Notify) -> EmptyResult {
+pub(crate) async fn delete_user_and_cleanup(user: &User, conn: &DbConn, nt: &Notify) -> EmptyResult {
     // Capture active push UUIDs and stored R2 keys atomically in the same batch right before deleting rows.
     let capture_push = CONFIG.push_enabled();
     let capture_r2 = storage::is_configured();

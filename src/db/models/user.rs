@@ -287,6 +287,12 @@ impl User {
     pub fn reset_stamp_exception(&mut self) {
         self.stamp_exception = None;
     }
+
+    /// Resets the security stamp and clears any stamp exception in memory.
+    pub fn reset_security_stamp(&mut self) {
+        self.security_stamp = get_uuid();
+        self.reset_stamp_exception();
+    }
 }
 
 /// Database methods
@@ -365,7 +371,6 @@ impl User {
         }
 
         self.updated_at = Utc::now().naive_utc();
-
         Ok(conn
             .query(
                 "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
@@ -416,6 +421,134 @@ impl User {
             .bind(&self.avatar_color)
             .bind(&self.external_id)
             .bind(&self.key_id))
+    }
+
+    /// Inserts a brand-new user row without overwriting an existing account on `email` conflict,
+    /// returning `uuid` only if inserted. When `require_invitation` is true, also requires a
+    /// matching row in `invitations` in the same SQL statement so registration and invite
+    /// consumption are atomic when batched.
+    pub fn insert_new_query<'a>(&mut self, conn: &'a DbConn, require_invitation: bool) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+        let sql = if require_invitation {
+            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                key_id)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32
+            WHERE EXISTS (SELECT 1 FROM invitations WHERE email = ?8)
+            ON CONFLICT (email) DO NOTHING
+            RETURNING uuid"
+        } else {
+            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                key_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+            ON CONFLICT (email) DO NOTHING
+            RETURNING uuid"
+        };
+
+        Ok(conn
+            .query(sql)
+            .bind(&self.uuid)
+            .bind(self.enabled)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(self.verified_at)
+            .bind(self.last_verifying_at)
+            .bind(self.login_verify_count)
+            .bind(&self.email)
+            .bind(&self.email_new)
+            .bind(&self.email_new_token)
+            .bind(&self.name)
+            .bind(&self.password_hash)
+            .bind(&self.salt)
+            .bind(self.password_iterations)
+            .bind(&self.password_hint)
+            .bind(&self.akey)
+            .bind(&self.private_key)
+            .bind(&self.public_key)
+            .bind(&self._totp_secret)
+            .bind(&self.totp_recover)
+            .bind(&self.security_stamp)
+            .bind(&self.stamp_exception)
+            .bind(&self.equivalent_domains)
+            .bind(&self.excluded_globals)
+            .bind(self.client_kdf_type)
+            .bind(self.client_kdf_iter)
+            .bind(self.client_kdf_memory)
+            .bind(self.client_kdf_parallelism)
+            .bind(&self.api_key)
+            .bind(&self.avatar_color)
+            .bind(&self.external_id)
+            .bind(&self.key_id))
+    }
+
+    /// Finalizes an existing pending (invited) user row only while it still exists and has an empty
+    /// `password_hash`, preventing both concurrent double-registration and resurrecting a revoked
+    /// invitation.
+    pub fn finalize_pending_query<'a>(&mut self, conn: &'a DbConn, require_invitation: bool) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
+        }
+
+        self.updated_at = Utc::now().naive_utc();
+        let sql = if require_invitation {
+            "UPDATE users
+            SET updated_at = ?2, verified_at = ?3, last_verifying_at = ?4, name = ?5, password_hash = ?6,
+                salt = ?7, password_iterations = ?8, password_hint = ?9, akey = ?10, private_key = ?11,
+                public_key = ?12, security_stamp = ?13, stamp_exception = ?14, client_kdf_type = ?15,
+                client_kdf_iter = ?16, client_kdf_memory = ?17, client_kdf_parallelism = ?18
+            WHERE uuid = ?1
+              AND length(password_hash) = 0
+              AND EXISTS (SELECT 1 FROM invitations WHERE email = ?19)
+            RETURNING uuid"
+        } else {
+            "UPDATE users
+            SET updated_at = ?2, verified_at = ?3, last_verifying_at = ?4, name = ?5, password_hash = ?6,
+                salt = ?7, password_iterations = ?8, password_hint = ?9, akey = ?10, private_key = ?11,
+                public_key = ?12, security_stamp = ?13, stamp_exception = ?14, client_kdf_type = ?15,
+                client_kdf_iter = ?16, client_kdf_memory = ?17, client_kdf_parallelism = ?18
+            WHERE uuid = ?1
+              AND length(password_hash) = 0
+            RETURNING uuid"
+        };
+
+        let q = conn
+            .query(sql)
+            .bind(&self.uuid)
+            .bind(self.updated_at)
+            .bind(self.verified_at)
+            .bind(self.last_verifying_at)
+            .bind(&self.name)
+            .bind(&self.password_hash)
+            .bind(&self.salt)
+            .bind(self.password_iterations)
+            .bind(&self.password_hint)
+            .bind(&self.akey)
+            .bind(&self.private_key)
+            .bind(&self.public_key)
+            .bind(&self.security_stamp)
+            .bind(&self.stamp_exception)
+            .bind(self.client_kdf_type)
+            .bind(self.client_kdf_iter)
+            .bind(self.client_kdf_memory)
+            .bind(self.client_kdf_parallelism);
+        Ok(if require_invitation {
+            q.bind(&self.email)
+        } else {
+            q
+        })
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
@@ -478,6 +611,62 @@ impl User {
 
     pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?").bind(Utc::now().naive_utc()).bind(uuid)
+    }
+
+    /// Targeted admin deauth update (`security_stamp` + `updated_at` only) so concurrent user edits
+    /// are preserved and deleted users cannot be recreated.
+    pub fn update_security_stamp_query<'a>(uuid: &UserId, security_stamp: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE users
+            SET security_stamp = ?1, stamp_exception = NULL, updated_at = ?2
+            WHERE uuid = ?3
+            RETURNING uuid",
+        )
+        .bind(security_stamp)
+        .bind(Utc::now().naive_utc())
+        .bind(uuid)
+    }
+
+    /// Targeted admin enable/disable update. When disabling, also rotates `security_stamp`.
+    pub fn update_enabled_query<'a>(
+        uuid: &UserId,
+        enabled: bool,
+        new_security_stamp: Option<&str>,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        if let Some(stamp) = new_security_stamp {
+            conn.query(
+                "UPDATE users
+                SET enabled = ?1, security_stamp = ?2, stamp_exception = NULL, updated_at = ?3
+                WHERE uuid = ?4
+                RETURNING uuid",
+            )
+            .bind(enabled)
+            .bind(stamp)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+        } else {
+            conn.query(
+                "UPDATE users
+                SET enabled = ?1, updated_at = ?2
+                WHERE uuid = ?3
+                RETURNING uuid",
+            )
+            .bind(enabled)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+        }
+    }
+
+    /// Targeted admin 2FA recovery clear so concurrent user edits are preserved.
+    pub fn clear_totp_recover_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("UPDATE users SET totp_recover = NULL, updated_at = ?1 WHERE uuid = ?2 RETURNING uuid")
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+    }
+
+    pub fn was_updated(result: &worker::D1Result) -> ApiResult<bool> {
+        Self::was_row_updated(result, "Error updating user")
     }
 
     /// Sets `totp_recover` only when it is currently `NULL` and the user has an active 2FA
@@ -635,6 +824,33 @@ impl User {
         Self::find_by_uuid_query(uuid, conn).first().await.ok().flatten()
     }
 
+    pub fn get_all_query(conn: &DbConn) -> Query<'_> {
+        conn.query("SELECT * FROM users ORDER BY created_at ASC")
+    }
+
+    pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
+        conn.query("UPDATE users SET updated_at = ?")
+            .bind(Utc::now().naive_utc())
+            .execute()
+            .await
+            .map_res("Error updating user revisions")
+    }
+
+    pub async fn last_active(&self, conn: &DbConn) -> Option<NaiveDateTime> {
+        #[derive(Deserialize)]
+        struct LastActiveRow {
+            #[serde(deserialize_with = "sqlite::opt_datetime")]
+            last_active: Option<NaiveDateTime>,
+        }
+        conn.query("SELECT MAX(updated_at) AS last_active FROM devices WHERE user_uuid = ?")
+            .bind(&self.uuid)
+            .first::<LastActiveRow>()
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.last_active)
+    }
+
     /// Resolves a user from a device identifier only when a single user has a pending 2FA login
     /// on that device; returns `None` if zero or multiple users match so codes are never sent to
     /// the wrong account.
@@ -656,12 +872,22 @@ impl User {
 }
 
 impl Invitation {
-    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.query("DELETE FROM invitations WHERE email = ?")
-            .bind(self.email)
-            .execute()
-            .await
-            .map_res("Error deleting invitation")
+    pub fn new(email: &str) -> Self {
+        Self {
+            email: email.to_lowercase(),
+        }
+    }
+
+    pub fn save_query<'a>(&self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
+        if !crate::util::is_valid_email(&self.email) {
+            err!(format!("Invitation email {} is not a valid email address", self.email.escape_debug()))
+        }
+        Ok(conn
+            .query(
+                "INSERT OR IGNORE INTO invitations (email)
+                SELECT ?1 WHERE EXISTS (SELECT 1 FROM users WHERE email = ?1 AND length(password_hash) = 0)",
+            )
+            .bind(&self.email))
     }
 
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
@@ -669,11 +895,8 @@ impl Invitation {
         conn.query("SELECT * FROM invitations WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
     }
 
-    pub async fn take(mail: &str, conn: &DbConn) -> bool {
-        match Self::find_by_mail(mail, conn).await {
-            Some(invitation) => invitation.delete(conn).await.is_ok(),
-            None => false,
-        }
+    pub fn delete_query<'a>(mail: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query("DELETE FROM invitations WHERE email = ?").bind(mail.to_lowercase())
     }
 }
 

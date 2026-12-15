@@ -17,9 +17,9 @@ use url::Url;
 use crate::{
     CONFIG,
     api::EmptyResult,
-    auth::{encode_jwt, generate_delete_claims, generate_verify_email_claims},
+    auth::{encode_jwt, generate_delete_claims, generate_invite_claims, generate_verify_email_claims},
     crypto,
-    db::models::{Device, DeviceType, UserId},
+    db::models::{Device, DeviceType, User, UserId},
     error::Error,
     util::{is_valid_email, upcase_first},
 };
@@ -332,6 +332,73 @@ pub async fn send_protected_action_token(address: &str, token: &str) -> EmptyRes
     )?;
 
     send_email(address, &subject, body_html, body_text).await
+}
+
+pub async fn send_test(address: &str) -> EmptyResult {
+    let (subject, body_html, body_text) = get_text(
+        "email/smtp_test",
+        json!({
+            "url": CONFIG.domain(),
+            "img_src": CONFIG._smtp_img_src(),
+        }),
+    )?;
+
+    send_email(address, &subject, body_html, body_text).await
+}
+
+pub async fn send_invite(
+    user: &User,
+    org_id: &str,
+    member_id: &str,
+    org_name: &str,
+    invited_by_email: Option<String>,
+) -> EmptyResult {
+    let claims = generate_invite_claims(
+        user.uuid.clone(),
+        user.email.clone(),
+        org_id.to_owned(),
+        member_id.to_owned(),
+        invited_by_email,
+    )?;
+    let invite_token = encode_jwt(&claims).await;
+    let mut query = Url::parse("https://query.builder").unwrap();
+    {
+        let mut query_params = query.query_pairs_mut();
+        query_params
+            .append_pair("email", &user.email)
+            .append_pair("organizationName", org_name)
+            .append_pair("organizationId", org_id)
+            .append_pair("organizationUserId", member_id)
+            .append_pair("token", &invite_token);
+
+        if CONFIG.sso_enabled() && CONFIG.sso_only() {
+            query_params.append_pair("orgSsoIdentifier", org_id);
+        }
+
+        // The web vault requires both of these parameters to be present.
+        query_params.append_pair("initOrganization", "false");
+        let org_user_has_existing_user = if user.private_key.is_some() {
+            "true"
+        } else {
+            "false"
+        };
+        query_params.append_pair("orgUserHasExistingUser", org_user_has_existing_user);
+    }
+
+    let Some(query_string) = query.query() else {
+        err!("Failed to build invite URL query parameters")
+    };
+
+    let (subject, body_html, body_text) = get_text(
+        "email/send_org_invite",
+        json!({
+            "url": format!("{}/#/accept-organization/?{query_string}", CONFIG.domain()),
+            "img_src": CONFIG._smtp_img_src(),
+            "org_name": org_name,
+        }),
+    )?;
+
+    send_email(&user.email, &subject, body_html, body_text).await
 }
 
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
