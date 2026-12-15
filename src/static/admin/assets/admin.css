@@ -269,6 +269,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 html,
 body {
   margin: 0;
@@ -321,27 +325,18 @@ code {
 }
 
 /* ============================================================
- * Theme-aware brand logo
+ * Centered vwcf SVG wordmark
  * ============================================================ */
-.logo-dark {
-  display: none;
+.brand-logo {
+  display: block;
+  width: auto;
+  height: 22px;
+  color: currentColor;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .logo-light {
-    display: none;
-  }
-  :root:not([data-theme="light"]) .logo-dark {
-    display: inline-block;
-  }
-}
-
-:root[data-theme="dark"] .logo-light {
-  display: none;
-}
-
-:root[data-theme="dark"] .logo-dark {
-  display: inline-block;
+.auth-brand .brand-logo {
+  height: 30px;
+  color: var(--fg-heading);
 }
 
 /* ============================================================
@@ -1264,6 +1259,7 @@ code {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .kv-val {
@@ -1271,7 +1267,19 @@ code {
   text-align: right;
   color: var(--fg-heading);
   font-weight: 500;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.kv-row-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.kv-val-left {
+  text-align: left;
+  font-weight: 400;
 }
 
 .kv-stack {
@@ -1280,6 +1288,11 @@ code {
   align-items: flex-end;
   gap: 3px;
   font-size: 12.5px;
+}
+
+.kv-stack-left {
+  align-items: flex-start;
+  text-align: left;
 }
 
 .support-pre {

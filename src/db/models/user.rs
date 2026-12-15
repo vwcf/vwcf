@@ -366,30 +366,52 @@ impl User {
     }
 
     pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
+        self.save_query_inner(conn, false)
+    }
+
+    fn save_query_inner<'a>(&mut self, conn: &'a DbConn, only_if_pending: bool) -> ApiResult<Query<'a>> {
         if !crate::util::is_valid_email(&self.email) {
             err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
         }
 
         self.updated_at = Utc::now().naive_utc();
+        let sql = if only_if_pending {
+            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                key_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
+                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
+                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
+                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
+                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
+                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
+                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32
+            WHERE length(users.password_hash) = 0"
+        } else {
+            "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
+                login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
+                password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
+                security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
+                client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
+                key_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
+            ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
+                last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
+                email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
+                password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
+                totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
+                excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
+                client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32"
+        };
 
         Ok(conn
-            .query(
-                "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
-                    login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
-                    password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
-                    security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
-                    client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
-                    key_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-                ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
-                    last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
-                    email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
-                    password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
-                    totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
-                    excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
-                    client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
-            )
+            .query(sql)
             .bind(&self.uuid)
             .bind(self.enabled)
             .bind(self.created_at)
@@ -426,6 +448,13 @@ impl User {
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.save_query(conn)?.execute().await.map_res("Error saving user")
+    }
+
+    /// Saves a newly registering user, refusing to overwrite an existing user that already has a
+    /// `password_hash` (so concurrent registration attempts on a pending invite cannot race).
+    pub async fn save_if_pending(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        let changed = self.save_query_inner(conn, true)?.execute().await?;
+        Ok(changed > 0)
     }
 
     /// Builds the queries that delete the user and all owned rows in foreign-key-safe order.
@@ -484,6 +513,62 @@ impl User {
 
     pub fn update_revision_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("UPDATE users SET updated_at = ? WHERE uuid = ?").bind(Utc::now().naive_utc()).bind(uuid)
+    }
+
+    /// Targeted admin deauth update (`security_stamp` + `updated_at` only) so concurrent user edits
+    /// are preserved and deleted users cannot be recreated.
+    pub fn update_security_stamp_query<'a>(uuid: &UserId, security_stamp: &str, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE users
+            SET security_stamp = ?1, stamp_exception = NULL, updated_at = ?2
+            WHERE uuid = ?3
+            RETURNING uuid",
+        )
+        .bind(security_stamp)
+        .bind(Utc::now().naive_utc())
+        .bind(uuid)
+    }
+
+    /// Targeted admin enable/disable update. When disabling, also rotates `security_stamp`.
+    pub fn update_enabled_query<'a>(
+        uuid: &UserId,
+        enabled: bool,
+        new_security_stamp: Option<&str>,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        if let Some(stamp) = new_security_stamp {
+            conn.query(
+                "UPDATE users
+                SET enabled = ?1, security_stamp = ?2, stamp_exception = NULL, updated_at = ?3
+                WHERE uuid = ?4
+                RETURNING uuid",
+            )
+            .bind(enabled)
+            .bind(stamp)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+        } else {
+            conn.query(
+                "UPDATE users
+                SET enabled = ?1, updated_at = ?2
+                WHERE uuid = ?3
+                RETURNING uuid",
+            )
+            .bind(enabled)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+        }
+    }
+
+    /// Targeted admin 2FA recovery clear so concurrent user edits are preserved.
+    pub fn clear_totp_recover_query<'a>(uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query("UPDATE users SET totp_recover = NULL, updated_at = ?1 WHERE uuid = ?2 RETURNING uuid")
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+    }
+
+    pub fn was_updated(result: &worker::D1Result) -> ApiResult<bool> {
+        Self::was_row_updated(result, "Error updating user")
     }
 
     /// Sets `totp_recover` only when it is currently `NULL` and the user has an active 2FA
@@ -702,24 +787,20 @@ impl Invitation {
         Ok(conn.query("INSERT OR IGNORE INTO invitations (email) VALUES (?)").bind(&self.email))
     }
 
-    pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        conn.query("DELETE FROM invitations WHERE email = ?")
-            .bind(self.email)
-            .execute()
-            .await
-            .map_res("Error deleting invitation")
-    }
-
     pub async fn find_by_mail(mail: &str, conn: &DbConn) -> Option<Self> {
         let lower_mail = mail.to_lowercase();
         conn.query("SELECT * FROM invitations WHERE email = ?").bind(lower_mail).first().await.ok().flatten()
     }
 
+    /// Atomically deletes the invitation row for `mail` and returns `true` only if a row was
+    /// actually removed (so concurrent callers cannot both claim the same invitation).
     pub async fn take(mail: &str, conn: &DbConn) -> bool {
-        match Self::find_by_mail(mail, conn).await {
-            Some(invitation) => invitation.delete(conn).await.is_ok(),
-            None => false,
-        }
+        let lower_mail = mail.to_lowercase();
+        conn.query("DELETE FROM invitations WHERE email = ?")
+            .bind(lower_mail)
+            .execute()
+            .await
+            .is_ok_and(|changes| changes > 0)
     }
 }
 

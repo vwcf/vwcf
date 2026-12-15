@@ -496,7 +496,13 @@
     // DNS check
     const ipv4 = /^(25[0-5]|2[0-4]\d|[01]?\d\d?)(\.(25[0-5]|2[0-4]\d|[01]?\d\d?)){3}$/;
     const dnsOk = ipv4.test(dj.dns_resolved || "");
-    setBadge("dns-badge", dnsOk ? "Ok" : "Error", dnsOk ? "badge-success" : "badge-danger");
+    if (dnsOk) {
+      setBadge("dns-badge", "Ok", "badge-success");
+    } else if (dj.has_http_access) {
+      setBadge("dns-badge", "DoH unavailable", "badge-warning");
+    } else {
+      setBadge("dns-badge", "Error", "badge-danger");
+    }
 
     // Domain & HTTPS check
     const browserUrl = window.location.href.toLowerCase();

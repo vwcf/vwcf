@@ -4799,10 +4799,11 @@ async function verifyAdminPage() {
   const missingCt = await adminFetch('/admin/users/update_revision', { method: 'POST' });
   assert.equal(missingCt.status, 415);
 
-  // Read-only config endpoints return clear 400 messages
+  // Read-only config endpoints return clear 400 messages explaining Cloudflare management
   for (const path of ['/admin/config', '/admin/config/delete', '/admin/config/backup_db']) {
     const res = await adminFetch(path, { method: 'POST', json: {} });
     assert.equal(res.status, 400);
+    assert.ok((await res.text()).includes('Cloudflare'));
   }
 
   // 3. With SIGNUPS_ALLOWED=false, uninvited signup is blocked, while admin-invited user can register
@@ -4934,7 +4935,11 @@ async function verifyAdminPage() {
   });
   assert.ok(reEnabledLogin.access_token);
 
+  const revBefore = await api('/api/accounts/revision-date', { token: reEnabledLogin.access_token });
+  await new Promise((r) => setTimeout(r, 20));
   assert.equal((await adminFetch('/admin/users/update_revision', { method: 'POST', json: {} })).status, 200);
+  const revAfter = await api('/api/accounts/revision-date', { token: reEnabledLogin.access_token });
+  assert.ok(revAfter > revBefore, `expected revision date to advance (${revBefore} -> ${revAfter})`);
 
   assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/delete`, { method: 'POST', json: {} })).status, 200);
   assert.equal((await adminFetch(`/admin/users/${invitedUser.id}`)).status, 404);
@@ -4962,10 +4967,15 @@ async function verifyAdminPage() {
     assert.ok((await httpErrRes.text()).includes(`"message":"Testing error ${code} response",`));
   }
 
-  // 404 HTML page checked by admin_diagnostics.js
+  // 404 HTML page and connector headers checked by admin diagnostics JS
   const notFoundRes = await adminFetch('/admin/does-not-exist');
   assert.equal(notFoundRes.status, 404);
   assert.ok((await notFoundRes.text()).includes('return to the web-vault'));
+
+  const connectorRes = await fetch(`${BASE_URL}/webauthn-connector.html`, { redirect: 'follow' });
+  assert.equal(connectorRes.status, 200);
+  assert.equal(connectorRes.headers.get('x-frame-options'), null);
+  assert.equal(connectorRes.headers.get('content-security-policy'), null);
 
   // Diagnostics WebSocket check (`anonymous-hub?token=admin-diagnostics`)
   const wsUrl = `${BASE_URL.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')}/notifications/anonymous-hub?token=admin-diagnostics`;

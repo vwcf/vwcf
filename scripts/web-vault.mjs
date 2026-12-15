@@ -221,5 +221,9 @@ function securityHeaders() {
 /*connector.html
   ! Content-Security-Policy
   ! X-Frame-Options
+
+/*connector
+  ! Content-Security-Policy
+  ! X-Frame-Options
 `;
 }

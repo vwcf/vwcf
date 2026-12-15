@@ -285,6 +285,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
+    let signup_allowed = CONFIG.is_signup_allowed(&email);
+    let mut requires_invitation_claim = false;
     let mut user = match User::find_by_mail(&email, &conn).await {
         Some(user) => {
             if !user.password_hash.is_empty() {
@@ -293,23 +295,26 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
             if let Some(token) = data.org_invite_token.as_ref() {
                 let claims = decode_invite(token)?;
-                if claims.email.eq_ignore_ascii_case(&email) {
+                if claims.email.eq_ignore_ascii_case(&email) && claims.sub == user.uuid {
                     email_verified = true;
                     user
                 } else {
                     err!("Registration email does not match invite email")
                 }
-            } else if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
+            } else if signup_allowed {
+                user
+            } else if CONFIG.invitations_allowed() && Invitation::find_by_mail(&email, &conn).await.is_some() {
+                requires_invitation_claim = true;
                 user
             } else {
                 err!("Registration not allowed or user already exists")
             }
         }
         None => {
-            // Order is important here; the invitation check must come first
-            // because the vaultwarden admin can invite anyone, regardless
-            // of other signup restrictions.
-            if Invitation::take(&email, &conn).await || CONFIG.is_signup_allowed(&email) {
+            if signup_allowed {
+                User::new(&email, None)
+            } else if CONFIG.invitations_allowed() && Invitation::find_by_mail(&email, &conn).await.is_some() {
+                requires_invitation_claim = true;
                 User::new(&email, None)
             } else {
                 err!("Registration not allowed or user already exists")
@@ -317,9 +322,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         }
     };
 
-    // Make sure we don't leave a lingering invitation.
-    Invitation::take(&email, &conn).await;
-
+    // Validate KDF and password before claiming/removing any invitation so validation errors
+    // do not burn a pending user's invite.
     set_kdf_data(&mut user, data.kdf())?;
 
     user.apply_password_change(&data.hash(), Some(data.key()), true, None).await?;
@@ -339,18 +343,33 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         user.verified_at = Some(Utc::now().naive_utc());
     }
 
+    // Atomically claim the invitation row and save the pending user so concurrent registrations
+    // cannot both succeed or overwrite an already-registered user.
+    if requires_invitation_claim {
+        if !Invitation::take(&email, &conn).await {
+            err!("Registration not allowed or user already exists")
+        }
+    } else {
+        Invitation::take(&email, &conn).await;
+    }
+
+    if !user.save_if_pending(&conn).await? {
+        err!("Registration not allowed or user already exists")
+    }
+
     if CONFIG.mail_enabled() {
         if CONFIG.signups_verify() && !email_verified {
             if let Err(e) = mail::send_welcome_must_verify(&user.email, &user.uuid).await {
                 error!("Error sending welcome email: {e:#?}");
             }
             user.last_verifying_at = Some(user.created_at);
+            if let Err(e) = user.save(&conn).await {
+                error!("Error updating last_verifying_at: {e:#?}");
+            }
         } else if let Err(e) = mail::send_welcome(&user.email).await {
             error!("Error sending welcome email: {e:#?}");
         }
     }
-
-    user.save(&conn).await?;
 
     Ok(Json(json!({
       "object": "registerFinish",

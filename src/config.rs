@@ -677,7 +677,7 @@ impl Config {
         map.insert("_enable_yubico".into(), json!(items._enable_yubico));
         map.insert("yubico_client_id".into(), json!(items.yubico_client_id));
         map.insert("yubico_secret_key".into(), mask_pass(&items.yubico_secret_key));
-        map.insert("yubico_server".into(), json!(items.yubico_server));
+        map.insert("yubico_server".into(), json!(sanitize_support_url(items.yubico_server.as_deref().unwrap_or(""))));
         map.insert("_enable_duo".into(), json!(items._enable_duo));
         map.insert("duo_host".into(), json!(items.duo_host));
         map.insert("duo_ikey".into(), json!(items.duo_ikey));
@@ -702,8 +702,8 @@ impl Config {
         map.insert("email_attempts_limit".into(), json!(items.email_attempts_limit));
         map.insert("enable_websocket".into(), json!(items.enable_websocket));
         map.insert("push_enabled".into(), json!(items.push_enabled));
-        map.insert("push_relay_uri".into(), json!(items.push_relay_uri));
-        map.insert("push_identity_uri".into(), json!(items.push_identity_uri));
+        map.insert("push_relay_uri".into(), json!(sanitize_support_url(&items.push_relay_uri)));
+        map.insert("push_identity_uri".into(), json!(sanitize_support_url(&items.push_identity_uri)));
         map.insert("push_installation_id".into(), json!(items.push_installation_id));
         map.insert(
             "push_installation_key".into(),
@@ -713,10 +713,10 @@ impl Config {
                 json!("***")
             },
         );
-        map.insert("icon_service".into(), json!(items.icon_service));
+        map.insert("icon_service".into(), json!(sanitize_support_url(&items.icon_service)));
         map.insert("icon_redirect_code".into(), json!(items.icon_redirect_code));
         map.insert("client_suppress_onboarding".into(), json!(items.client_suppress_onboarding));
-        map.insert("fill_assist_rules_url".into(), json!(items.fill_assist_rules_url));
+        map.insert("fill_assist_rules_url".into(), json!(sanitize_support_url(&items.fill_assist_rules_url)));
         map.insert("experimental_client_feature_flags".into(), json!(items.experimental_client_feature_flags));
         map.insert("increase_note_size_limit".into(), json!(items.increase_note_size_limit));
         map.insert("allowed_iframe_ancestors".into(), json!(items.allowed_iframe_ancestors));
@@ -1187,8 +1187,27 @@ fn to_json<'reg, 'rc>(
         .value();
     let json = serde_json::to_string(param)
         .map_err(|e| RenderErrorReason::Other(format!("Can't serialize parameter to JSON: {e}")))?;
-    out.write(&json)?;
+    // Escape HTML-sensitive characters so values containing `</script>` cannot break out of
+    // `<script type="application/json">` elements.
+    let safe_json = json.replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
+    out.write(&safe_json)?;
     Ok(())
+}
+
+/// Strips embedded credentials and query strings from URLs before exposing them in support output.
+fn sanitize_support_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.contains("://") {
+        return trimmed.to_owned();
+    }
+    let Ok(mut url) = Url::parse(trimmed) else {
+        return String::from("***");
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
 }
 
 /// Generate the correct URL for the icon service.

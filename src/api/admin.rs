@@ -147,7 +147,13 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 fn admin_subpath(path: &str) -> &str {
-    path.strip_prefix("/admin").unwrap_or(path)
+    let domain_path = CONFIG.domain_path();
+    let without_domain = if domain_path.is_empty() {
+        path
+    } else {
+        path.strip_prefix(&domain_path).unwrap_or(path)
+    };
+    without_domain.strip_prefix("/admin").unwrap_or(without_domain)
 }
 
 fn wants_json(headers: &HeaderMap, path: &str) -> bool {
@@ -255,13 +261,39 @@ fn render_admin_page() -> ApiResult<Html<String>> {
     Ok(Html(text))
 }
 
+const MAX_ARGON2_MEMORY_KIB: u32 = 65_536;
+const MAX_ARGON2_TIME_COST: u32 = 10;
+const MAX_ARGON2_PARALLELISM: u32 = 4;
+
 fn validate_token_against(configured: Option<&str>, candidate: &str) -> bool {
     match configured {
         None => false,
         Some(t) if t.starts_with("$argon2") => {
             use argon2::password_hash::{PasswordVerifier, phc::PasswordHash};
             match PasswordHash::new(t) {
-                Ok(h) => argon2::Argon2::default().verify_password(candidate.trim().as_bytes(), &h).is_ok(),
+                Ok(h) => {
+                    let Ok(params) = argon2::Params::try_from(&h) else {
+                        error!("The configured Argon2 PHC parameters in `ADMIN_TOKEN` are invalid");
+                        return false;
+                    };
+                    if params.m_cost() > MAX_ARGON2_MEMORY_KIB
+                        || params.t_cost() > MAX_ARGON2_TIME_COST
+                        || params.p_cost() > MAX_ARGON2_PARALLELISM
+                    {
+                        error!(
+                            "The configured Argon2 PHC in `ADMIN_TOKEN` exceeds Cloudflare Workers resource limits \
+                             (m={} KiB, t={}, p={}; max m={}, t={}, p={})",
+                            params.m_cost(),
+                            params.t_cost(),
+                            params.p_cost(),
+                            MAX_ARGON2_MEMORY_KIB,
+                            MAX_ARGON2_TIME_COST,
+                            MAX_ARGON2_PARALLELISM,
+                        );
+                        return false;
+                    }
+                    argon2::Argon2::default().verify_password(candidate.trim().as_bytes(), &h).is_ok()
+                }
                 Err(e) => {
                     error!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}");
                     false
@@ -451,10 +483,12 @@ async fn invite_user(headers: HeaderMap, _token: AdminToken, data: Json<InviteDa
     let mut user = User::new(email, None);
 
     if CONFIG.mail_enabled() {
+        // Persist the pending user before sending the invite link so the recipient never receives
+        // a link for an unsaved account.
+        user.save(&conn).await.map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
         mail::send_invite(&user, FAKE_ADMIN_UUID, FAKE_ADMIN_UUID, &CONFIG.invitation_org_name(), None)
             .await
             .map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
-        user.save(&conn).await.map_err(|e| e.with_code(StatusCode::INTERNAL_SERVER_ERROR.as_u16()))?;
     } else {
         let invitation = Invitation::new(&user.email);
         let queries = vec![invitation.save_query(&conn)?, user.save_query(&conn)?];
@@ -643,9 +677,13 @@ async fn deauth_user(headers: HeaderMap, user_id: UserId, _token: AdminToken, co
     });
     queries.push(Device::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
-    queries.push(user.save_query(&conn)?);
+    let update_idx = queries.len();
+    queries.push(User::update_security_stamp_query(&user.uuid, &user.security_stamp, &conn));
 
     let results = conn.batch_results(queries).await?;
+    if !User::was_updated(&results[update_idx])? {
+        err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16());
+    }
     let push_ids = match push_idx {
         Some(idx) => Device::push_uuids_from_result(&results[idx])?,
         None => Vec::new(),
@@ -673,11 +711,15 @@ async fn disable_user(
         queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
         queries.len() - 1
     });
-    queries.push(user.save_query(&conn)?);
+    let update_idx = queries.len();
+    queries.push(User::update_enabled_query(&user.uuid, false, Some(&user.security_stamp), &conn));
     queries.push(Device::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
 
     let results = conn.batch_results(queries).await?;
+    if !User::was_updated(&results[update_idx])? {
+        err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16());
+    }
     let push_ids = match push_idx {
         Some(idx) => Device::push_uuids_from_result(&results[idx])?,
         None => Vec::new(),
@@ -689,22 +731,28 @@ async fn disable_user(
 #[worker::send]
 async fn enable_user(headers: HeaderMap, user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
     require_json_content_type(&headers)?;
-    let mut user = get_user_or_404(&user_id, &conn).await?;
-    user.enabled = true;
-    user.save(&conn).await
+    let user = get_user_or_404(&user_id, &conn).await?;
+    let results = conn.batch_results(vec![User::update_enabled_query(&user.uuid, true, None, &conn)]).await?;
+    if !User::was_updated(&results[0])? {
+        err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16());
+    }
+    Ok(())
 }
 
 #[worker::send]
 async fn remove_2fa(headers: HeaderMap, user_id: UserId, _token: AdminToken, conn: DbConn) -> EmptyResult {
     require_json_content_type(&headers)?;
-    let mut user = get_user_or_404(&user_id, &conn).await?;
-    user.totp_recover = None;
+    let user = get_user_or_404(&user_id, &conn).await?;
     let queries = vec![
         TwoFactor::delete_all_by_user_query(&user.uuid, &conn),
         Device::clear_twofactor_remember_by_user_query(&user.uuid, &conn),
-        user.save_query(&conn)?,
+        User::clear_totp_recover_query(&user.uuid, &conn),
     ];
-    conn.batch(queries).await
+    let results = conn.batch_results(queries).await?;
+    if !User::was_updated(&results[2])? {
+        err_code!("User doesn't exist", StatusCode::NOT_FOUND.as_u16());
+    }
+    Ok(())
 }
 
 #[worker::send]
@@ -881,13 +929,18 @@ async fn get_dns_resolved(has_http_access: bool) -> String {
         data: String,
     }
 
-    if has_http_access
-        && let Ok(body) =
-            fetch_text("https://cloudflare-dns.com/dns-query?name=github.com&type=A", "application/dns-json").await
-        && let Ok(parsed) = serde_json::from_str::<DohResponse>(&body)
-        && let Some(ans) = parsed.answer.into_iter().find(|a| a.rtype == 1)
-    {
-        return ans.data;
+    if has_http_access {
+        for url in [
+            "https://cloudflare-dns.com/dns-query?name=github.com&type=A",
+            "https://dns.google/resolve?name=github.com&type=A",
+        ] {
+            if let Ok(body) = fetch_text(url, "application/dns-json").await
+                && let Ok(parsed) = serde_json::from_str::<DohResponse>(&body)
+                && let Some(ans) = parsed.answer.into_iter().find(|a| a.rtype == 1)
+            {
+                return ans.data;
+            }
+        }
     }
     String::from("Unable to resolve domain name.")
 }

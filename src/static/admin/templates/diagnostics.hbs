@@ -27,7 +27,7 @@
       </div>
       <div class="kv-row">
         <dt class="kv-key">Database</dt>
-        <dd class="kv-val">{{page_data.db_type}} <span class="meta-sub mono">{{page_data.db_version}}</span></dd>
+        <dd class="kv-val">{{page_data.db_type}}{{#if page_data.db_version}} <span class="meta-sub mono">{{page_data.db_version}}</span>{{/if}}</dd>
       </div>
       <div class="kv-row">
         <dt class="kv-key">Runtime</dt>
@@ -105,23 +105,23 @@
           <span>NTP: {{page_data.ntp_time}}</span>
         </dd>
       </div>
-      <div class="kv-row">
+      <div class="kv-row kv-row-stacked">
         <dt class="kv-key">
           <span>Domain &amp; HTTPS</span>
           <span id="domain-badge" class="badge badge-gray">Checking</span>
           <span id="https-badge" class="badge badge-gray">Checking</span>
         </dt>
-        <dd class="kv-val kv-stack mono">
-          <span>{{page_data.admin_url}}</span>
-          <span class="meta-sub" id="domain-browser-string"></span>
+        <dd class="kv-val kv-stack kv-stack-left mono">
+          <span>Server: {{page_data.admin_url}}</span>
+          <span class="meta-sub">Browser: <span id="domain-browser-string">...</span></span>
         </dd>
       </div>
-      <div class="kv-row">
+      <div class="kv-row kv-row-stacked">
         <dt class="kv-key">
           <span>HTTP &amp; Security Headers</span>
           <span id="http-badge" class="badge badge-gray">Checking</span>
         </dt>
-        <dd class="kv-val meta-sub" id="http-response-errors">Running checks...</dd>
+        <dd class="kv-val kv-val-left meta-sub" id="http-response-errors">Running checks...</dd>
       </div>
       {{#if page_data.invalid_feature_flags}}
       <div class="kv-row">
