@@ -6,6 +6,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono is required by worker and matches upstream Vaultwarden" },
+]
 
 [sources]
 unknown-registry = "deny"

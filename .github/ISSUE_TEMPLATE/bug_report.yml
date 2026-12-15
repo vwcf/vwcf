@@ -30,7 +30,8 @@ body:
         - Sync / Push / Attachments / Email
         - Web vault
         - Upstream Vaultwarden sync
-        - Deploy / Configuration / Docs
+        - Deploy / Configuration
+        - Documentation
         - Other
     validations:
       required: true
