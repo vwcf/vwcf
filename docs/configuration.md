@@ -1,11 +1,17 @@
 # Configuration
 
-vwcf uses Vaultwarden's settings, with the same names. Set them as variables of the Worker:
-in the Cloudflare dashboard, open **Workers & Pages** → **vwcf** → **Settings** →
-**Variables and Secrets**. Deploys keep them. Changes apply within a few seconds.
+vwcf uses Vaultwarden's settings, with the same names. You can manage them in three ways:
 
-You can also set them under `vars` in `wrangler.jsonc`. Those values replace the ones from the
-dashboard on every deploy.
+- **Cloudflare dashboard:** open **Workers & Pages** → **vwcf** → **Settings** → **Variables and
+  Secrets**. Deploys keep them. Changes apply within a few seconds.
+- **GitHub Actions (`production` environment):** add any variable prefixed with `WORKER_` (for
+  example `WORKER_SIGNUPS_ALLOWED`, `WORKER_DOMAIN`, `WORKER__ENABLE_SMTP`) under **Settings** →
+  **Environments** → **`production`** → **Environment variables**, and secrets (`WORKER_ADMIN_TOKEN`,
+  `WORKER_SMTP_PASSWORD`, etc.) under **Environment secrets**, then run **Deploy**.
+- **Local CLI / TUI:** run `sh deploy.sh config` (`.\deploy.ps1 config`).
+
+You can also set them under `vars` in `wrangler.jsonc` when deploying from a local checkout. Those
+values override the dashboard values on every deploy.
 
 ## Settings
 
@@ -69,15 +75,19 @@ dashboard on every deploy.
 
 `SIGNUPS_ALLOWED`, `SIGNUPS_DOMAINS_WHITELIST`, `INVITATIONS_ALLOWED`, `ICON_SERVICE`, `PASSWORD_HINTS_ALLOWED`,
 `SENDS_ALLOWED`, `DISABLE_2FA_REMEMBER`, `_ENABLE_YUBICO`, `YUBICO_CLIENT_ID`, `_ENABLE_SMTP`,
-`SMTP_HOST`, `_ENABLE_EMAIL_2FA`, `EMAIL_CHANGE_ALLOWED`, and `DOMAIN` also change the web
-vault's static CSS or headers. For that part, set them in `wrangler.jsonc` and deploy.
+`SMTP_HOST`, `_ENABLE_EMAIL_2FA`, `EMAIL_CHANGE_ALLOWED`, and `DOMAIN` also affect the web
+vault's static CSS or `_headers`. Prebuilt release bundles ship with default static CSS and
+headers; to bake custom values into those static files, set them under `vars` in `wrangler.jsonc`
+and deploy from source.
 
 ## Admin page
 
-The admin page at `/admin` is disabled by default. To enable it, set the `ADMIN_TOKEN` secret:
+The admin page at `/admin` is disabled by default. To enable it, set the `ADMIN_TOKEN` secret via
+the Cloudflare dashboard, as `WORKER_ADMIN_TOKEN` in your `production` GitHub environment secrets,
+or with the local CLI:
 
 ```sh
-pnpm exec wrangler secret put ADMIN_TOKEN
+sh deploy.sh config set-secret ADMIN_TOKEN --generate
 ```
 
 A long random token (for example `openssl rand -base64 48`) is compared in constant time and works
@@ -100,14 +110,13 @@ vwcf supports two outbound email transports:
    - Use `SMTP_SECURITY=starttls` (port `587`, default) or `SMTP_SECURITY=force_tls` (port `465`).
      Cloudflare blocks outbound connections to port `25` in production and always validates TLS
      certificates against trusted CAs.
-2. **Cloudflare Email Service binding** (`send_email` in `wrangler.jsonc`; sending to arbitrary
-   recipients requires the Workers Paid plan):
+2. **Cloudflare Email Service binding** (`EMAIL` binding; sending to arbitrary recipients requires
+   the Workers Paid plan):
    - Onboard your sending domain in **Email Service** in the Cloudflare dashboard.
-   - Uncomment the `send_email` section in `wrangler.jsonc` (binding `EMAIL`), set `SMTP_FROM` to
-     an address on your verified sending domain, and run `pnpm run deploy`. Keep `send_email` in
-     `wrangler.jsonc` so subsequent deploys preserve the binding.
-   - Leave `SMTP_HOST` unset so vwcf uses the `EMAIL` binding (if both are configured, `SMTP_HOST`
-     takes precedence).
+   - Enable the `EMAIL` binding via `ENABLE_EMAIL_BINDING=true` in GitHub Actions, `bindings email enable`
+     in the local CLI/TUI, or uncommenting `send_email` in `wrangler.jsonc` when deploying from source.
+   - Set `SMTP_FROM` to an address on your verified sending domain, and leave `SMTP_HOST` unset so
+     vwcf uses the `EMAIL` binding (if both are configured, `SMTP_HOST` takes precedence).
 
 Note: incomplete two-step login warning emails are dispatched by the Worker's hourly cron trigger
 when `DOMAIN` is configured.
@@ -119,9 +128,8 @@ encrypted blobs in Cloudflare R2:
 
 1. Enable **R2 Object Storage** in the Cloudflare dashboard (includes a 10 GB/month free tier;
    Cloudflare requires a payment method on file to activate R2).
-2. Uncomment the `r2_buckets` section in `wrangler.jsonc` (binding `STORAGE`, bucket `vwcf`) and
-   run `pnpm run deploy`. Keep `r2_buckets` in `wrangler.jsonc` so subsequent deploys preserve the
-   binding.
+2. Enable the `STORAGE` binding via `ENABLE_R2=true` in GitHub Actions, `bindings r2 enable` in the
+   local CLI/TUI, or uncommenting `r2_buckets` in `wrangler.jsonc` when deploying from source.
 
 Cloudflare Workers Free limits single HTTP request bodies to 100 MiB. Expired Sends past their
 deletion date, expired auth requests, and expired 2FA challenges / Duo contexts are purged
@@ -131,7 +139,7 @@ automatically every hour by the Worker's cron trigger.
 
 | Secret | Description |
 | --- | --- |
-| `RSA_KEY` | The key that signs login sessions, created by `pnpm run deploy`. Changing it logs out every device. |
+| `RSA_KEY` | The key that signs login sessions, created automatically on first deploy. Changing it logs out every device. |
 | `ADMIN_TOKEN` | Enables the `/admin` panel. Accepts a high-entropy random secret (Free plan) or an Argon2 PHC string (Paid plan). |
 | `PUSH_INSTALLATION_KEY` | Installation key for Bitwarden's push relay, required when `PUSH_ENABLED` is `true`. |
 | `YUBICO_SECRET_KEY` | Yubico Cloud secret key, required when `YUBICO_CLIENT_ID` is set. |

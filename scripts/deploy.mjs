@@ -1,26 +1,272 @@
-// Deploys vwcf: prepares the web vault, applies new D1 migrations, deploys the Worker and
-// creates its RSA_KEY secret if it has none yet.
+// Deploys vwcf: prepares the web vault (unless --prebuilt), ensures D1/R2 exist,
+// applies new D1 migrations, deploys the Worker and ensures RSA_KEY (and optional
+// WORKER_* / ADMIN_TOKEN secrets) are set.
 //
-// On the first deploy, wrangler creates the D1 database, so the migrations run right after it.
+// Optional environment overrides (used by GitHub Actions `production` environment so
+// forks never need to edit wrangler.jsonc):
+//   WORKER_NAME           Worker script name (default: wrangler.jsonc `name`, "vwcf")
+//   D1_DATABASE_NAME      D1 database name (default: WORKER_NAME or "vwcf")
+//   ENABLE_R2             "true" to attach R2 bucket binding STORAGE
+//   R2_BUCKET_NAME        R2 bucket name when ENABLE_R2=true (default: WORKER_NAME)
+//   ENABLE_EMAIL_BINDING  "true" to attach Cloudflare Email Service binding EMAIL
+//   CUSTOM_DOMAIN         Custom domain hostname (e.g. vault.example.com)
+//   GITHUB_VARS_JSON      JSON map of GitHub Actions `vars`; any `WORKER_<KEY>` (except
+//                         `WORKER_NAME`) is forwarded to the Worker as plain-text `<KEY>`
+//   WORKER_<SECRET>       Optional Worker secrets uploaded via setup.mjs (WORKER_RSA_KEY,
+//                         WORKER_ADMIN_TOKEN, WORKER_PUSH_INSTALLATION_KEY,
+//                         WORKER_YUBICO_SECRET_KEY, WORKER_DUO_SKEY, WORKER_SMTP_PASSWORD)
 
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, run, wrangler } from './lib.mjs';
+import { ROOT, extractWorkerPrefixed, readCargoVersion, readWranglerConfig, run, wrangler } from './lib.mjs';
 
-const inherit = { stdio: 'inherit' };
-const migrate = () => wrangler(['d1', 'migrations', 'apply', 'DB', '--remote'], { ...inherit, env: { ...process.env, CI: 'true' } });
+const prebuilt = process.argv.includes('--prebuilt');
+const deployConfigPath = join(ROOT, '.wrangler.deploy.json');
+const RESERVED_WORKER_VARS = new Set(['WORKER_NAME']);
 
-run(process.execPath, [join(ROOT, 'scripts', 'web-vault.mjs')], inherit);
-
-let migrated = true;
-try {
-  migrate();
-} catch {
-  // The database doesn't exist before the first deploy
-  migrated = false;
+// Keep Worker secret env vars isolated to setup.mjs; strip them from web-vault and wrangler deploy.
+const baseEnv = { ...process.env };
+for (const secretEnv of [
+  'ADMIN_TOKEN',
+  'WORKER_RSA_KEY',
+  'WORKER_ADMIN_TOKEN',
+  'WORKER_PUSH_INSTALLATION_KEY',
+  'WORKER_YUBICO_SECRET_KEY',
+  'WORKER_DUO_SKEY',
+  'WORKER_SMTP_PASSWORD',
+]) {
+  delete baseEnv[secretEnv];
 }
 
-wrangler(['deploy'], inherit);
+const inherit = { stdio: 'inherit', env: baseEnv };
 
-if (!migrated) migrate();
+function envTrim(name) {
+  return (process.env[name] ?? '').trim();
+}
 
-run(process.execPath, [join(ROOT, 'scripts', 'setup.mjs')], inherit);
+function isTruthy(name) {
+  const val = envTrim(name).toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
+function parseJsonLoose(text) {
+  const start = text.search(/[{\[]/);
+  if (start === -1) throw new Error('No JSON payload in output');
+  return JSON.parse(text.slice(start));
+}
+
+function normalizeHostname(raw) {
+  let value = raw.trim();
+  if (!value) return '';
+  if (/^https?:\/\//i.test(value)) {
+    value = new URL(value).hostname;
+  }
+  return value.replace(/\/.*$/, '').toLowerCase();
+}
+
+function buildDeployConfig(workerVars) {
+  const config = readWranglerConfig();
+  delete config.$schema;
+
+  if (prebuilt) {
+    delete config.build;
+  }
+
+  const baseName = config.name || 'vwcf';
+  const workerName = envTrim('WORKER_NAME') || baseName;
+  config.name = workerName;
+
+  if (Array.isArray(config.d1_databases) && config.d1_databases.length > 0) {
+    const defaultDbName = envTrim('WORKER_NAME') ? workerName : config.d1_databases[0].database_name || workerName;
+    config.d1_databases[0].database_name = envTrim('D1_DATABASE_NAME') || defaultDbName;
+  }
+
+  if (isTruthy('ENABLE_R2')) {
+    const bucketName = envTrim('R2_BUCKET_NAME') || workerName;
+    config.r2_buckets ??= [];
+    if (!config.r2_buckets.some((b) => b.binding === 'STORAGE')) {
+      config.r2_buckets.push({ binding: 'STORAGE', bucket_name: bucketName });
+    }
+  }
+
+  if (isTruthy('ENABLE_EMAIL_BINDING')) {
+    config.send_email ??= [];
+    if (!config.send_email.some((b) => b.name === 'EMAIL')) {
+      config.send_email.push({ name: 'EMAIL' });
+    }
+  }
+
+  const customDomain = normalizeHostname(envTrim('CUSTOM_DOMAIN'));
+  if (customDomain) {
+    config.routes ??= [];
+    if (!config.routes.some((r) => typeof r === 'object' && r.pattern === customDomain && r.custom_domain)) {
+      config.routes.push({ pattern: customDomain, custom_domain: true });
+    }
+  }
+
+  if (Object.keys(workerVars).length > 0) {
+    config.vars = { ...(config.vars ?? {}), ...workerVars };
+  }
+
+  return { config, customDomain };
+}
+
+function ensureD1Database(dbName) {
+  const lookup = () => {
+    const out = wrangler(['d1', 'info', dbName, '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: baseEnv });
+    const info = parseJsonLoose(out);
+    return info.uuid || info.database_id || null;
+  };
+
+  try {
+    const id = lookup();
+    if (id) return id;
+  } catch {
+    // Database does not exist yet (or lookup failed)
+  }
+
+  try {
+    console.log(`Creating D1 database "${dbName}"...`);
+    wrangler(['d1', 'create', dbName], { stdio: 'inherit', env: { ...baseEnv, CI: 'true' } });
+    return lookup();
+  } catch {
+    // Fall back to wrangler deploy's built-in provisioning
+    return null;
+  }
+}
+
+function ensureR2Bucket(bucketName) {
+  try {
+    wrangler(['r2', 'bucket', 'info', bucketName, '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: baseEnv });
+    return;
+  } catch {
+    // Bucket does not exist yet
+  }
+
+  try {
+    console.log(`Creating R2 bucket "${bucketName}"...`);
+    wrangler(['r2', 'bucket', 'create', bucketName], { stdio: 'inherit', env: { ...baseEnv, CI: 'true' } });
+  } catch {
+    // Let wrangler deploy report any R2 activation/permission error clearly
+  }
+}
+
+function runWranglerDeploy(configPath) {
+  const bin = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+  const res = spawnSync(process.execPath, [bin, 'deploy', '--config', configPath], {
+    cwd: ROOT,
+    env: baseEnv,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  if (res.status !== 0) {
+    throw new Error(`wrangler deploy exited with status ${res.status ?? 'unknown'}`);
+  }
+  const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+  const match = combined.match(/https:\/\/[a-z0-9.-]+\.workers\.dev/i);
+  return match ? match[0] : null;
+}
+
+function writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVars }) {
+  const vaultUrl = customDomain
+    ? `https://${customDomain}`
+    : (workerVars.DOMAIN ? workerVars.DOMAIN.replace(/\/+$/, '') : workersDevUrl);
+
+  const outputPath = process.env.GITHUB_OUTPUT;
+  if (outputPath && vaultUrl && !/[\r\n]/.test(vaultUrl)) {
+    appendFileSync(outputPath, `url=${vaultUrl}\n`, 'utf8');
+  }
+
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+  if (!summaryPath) return;
+
+  const version = readCargoVersion();
+  const r2Bucket = config.r2_buckets?.find((b) => b.binding === 'STORAGE')?.bucket_name;
+  const hasEmail = Boolean(config.send_email?.some((b) => b.name === 'EMAIL'));
+  const dbName = config.d1_databases?.[0]?.database_name ?? 'vwcf';
+  const varNames = Object.keys(workerVars).sort();
+
+  const lines = [
+    `## vwcf ${version} deployed`,
+    '',
+    `| Setting | Value |`,
+    `| --- | --- |`,
+    `| Worker | \`${config.name}\` |`,
+    `| Deploy mode | ${prebuilt ? 'Prebuilt release bundle' : 'Built from source'} |`,
+    `| D1 database | \`${dbName}\` |`,
+    `| R2 storage | ${r2Bucket ? `Enabled (\`${r2Bucket}\`)` : 'Disabled'} |`,
+    `| Email binding | ${hasEmail ? 'Enabled (`EMAIL`)' : 'Disabled'} |`,
+    ...(varNames.length > 0 ? [`| Synced \`WORKER_*\` vars | ${varNames.map((n) => `\`${n}\``).join(', ')} |`] : []),
+    ...(vaultUrl ? [`| Vault URL | ${vaultUrl} |`] : []),
+    ...(customDomain && workersDevUrl ? [`| workers.dev URL | ${workersDevUrl} |`] : []),
+    '',
+    '### Next steps (first deploy)',
+    '1. Open your vault URL and create your account.',
+    '2. Disable public sign-ups by setting `WORKER_SIGNUPS_ALLOWED` to `false` in your `production` GitHub environment (and re-running Deploy), or setting `SIGNUPS_ALLOWED` to `false` in the Cloudflare dashboard.',
+    ...(customDomain && !workerVars.DOMAIN
+      ? [`3. Set \`WORKER_DOMAIN\` (or the Cloudflare \`DOMAIN\` variable) to \`https://${customDomain}\` so email links and background tasks use your custom domain.`]
+      : []),
+    '',
+  ];
+  appendFileSync(summaryPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+const workerVars = extractWorkerPrefixed(process.env.GITHUB_VARS_JSON, RESERVED_WORKER_VARS);
+if (Object.keys(workerVars).length > 0) {
+  console.log(`Applying WORKER_* variables: ${Object.keys(workerVars).sort().join(', ')}`);
+}
+
+if (!prebuilt) {
+  run(process.execPath, [join(ROOT, 'scripts', 'web-vault.mjs')], {
+    stdio: 'inherit',
+    env: { ...baseEnv, ...workerVars },
+  });
+} else {
+  for (const required of [join(ROOT, 'build', 'index.js'), join(ROOT, 'build', 'index_bg.wasm'), join(ROOT, 'web-vault', 'index.html')]) {
+    if (!existsSync(required)) throw new Error(`Prebuilt artifact missing: ${required}`);
+  }
+}
+
+const { config, customDomain } = buildDeployConfig(workerVars);
+
+if (config.d1_databases?.[0] && !config.d1_databases[0].database_id) {
+  const dbId = ensureD1Database(config.d1_databases[0].database_name);
+  if (dbId) config.d1_databases[0].database_id = dbId;
+}
+
+if (Array.isArray(config.r2_buckets)) {
+  for (const bucket of config.r2_buckets) {
+    if (bucket.bucket_name) ensureR2Bucket(bucket.bucket_name);
+  }
+}
+
+writeFileSync(deployConfigPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+try {
+  const migrate = () =>
+    wrangler(['d1', 'migrations', 'apply', 'DB', '--remote', '--config', deployConfigPath], {
+      stdio: 'inherit',
+      env: { ...baseEnv, CI: 'true' },
+    });
+
+  let migrated = true;
+  try {
+    migrate();
+  } catch {
+    // The database doesn't exist before the first deploy if pre-creation was skipped
+    migrated = false;
+  }
+
+  const workersDevUrl = runWranglerDeploy(deployConfigPath);
+
+  if (!migrated) migrate();
+
+  // Pass full process.env (including WORKER_* secrets) to setup.mjs only
+  run(process.execPath, [join(ROOT, 'scripts', 'setup.mjs'), '--config', deployConfigPath], { stdio: 'inherit' });
+
+  writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVars });
+} finally {
+  rmSync(deployConfigPath, { force: true });
+}

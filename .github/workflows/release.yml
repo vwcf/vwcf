@@ -9,6 +9,7 @@ permissions: {}
 
 jobs:
   detect:
+    if: github.repository == 'vwcf/vwcf'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -118,7 +119,42 @@ jobs:
           private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
           permission-contents: write
 
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build release bundle
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run bundle
+
       - name: Publish GitHub release
         run: knope release --verbose
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+        run: |
+          version="$(node scripts/bundle.mjs --print-version)"
+          tag="v${version}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag was not found; skipping asset upload."
+            exit 0
+          fi
+          gh release upload "$tag" \
+            "dist/vwcf-${tag}.tar.gz" \
+            "dist/vwcf-${tag}.tar.gz.sha256" \
+            "dist/bundle-meta.json" \
+            "dist/deploy.sh" \
+            "dist/deploy.ps1" \
+            --clobber

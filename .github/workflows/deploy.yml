@@ -1,0 +1,167 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_mode:
+        description: "Artifact source (auto uses the prebuilt release when source matches)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - release
+          - source
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.repository != 'vwcf/vwcf' && vars.AUTO_DEPLOY == 'true')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - name: Check Cloudflare credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN secret is not set. Add it under Settings -> Environments -> production -> Environment secrets."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Resolve deploy mode
+        id: resolve
+        env:
+          REQUESTED_MODE: ${{ inputs.deploy_mode || vars.DEPLOY_MODE || 'auto' }}
+        run: |
+          mode="$REQUESTED_MODE"
+          version="$(node scripts/bundle.mjs --print-version)"
+          local_src_sha="$(node scripts/bundle.mjs --print-source-hash)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          if [ "$mode" = "source" ]; then
+            echo "Build from source requested."
+            echo "use_prebuilt=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          meta_file="$RUNNER_TEMP/bundle-meta.json"
+          base_url="https://github.com/vwcf/vwcf/releases/download/v${version}"
+
+          if curl -fsSL "${base_url}/bundle-meta.json" -o "$meta_file" 2>/dev/null; then
+            remote_src_sha="$(jq -r '.src_sha256 // empty' "$meta_file")"
+            archive="$(jq -r '.archive // empty' "$meta_file")"
+            archive_sha="$(jq -r '.sha256 // empty' "$meta_file")"
+
+            if [ -n "$archive" ] && [ -n "$archive_sha" ] && { [ "$mode" = "release" ] || [ "$remote_src_sha" = "$local_src_sha" ]; }; then
+              echo "Using prebuilt release bundle v${version} (${archive})."
+              echo "use_prebuilt=true" >> "$GITHUB_OUTPUT"
+              echo "bundle_url=${base_url}/${archive}" >> "$GITHUB_OUTPUT"
+              echo "bundle_sha256=${archive_sha}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            echo "Local source differs from release v${version} (local=${local_src_sha:0:12}, release=${remote_src_sha:0:12}); falling back to source build."
+            echo "use_prebuilt=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$mode" = "release" ]; then
+            latest_base="https://github.com/vwcf/vwcf/releases/latest/download"
+            if curl -fsSL "${latest_base}/bundle-meta.json" -o "$meta_file" 2>/dev/null; then
+              archive="$(jq -r '.archive // empty' "$meta_file")"
+              archive_sha="$(jq -r '.sha256 // empty' "$meta_file")"
+              tag="$(jq -r '.tag // empty' "$meta_file")"
+              if [ -n "$archive" ] && [ -n "$archive_sha" ]; then
+                echo "Using latest prebuilt release bundle ${tag} (${archive})."
+                echo "use_prebuilt=true" >> "$GITHUB_OUTPUT"
+                echo "bundle_url=${latest_base}/${archive}" >> "$GITHUB_OUTPUT"
+                echo "bundle_sha256=${archive_sha}" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+            echo "::error::No prebuilt release bundle found on vwcf/vwcf. Run again with deploy_mode=source."
+            exit 1
+          fi
+
+          echo "No prebuilt release bundle found for v${version}; falling back to source build."
+          echo "use_prebuilt=false" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify prebuilt release bundle
+        if: steps.resolve.outputs.use_prebuilt == 'true'
+        env:
+          BUNDLE_URL: ${{ steps.resolve.outputs.bundle_url }}
+          BUNDLE_SHA256: ${{ steps.resolve.outputs.bundle_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/vwcf-bundle.tar.gz"
+          extract="$RUNNER_TEMP/vwcf-bundle"
+          curl -fsSL "$BUNDLE_URL" -o "$archive"
+          echo "${BUNDLE_SHA256}  ${archive}" | sha256sum -c -
+          rm -rf "$extract"
+          mkdir -p "$extract"
+          tar -xzf "$archive" -C "$extract"
+          rm -rf build web-vault
+          cp -R "$extract/vwcf/build" ./build
+          cp -R "$extract/vwcf/web-vault" ./web-vault
+          if [ -d "$extract/vwcf/migrations" ]; then
+            rm -rf migrations
+            cp -R "$extract/vwcf/migrations" ./migrations
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.resolve.outputs.use_prebuilt != 'true'
+        run: rustup toolchain install
+
+      - name: Cache Rust build
+        if: steps.resolve.outputs.use_prebuilt != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Deploy to Cloudflare Workers
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER_RSA_KEY: ${{ secrets.WORKER_RSA_KEY }}
+          WORKER_ADMIN_TOKEN: ${{ secrets.WORKER_ADMIN_TOKEN || secrets.ADMIN_TOKEN }}
+          WORKER_PUSH_INSTALLATION_KEY: ${{ secrets.WORKER_PUSH_INSTALLATION_KEY }}
+          WORKER_YUBICO_SECRET_KEY: ${{ secrets.WORKER_YUBICO_SECRET_KEY }}
+          WORKER_DUO_SKEY: ${{ secrets.WORKER_DUO_SKEY }}
+          WORKER_SMTP_PASSWORD: ${{ secrets.WORKER_SMTP_PASSWORD }}
+          WORKER_NAME: ${{ vars.WORKER_NAME }}
+          D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME }}
+          ENABLE_R2: ${{ vars.ENABLE_R2 }}
+          R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+          ENABLE_EMAIL_BINDING: ${{ vars.ENABLE_EMAIL_BINDING }}
+          CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN }}
+          GITHUB_VARS_JSON: ${{ toJSON(vars) }}
+          USE_PREBUILT: ${{ steps.resolve.outputs.use_prebuilt }}
+        run: |
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          if [ "$USE_PREBUILT" = "true" ]; then
+            pnpm run deploy -- --prebuilt
+          else
+            pnpm run deploy
+          fi

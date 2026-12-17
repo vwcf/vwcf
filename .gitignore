@@ -6,10 +6,12 @@
 
 # Build output
 /build
+/dist
 /web-vault
 
 # Wrangler
 /.wrangler
+/.wrangler.deploy.json
 .dev.vars*
 !.dev.vars.example
 

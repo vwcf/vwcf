@@ -1,14 +1,69 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const CACHE = join(ROOT, '.cache');
+export const DIST = join(ROOT, 'dist');
 export const PIN_FILE = join(ROOT, 'upstream.json');
 
 export function readPin() {
   return JSON.parse(readFileSync(PIN_FILE, 'utf8'));
+}
+
+/** Reads the package version from Cargo.toml. */
+export function readCargoVersion() {
+  const cargo = readFileSync(join(ROOT, 'Cargo.toml'), 'utf8');
+  const match = cargo.match(/^version\s*=\s*"([^"]+)"/m);
+  if (!match) throw new Error('Could not find package version in Cargo.toml');
+  return match[1];
+}
+
+/** Computes a deterministic SHA-256 over the source files that determine a release bundle. */
+export function computeSourceHash() {
+  const hash = createHash('sha256');
+  const roots = [
+    'Cargo.toml',
+    'Cargo.lock',
+    'rust-toolchain.toml',
+    'upstream.json',
+    'scripts/web-vault.mjs',
+    'migrations',
+    'src',
+  ];
+  const files = [];
+
+  function walk(abs) {
+    for (const entry of readdirSync(abs, { withFileTypes: true })) {
+      const next = join(abs, entry.name);
+      if (entry.isDirectory()) walk(next);
+      else files.push(next);
+    }
+  }
+
+  for (const rel of roots) {
+    const abs = join(ROOT, rel);
+    if (!existsSync(abs)) continue;
+    if (rel === 'migrations' || rel === 'src') walk(abs);
+    else files.push(abs);
+  }
+
+  files.sort((a, b) => relative(ROOT, a).replaceAll('\\', '/').localeCompare(relative(ROOT, b).replaceAll('\\', '/')));
+
+  for (const file of files) {
+    const rel = relative(ROOT, file).replaceAll('\\', '/');
+    hash.update(rel);
+    hash.update('\0');
+    hash.update(readFileSync(file));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+export function sha256(data) {
+  return createHash('sha256').update(data).digest('hex');
 }
 
 export function run(cmd, args, options = {}) {
@@ -37,6 +92,29 @@ export function readWranglerVars() {
 export function envBool(vars, name, fallback) {
   const value = process.env[name] ?? vars[name];
   return value === undefined ? fallback : String(value).toLowerCase() === 'true';
+}
+
+/**
+ * Extracts `WORKER_<NAME>` entries from a JSON object string (such as GitHub Actions
+ * `toJSON(vars)` or `toJSON(secrets)`), stripping the `WORKER_` prefix while preserving
+ * exact key casing (including double-underscore settings like `WORKER__ENABLE_SMTP`).
+ */
+export function extractWorkerPrefixed(jsonText, reserved = new Set()) {
+  const raw = (jsonText ?? '').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+
+  const out = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!key.startsWith('WORKER_') || key.length <= 'WORKER_'.length) continue;
+    if (reserved.has(key)) continue;
+    if (value === null || value === undefined) continue;
+    const text = String(value);
+    if (text === '') continue;
+    out[key.slice('WORKER_'.length)] = text;
+  }
+  return out;
 }
 
 export async function download(url) {
