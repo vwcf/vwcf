@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      override_version:
+        description: "Override the release version (e.g. 0.1.0 or 1.0.0)"
+        required: false
+        type: string
 
 permissions: {}
 
@@ -50,13 +55,23 @@ jobs:
           version: 0.24.0
 
       - name: Prepare release
-        run: knope prepare-release --verbose
+        env:
+          OVERRIDE_VERSION: ${{ inputs.override_version }}
+        run: |
+          args=(prepare-release --verbose)
+          if [ -n "$OVERRIDE_VERSION" ]; then
+            args+=(--override-version "$OVERRIDE_VERSION")
+          elif [ -z "$(git tag -l 'v*')" ]; then
+            initial_version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)
+            args+=(--override-version "$initial_version")
+          fi
+          knope "${args[@]}"
         continue-on-error: true
 
       - name: Extract release metadata
         id: meta
         run: |
-          if git diff HEAD --quiet Cargo.toml; then
+          if [ -z "$(git status --porcelain -- Cargo.toml CHANGELOG.md)" ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
