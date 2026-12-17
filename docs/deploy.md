@@ -152,7 +152,7 @@ macOS/Linux they are stored in `~/.config/vwcf/config` with mode `0600`. Run `lo
 ### Non-interactive CLI usage
 
 Download `deploy.ps1` or `deploy.sh` (or pipe with `sh -s -- ...`) to script commands directly. Set
-`CLOUDFLARE_API_TOKEN` in your environment (or pass `--token`):
+`CLOUDFLARE_API_TOKEN` in your environment:
 
 ```sh
 # First deploy (with optional R2 and Email bindings)

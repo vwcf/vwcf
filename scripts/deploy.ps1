@@ -1553,21 +1553,34 @@ function Add-CustomDomain {
     if (-not $zone) {
         throw "No matching Cloudflare zone found on your account for '$hostClean'. Add the domain to Cloudflare first (and ensure your token has Zone:Read + Zone:Workers Routes:Edit)."
     }
+    $existingDomains = Get-WorkerDomains
+    $alreadyAttached = (@($existingDomains | Where-Object { $_.hostname -eq $hostClean }).Count -gt 0)
     Write-Info "Attaching '$hostClean' (zone $($zone.name)) to '$($script:State.WorkerName)'..."
-    $null = Invoke-CfApi -Method PUT -Path "/accounts/$($script:State.AccountId)/workers/domains" -Body @{
+    $attached = Invoke-CfApi -Method PUT -Path "/accounts/$($script:State.AccountId)/workers/domains" -Body @{
         hostname    = $hostClean
         service     = $script:State.WorkerName
         zone_id     = $zone.id
         environment = 'production'
     }
+    $attachedId = Get-Prop $attached 'id'
     Write-Ok "Attached custom domain https://$hostClean"
     if ($SetDomainVar) {
         try {
             Patch-WorkerBindings -WorkerName $script:State.WorkerName -SetVars @{ DOMAIN = "https://$hostClean" }
             Write-Ok "Set DOMAIN=https://$hostClean"
         } catch {
-            Write-Warn "Custom domain https://$hostClean is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$hostClean' to finish."
-            throw
+            $patchErr = $_
+            if (-not $alreadyAttached -and $attachedId) {
+                try {
+                    $null = Invoke-CfApi -Method DELETE -Path "/accounts/$($script:State.AccountId)/workers/domains/$attachedId" -AllowNotFound
+                    Write-Warn "Rolled back custom domain attachment for https://$hostClean after DOMAIN update failed."
+                } catch {
+                    Write-Warn "Custom domain https://$hostClean is still attached and updating DOMAIN failed. Re-run 'domain add $hostClean' or 'config set DOMAIN=https://$hostClean'."
+                }
+            } else {
+                Write-Warn "Custom domain https://$hostClean is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$hostClean' to finish."
+            }
+            throw $patchErr
         }
     }
 }
@@ -1923,7 +1936,10 @@ function Invoke-VwcfMain {
     for ($i = 0; $i -lt $ArgsList.Count; $i++) {
         $arg = $ArgsList[$i]
         switch ($arg) {
-            '--token'        { $script:State.Token = Require-ArgValue $arg (++$i) }
+            '--token'        {
+                $script:State.Token = (Require-ArgValue $arg (++$i)).Trim()
+                Write-Warn 'Passing --token via CLI arguments may expose it in process listings; prefer CLOUDFLARE_API_TOKEN.'
+            }
             '--account'      { $script:State.AccountId = Require-ArgValue $arg (++$i) }
             '--worker'       { $script:State.WorkerName = Require-ArgValue $arg (++$i) }
             '--db'           { $script:State.D1Name = Require-ArgValue $arg (++$i) }

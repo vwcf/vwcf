@@ -392,6 +392,9 @@ elif op == "parse_token_status":
 elif op == "parse_enabled":
     d = read_json_stdin()
     print("1" if isinstance(d, dict) and d.get("enabled") is True else "0")
+elif op == "parse_id":
+    d = read_json_stdin()
+    print((d.get("id") or "") if isinstance(d, dict) else "")
 elif op == "parse_bundle_info":
     with open(args[0], "r", encoding="utf-8") as f:
         b = json.load(f)
@@ -647,6 +650,9 @@ if ($op eq "json_str") {
 } elsif ($op eq "parse_enabled") {
   my $d = as_hash(read_json_stdin());
   print(($d->{enabled} ? "1" : "0"), "\n");
+} elsif ($op eq "parse_id") {
+  my $d = as_hash(read_json_stdin());
+  print(($d->{id}//""), "\n");
 } elsif ($op eq "parse_bundle_info") {
   my $b = as_hash($json->decode(read_file($ARGV[0])));
   my @crons = as_array($b->{crons});
@@ -823,6 +829,9 @@ json_op_jq() {
       ;;
     parse_enabled)
       jq -r 'if (type == "object" and .enabled == true) then "1" else "0" end'
+      ;;
+    parse_id)
+      jq -r 'if type == "object" then (.id // "") else "" end'
       ;;
     parse_bundle_info)
       jq -r '"\(.version // "")\t\(.vaultwarden // "")\t\(.webVault // "")\t\((.crons // ["0 * * * *"])[0])"' "$1"
@@ -1923,13 +1932,13 @@ menu_config() {
     case "$REPLY" in
       1)
         _next="false"
-        [ "$_signups" = "false" ] && _next="true"
+        if [ "$_signups" = "false" ]; then _next="true"; fi
         printf 'SET_VAR\tSIGNUPS_ALLOWED\t%s\n' "$_next" > "$_ops"
         patch_worker_bindings "$_ops"
         ok "SIGNUPS_ALLOWED set to $_next"
         ;;
       2)
-        [ -n "$_domain" ] && printf '  Current DOMAIN: %s\n' "$_domain"
+        if [ -n "$_domain" ]; then printf '  Current DOMAIN: %s\n' "$_domain"; fi
         prompt "Vault URL (e.g. https://vault.example.com, '-' to unset, blank to cancel)"
         if [ "$REPLY" = "-" ]; then
           printf 'UNSET_VAR\tDOMAIN\n' > "$_ops"
@@ -1972,7 +1981,8 @@ menu_config() {
         _cur_sec="$(get_var_from_tsv SMTP_SECURITY "$_tsv")"
         prompt "SMTP_SECURITY (starttls / force_tls)" "${_cur_sec:-starttls}"
         _ssec="$REPLY"
-        _def_port="587"; [ "$_ssec" = "force_tls" ] && _def_port="465"
+        _def_port="587"
+        if [ "$_ssec" = "force_tls" ]; then _def_port="465"; fi
         _cur_port="$(get_var_from_tsv SMTP_PORT "$_tsv")"
         prompt "SMTP_PORT" "${_cur_port:-$_def_port}"
         _sport="$REPLY"
@@ -1999,7 +2009,8 @@ menu_config() {
         ok "SMTP settings updated"
         ;;
       5)
-        _pdef="n"; [ "$_push" = "true" ] && _pdef="y"
+        _pdef="n"
+        if [ "$_push" = "true" ]; then _pdef="y"; fi
         if ! confirm "Enable Bitwarden mobile push notifications?" "$_pdef"; then
           printf 'SET_VAR\tPUSH_ENABLED\tfalse\n' > "$_ops"
           patch_worker_bindings "$_ops"
@@ -2032,7 +2043,7 @@ menu_config() {
         _vk="$REPLY"
         [ -n "$_vk" ] || continue
         _cur_val="$(get_var_from_tsv "$_vk" "$_tsv")"
-        [ -n "$_cur_val" ] && printf '  Current value: %s\n' "$_cur_val"
+        if [ -n "$_cur_val" ]; then printf '  Current value: %s\n' "$_cur_val"; fi
         prompt "Value for $_vk ('-' to unset, blank to cancel)"
         if [ "$REPLY" = "-" ]; then
           printf 'UNSET_VAR\t%s\n' "$_vk" > "$_ops"
@@ -2183,13 +2194,20 @@ add_custom_domain() {
 
   [ -n "$_best_id" ] || die "No matching Cloudflare zone found on your account for '$_host'. Add the domain to Cloudflare first (and ensure your token has Zone:Read + Zone:Workers Routes:Edit)."
 
+  _existing_domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
+  _already_attached=0
+  if printf '%s\n' "$_existing_domains" | awk -F'\t' -v h="$_host" '$2==h{found=1} END{exit(found?0:1)}'; then
+    _already_attached=1
+  fi
+
   info "Attaching '$_host' (zone $_best_name) to '$WORKER_NAME'..."
   _body="$WORK_TMP/domain_put.json"
   printf '{"hostname":%s,"service":%s,"zone_id":%s,"environment":"production"}' \
     "$(printf '%s' "$_host" | json_op json_str)" \
     "$(printf '%s' "$WORKER_NAME" | json_op json_str)" \
     "$(printf '%s' "$_best_id" | json_op json_str)" > "$_body"
-  cf_api PUT "/accounts/$CF_ACCOUNT_ID/workers/domains" "$_body" >/dev/null
+  _attached_res="$(cf_api PUT "/accounts/$CF_ACCOUNT_ID/workers/domains" "$_body")"
+  _attached_id="$(printf '%s' "$_attached_res" | json_op parse_id)"
   ok "Attached custom domain https://$_host"
 
   if [ "$_set_var" -eq 1 ]; then
@@ -2198,7 +2216,15 @@ add_custom_domain() {
     if ( trap - EXIT; patch_worker_bindings "$_ops" ); then
       ok "Set DOMAIN=https://$_host"
     else
-      warn "Custom domain https://$_host is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$_host' to finish."
+      if [ "$_already_attached" -eq 0 ] && [ -n "$_attached_id" ]; then
+        if ( trap - EXIT; cf_api DELETE "/accounts/$CF_ACCOUNT_ID/workers/domains/$_attached_id" "" 1 >/dev/null ); then
+          warn "Rolled back custom domain attachment for https://$_host after DOMAIN update failed."
+        else
+          warn "Custom domain https://$_host is still attached and updating DOMAIN failed. Re-run 'domain add $_host' or 'config set DOMAIN=https://$_host'."
+        fi
+      else
+        warn "Custom domain https://$_host is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$_host' to finish."
+      fi
       return 1
     fi
   fi
@@ -2281,12 +2307,12 @@ menu_domain() {
         _h="$REPLY"
         [ -n "$_h" ] || continue
         _sv=0
-        confirm "Also set DOMAIN=https://$_h on the Worker?" "y" && _sv=1
+        if confirm "Also set DOMAIN=https://$_h on the Worker?" "y"; then _sv=1; fi
         add_custom_domain "$_h" "$_sv"
         ;;
       2)
         prompt "Hostname to remove"
-        [ -n "$REPLY" ] && remove_custom_domain "$REPLY"
+        if [ -n "$REPLY" ]; then remove_custom_domain "$REPLY"; fi
         ;;
       0) return 0 ;;
     esac
@@ -2591,7 +2617,12 @@ main() {
 
   while [ $# -gt 0 ]; do
     case "$1" in
-      --token)        [ $# -ge 2 ] || die "Missing value for $1"; CF_TOKEN="$2"; shift 2 ;;
+      --token)
+        [ $# -ge 2 ] || die "Missing value for $1"
+        CF_TOKEN="$2"
+        warn "Passing --token via CLI arguments may expose it in process listings; prefer CLOUDFLARE_API_TOKEN."
+        shift 2
+        ;;
       --account)      [ $# -ge 2 ] || die "Missing value for $1"; CF_ACCOUNT_ID="$2"; shift 2 ;;
       --worker)       [ $# -ge 2 ] || die "Missing value for $1"; WORKER_NAME="$2"; shift 2 ;;
       --db)           [ $# -ge 2 ] || die "Missing value for $1"; D1_NAME="$2"; shift 2 ;;

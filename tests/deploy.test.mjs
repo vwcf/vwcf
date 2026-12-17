@@ -159,6 +159,7 @@ function startMockServer(bundleFixture) {
     omitSha256Asset: false,
     verifyHttpStatus: null,
     failWorkerDelete: false,
+    failNextSettingsPatch: false,
     tokenStatus: 'active',
     accountId: 'acc_test_123456',
     accountName: 'Test Account',
@@ -412,6 +413,10 @@ function startMockServer(bundleFixture) {
           });
         }
         if (method === 'PATCH') {
+          if (state.failNextSettingsPatch) {
+            state.failNextSettingsPatch = false;
+            return cfErr(res, 500, 10000, 'Simulated settings PATCH failure');
+          }
           const parts = parseMultipart(rawBody, req.headers['content-type']);
           const settingsPart = parts.find((p) => p.name === 'settings');
           assert.ok(settingsPart, 'PATCH /settings missing settings part');
@@ -787,7 +792,12 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(mock.state.workers.get('vwcf').bindings.some((b) => b.name === 'STORAGE'), false);
     assert.equal(mock.state.workers.get('vwcf').bindings.some((b) => b.name === 'EMAIL'), false);
 
-    // 5. Custom domains
+    // 5. Custom domains: rollback newly attached domain if DOMAIN settings PATCH fails, then succeed
+    mock.state.failNextSettingsPatch = true;
+    r = await runCli(['domain', 'add', 'rollback.example.com'], env);
+    assert.notEqual(r.status, 0, `${label} domain add must fail if DOMAIN PATCH fails`);
+    assert.equal(mock.state.domains.size, 0, 'Newly attached domain should be rolled back on DOMAIN PATCH failure');
+
     r = await runCli(['domain', 'add', 'vault.example.com'], env);
     assert.equal(r.status, 0, `${label} domain add failed:\n${r.stdout}\n${r.stderr}`);
     assert.equal(mock.state.domains.size, 1);

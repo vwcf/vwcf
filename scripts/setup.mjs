@@ -68,9 +68,9 @@ if (local) {
     });
   };
 
-  const rsaKeyOverride = (process.env.WORKER_RSA_KEY ?? '').trim();
-  if (rsaKeyOverride) {
-    putSecret('RSA_KEY', rsaKeyOverride);
+  const rawRsaKey = process.env.WORKER_RSA_KEY ?? '';
+  if (rawRsaKey.trim()) {
+    putSecret('RSA_KEY', rawRsaKey);
     console.log('Updated the RSA_KEY secret from WORKER_RSA_KEY');
   } else {
     const secrets = parseJsonLoose(
