@@ -136,7 +136,7 @@ impl Send {
 
     pub async fn check_password(&self, password: &str) -> bool {
         match (&self.password_hash, &self.password_salt, self.password_iter) {
-            (Some(hash), Some(salt), Some(iter)) => {
+            (Some(hash), Some(salt), Some(iter)) if iter > 0 && !hash.is_empty() && !salt.is_empty() => {
                 crate::crypto::verify_password_hash(password.as_bytes(), salt, hash, iter.cast_unsigned()).await
             }
             _ => false,

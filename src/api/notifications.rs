@@ -96,6 +96,9 @@ async fn websockets_hub(
     let Ok(Some(user)) = first_row::<User>(&results[1]) else {
         err_code!("Device has no user associated", 401)
     };
+    if !user.enabled {
+        err_code!("User is disabled", 401)
+    }
     if user.security_stamp != claims.sstamp {
         err_code!("Invalid security stamp", 401)
     }

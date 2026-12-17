@@ -56,7 +56,7 @@ async fn post_folders(data: Json<FolderData>, headers: Headers, conn: DbConn, nt
 
     let mut folder = Folder::new(headers.user.uuid, data.name);
 
-    folder.save(&conn).await?;
+    folder.insert(&conn).await?;
     nt.send_folder_update(UpdateType::SyncFolderCreate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))
@@ -89,7 +89,9 @@ async fn put_folder(
 
     folder.name = data.name;
 
-    folder.save(&conn).await?;
+    if !folder.update(&conn).await? {
+        err!("Invalid folder", "Folder does not exist or belongs to another user")
+    }
     nt.send_folder_update(UpdateType::SyncFolderUpdate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))

@@ -56,23 +56,43 @@ impl Folder {
 
 /// Database methods
 impl Folder {
-    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+    pub fn insert_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = Utc::now().naive_utc();
-        conn.query(
-            "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4, name = ?5",
-        )
-        .bind(&self.uuid)
-        .bind(self.created_at)
-        .bind(self.updated_at)
-        .bind(&self.user_uuid)
-        .bind(&self.name)
+        conn.query("INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES (?1, ?2, ?3, ?4, ?5)")
+            .bind(&self.uuid)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(&self.user_uuid)
+            .bind(&self.name)
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        conn.batch(vec![User::update_revision_query(&self.user_uuid, conn), self.save_query(conn)])
+    pub async fn insert(&mut self, conn: &DbConn) -> EmptyResult {
+        conn.batch(vec![User::update_revision_query(&self.user_uuid, conn), self.insert_query(conn)])
             .await
             .map_res("Error saving folder")
+    }
+
+    pub async fn update(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: FolderId,
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let results = conn
+            .batch_results(vec![
+                User::update_revision_query(&self.user_uuid, conn),
+                conn.query(
+                    "UPDATE folders SET updated_at = ?1, name = ?2 WHERE uuid = ?3 AND user_uuid = ?4 RETURNING uuid",
+                )
+                .bind(self.updated_at)
+                .bind(&self.name)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid),
+            ])
+            .await
+            .map_res("Error saving folder")?;
+        Ok(crate::db::first_row::<IdRow>(&results[1]).map_res("Error saving folder")?.is_some())
     }
 
     /// Builds chunked multi-row INSERT queries for bulk folder creation (5 params/row, 18 rows/query <= 100 D1 limit).
@@ -92,20 +112,29 @@ impl Folder {
             .collect()
     }
 
-    /// Builds chunked multi-row upsert queries for bulk folder updates (e.g. key rotation).
-    pub fn upsert_many_queries<'a>(folders: &mut [Self], conn: &'a DbConn) -> Vec<Query<'a>> {
+    /// Builds chunked multi-row UPDATE queries for bulk folder updates (e.g. key rotation) without
+    /// resurrecting deleted folders (3 params/folder -> 30 folders/query <= 100 D1 limit).
+    pub fn update_many_queries<'a>(folders: &mut [Self], user_uuid: &UserId, conn: &'a DbConn) -> Vec<Query<'a>> {
         let now = Utc::now().naive_utc();
         folders
-            .chunks_mut(18)
+            .chunks_mut(30)
             .map(|chunk| {
-                let values = vec!["(?, ?, ?, ?, ?)"; chunk.len()].join(", ");
-                let mut q = conn.query(format!(
-                    "INSERT INTO folders (uuid, created_at, updated_at, user_uuid, name) VALUES {values}
-                    ON CONFLICT (uuid) DO UPDATE SET updated_at = excluded.updated_at, name = excluded.name"
-                ));
-                for f in chunk {
+                let mut sql = String::from("UPDATE folders SET updated_at = ?, name = CASE uuid ");
+                for _ in chunk.iter() {
+                    sql.push_str("WHEN ? THEN ? ");
+                }
+                sql.push_str("END WHERE user_uuid = ? AND uuid IN (");
+                sql.push_str(&crate::db::placeholders(chunk.len()));
+                sql.push(')');
+
+                let mut q = conn.query(sql).bind(now);
+                for f in chunk.iter_mut() {
                     f.updated_at = now;
-                    q = q.bind(&f.uuid).bind(f.created_at).bind(f.updated_at).bind(&f.user_uuid).bind(&f.name);
+                    q = q.bind(&f.uuid).bind(&f.name);
+                }
+                q = q.bind(user_uuid);
+                for f in chunk.iter() {
+                    q = q.bind(&f.uuid);
                 }
                 q
             })

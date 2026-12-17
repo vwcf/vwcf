@@ -207,7 +207,7 @@ pub fn decode_delete(token: &str) -> Result<BasicJwtClaims, Error> {
     decode_jwt(token, JWT_DELETE_ISSUER.to_string())
 }
 
-pub fn decode_verify_email(token: &str) -> Result<BasicJwtClaims, Error> {
+pub fn decode_verify_email(token: &str) -> Result<VerifyEmailJwtClaims, Error> {
     decode_jwt(token, JWT_VERIFYEMAIL_ISSUER.to_string())
 }
 
@@ -399,14 +399,29 @@ pub fn generate_delete_claims(uuid: String) -> Result<BasicJwtClaims, Error> {
     })
 }
 
-pub fn generate_verify_email_claims(user_id: &UserId) -> Result<BasicJwtClaims, Error> {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct VerifyEmailJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+    // Email bound at issuance time
+    pub email: String,
+}
+
+pub fn generate_verify_email_claims(user_id: &UserId, email: &str) -> Result<VerifyEmailJwtClaims, Error> {
     let time_now = Utc::now();
     let exp = calculate_invite_expire_hours(&time_now)?;
-    Ok(BasicJwtClaims {
+    Ok(VerifyEmailJwtClaims {
         nbf: time_now.timestamp(),
         exp: exp.timestamp(),
         iss: JWT_VERIFYEMAIL_ISSUER.to_string(),
         sub: user_id.to_string(),
+        email: email.to_lowercase(),
     })
 }
 
@@ -632,16 +647,20 @@ impl<S: Send + Sync> FromRequestParts<S> for Headers {
                 err_handler!("Device has no user associated")
             };
 
+            if !user.enabled {
+                err_handler!("User is disabled")
+            }
+
             if user.security_stamp != claims.sstamp {
-                if let Some(stamp_exception) =
-                    user.stamp_exception.as_deref().and_then(|s| serde_json::from_str::<UserStampException>(s).ok())
+                if let Some(raw_stamp_exception) = user.stamp_exception.as_deref()
+                    && let Ok(stamp_exception) = serde_json::from_str::<UserStampException>(raw_stamp_exception)
                 {
                     // Check if the stamp exception has expired first, regardless of the requested route,
                     // so expired exceptions are always cleaned up from the database.
                     if Utc::now().timestamp() > stamp_exception.expire {
-                        let mut user = user;
-                        user.reset_stamp_exception();
-                        if let Err(e) = user.save(&conn).await {
+                        if let Err(e) =
+                            User::clear_expired_stamp_exception(&user.uuid, raw_stamp_exception, &conn).await
+                        {
                             error!("Error updating user: {e:#?}");
                         }
                         err_handler!("Stamp exception is expired")
@@ -859,14 +878,25 @@ pub async fn refresh_tokens(
         err!("Invalid refresh token")
     };
 
-    // Update only `updated_at` and load the user in one D1 round trip without clobbering
+    // Update only `updated_at` (guarded on the presented refresh token still matching and the
+    // user remaining enabled) and load the user in one D1 round trip without clobbering
     // concurrent `push_token`/`push_uuid` updates or resurrecting a revoked device.
-    let results =
-        conn.batch_results(vec![device.touch_query(conn), User::find_by_uuid_query(&device.user_uuid, conn)]).await?;
+    let results = conn
+        .batch_results(vec![
+            device.touch_if_refresh_token_matches_query(&refresh_claims.device_token, conn),
+            User::find_by_uuid_query(&device.user_uuid, conn),
+        ])
+        .await?;
 
     let Some(user) = first_row::<User>(&results[1])? else {
         err!("Impossible to find user")
     };
+    if !user.enabled {
+        err!("This user has been disabled")
+    }
+    if !Device::was_updated(&results[0])? {
+        err!("Invalid refresh token")
+    }
 
     let auth_tokens = match refresh_claims.sub {
         AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),

@@ -11,7 +11,7 @@ use crate::{
     util::{format_date, get_uuid},
 };
 
-use super::{Device, TwoFactor};
+use super::TwoFactor;
 
 #[derive(Deserialize)]
 pub struct User {
@@ -188,8 +188,10 @@ impl User {
     }
 
     pub fn check_valid_recovery_code(&self, recovery_code: &str) -> bool {
-        if let Some(ref totp_recover) = self.totp_recover {
-            crypto::ct_eq(recovery_code, totp_recover.to_lowercase())
+        if let Some(ref totp_recover) = self.totp_recover
+            && !totp_recover.is_empty()
+        {
+            crypto::ct_eq(recovery_code.to_lowercase(), totp_recover.to_lowercase())
         } else {
             false
         }
@@ -205,6 +207,9 @@ impl User {
     }
 
     pub async fn check_valid_password(&self, password: &str) -> bool {
+        if self.password_iterations <= 0 || self.password_hash.is_empty() || self.salt.is_empty() {
+            return false;
+        }
         crypto::verify_password_hash(
             password.as_bytes(),
             &self.salt,
@@ -248,21 +253,6 @@ impl User {
 
         if reset_security_stamp {
             self.security_stamp = get_uuid();
-        }
-        Ok(())
-    }
-
-    pub async fn set_password(
-        &mut self,
-        password: &str,
-        new_key: Option<String>,
-        reset_security_stamp: bool,
-        allow_next_route: Option<Vec<String>>,
-        conn: &DbConn,
-    ) -> EmptyResult {
-        self.apply_password_change(password, new_key, reset_security_stamp, allow_next_route).await?;
-        if reset_security_stamp {
-            Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
         }
         Ok(())
     }
@@ -365,62 +355,195 @@ impl User {
         })
     }
 
-    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> ApiResult<Query<'a>> {
-        if !crate::util::is_valid_email(&self.email) {
-            err!(format!("User email {} is not a valid email address", self.email.escape_debug()))
-        }
+    /// Clears an expired `stamp_exception` only if it still matches `expected_raw`, without
+    /// touching any other columns or resurrecting a deleted user.
+    pub async fn clear_expired_stamp_exception(uuid: &UserId, expected_raw: &str, conn: &DbConn) -> EmptyResult {
+        conn.query(
+            "UPDATE users SET stamp_exception = NULL, updated_at = ?1
+             WHERE uuid = ?2 AND stamp_exception = ?3",
+        )
+        .bind(Utc::now().naive_utc())
+        .bind(uuid)
+        .bind(expected_raw)
+        .execute()
+        .await
+        .map_res("Error clearing expired stamp exception")
+    }
 
+    pub async fn update_last_verifying_at(
+        uuid: &UserId,
+        last_verifying_at: NaiveDateTime,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.query("UPDATE users SET last_verifying_at = ?1, updated_at = ?2 WHERE uuid = ?3")
+            .bind(last_verifying_at)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+            .execute()
+            .await
+            .map_res("Error updating last_verifying_at")
+    }
+
+    pub async fn update_name(&mut self, conn: &DbConn) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
-        Ok(conn
-            .query(
-                "INSERT INTO users (uuid, enabled, created_at, updated_at, verified_at, last_verifying_at,
-                    login_verify_count, email, email_new, email_new_token, name, password_hash, salt,
-                    password_iterations, password_hint, akey, private_key, public_key, totp_secret, totp_recover,
-                    security_stamp, stamp_exception, equivalent_domains, excluded_globals, client_kdf_type,
-                    client_kdf_iter, client_kdf_memory, client_kdf_parallelism, api_key, avatar_color, external_id,
-                    key_id)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20,
-                    ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-                ON CONFLICT (uuid) DO UPDATE SET enabled = ?2, created_at = ?3, updated_at = ?4, verified_at = ?5,
-                    last_verifying_at = ?6, login_verify_count = ?7, email = ?8, email_new = ?9,
-                    email_new_token = ?10, name = ?11, password_hash = ?12, salt = ?13, password_iterations = ?14,
-                    password_hint = ?15, akey = ?16, private_key = ?17, public_key = ?18, totp_secret = ?19,
-                    totp_recover = ?20, security_stamp = ?21, stamp_exception = ?22, equivalent_domains = ?23,
-                    excluded_globals = ?24, client_kdf_type = ?25, client_kdf_iter = ?26, client_kdf_memory = ?27,
-                    client_kdf_parallelism = ?28, api_key = ?29, avatar_color = ?30, external_id = ?31, key_id = ?32",
-            )
-            .bind(&self.uuid)
-            .bind(self.enabled)
-            .bind(self.created_at)
-            .bind(self.updated_at)
-            .bind(self.verified_at)
-            .bind(self.last_verifying_at)
-            .bind(self.login_verify_count)
-            .bind(&self.email)
-            .bind(&self.email_new)
-            .bind(&self.email_new_token)
+        conn.query("UPDATE users SET name = ?1, updated_at = ?2 WHERE uuid = ?3")
             .bind(&self.name)
-            .bind(&self.password_hash)
-            .bind(&self.salt)
-            .bind(self.password_iterations)
-            .bind(&self.password_hint)
-            .bind(&self.akey)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .execute()
+            .await
+            .map_res("Error updating user profile")
+    }
+
+    pub async fn update_avatar_color(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query("UPDATE users SET avatar_color = ?1, updated_at = ?2 WHERE uuid = ?3")
+            .bind(&self.avatar_color)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .execute()
+            .await
+            .map_res("Error updating user avatar")
+    }
+
+    pub async fn set_keypair_if_missing(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let row: Option<IdRow> = conn
+            .query(
+                "UPDATE users SET private_key = ?1, public_key = ?2, updated_at = ?3
+                 WHERE uuid = ?4 AND private_key IS NULL AND public_key IS NULL
+                 RETURNING uuid",
+            )
             .bind(&self.private_key)
             .bind(&self.public_key)
-            .bind(&self._totp_secret)
-            .bind(&self.totp_recover)
-            .bind(&self.security_stamp)
-            .bind(&self.stamp_exception)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .first()
+            .await
+            .map_res("Error saving user keypair")?;
+        Ok(row.is_some())
+    }
+
+    pub async fn set_key_id_if_missing(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        self.updated_at = Utc::now().naive_utc();
+        let row: Option<IdRow> = conn
+            .query(
+                "UPDATE users SET key_id = ?1, updated_at = ?2
+                 WHERE uuid = ?3 AND key_id IS NULL
+                 RETURNING uuid",
+            )
+            .bind(&self.key_id)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .first()
+            .await
+            .map_res("Error saving user key id")?;
+        Ok(row.is_some())
+    }
+
+    pub async fn update_api_key(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query("UPDATE users SET api_key = ?1, updated_at = ?2 WHERE uuid = ?3")
+            .bind(&self.api_key)
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .execute()
+            .await
+            .map_res("Error saving API key")
+    }
+
+    pub async fn update_equivalent_domains(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query("UPDATE users SET equivalent_domains = ?1, excluded_globals = ?2, updated_at = ?3 WHERE uuid = ?4")
             .bind(&self.equivalent_domains)
             .bind(&self.excluded_globals)
-            .bind(self.client_kdf_type)
-            .bind(self.client_kdf_iter)
-            .bind(self.client_kdf_memory)
-            .bind(self.client_kdf_parallelism)
-            .bind(&self.api_key)
-            .bind(&self.avatar_color)
-            .bind(&self.external_id)
-            .bind(&self.key_id))
+            .bind(self.updated_at)
+            .bind(&self.uuid)
+            .execute()
+            .await
+            .map_res("Error updating equivalent domains")
+    }
+
+    /// Updates only server-side PBKDF2 hash parameters when upgrading iterations on login,
+    /// guarded by `password_iterations < ?` so concurrent password changes are never overwritten.
+    pub async fn update_server_password_hash(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query(
+            "UPDATE users
+             SET password_hash = ?1, salt = ?2, password_iterations = ?3, updated_at = ?4
+             WHERE uuid = ?5 AND password_iterations < ?3",
+        )
+        .bind(&self.password_hash)
+        .bind(&self.salt)
+        .bind(self.password_iterations)
+        .bind(self.updated_at)
+        .bind(&self.uuid)
+        .execute()
+        .await
+        .map_res("Error upgrading password hash iterations")
+    }
+
+    /// Targeted update for password and KDF changes (`post_password` / `post_kdf`), preserving
+    /// unrelated columns and refusing to modify disabled or deleted accounts.
+    pub fn update_password_and_kdf_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query(
+            "UPDATE users
+             SET password_hash = ?1, salt = ?2, password_iterations = ?3, password_hint = ?4,
+                 akey = ?5, security_stamp = ?6, stamp_exception = ?7,
+                 client_kdf_type = ?8, client_kdf_iter = ?9, client_kdf_memory = ?10,
+                 client_kdf_parallelism = ?11, updated_at = ?12
+             WHERE uuid = ?13 AND enabled = 1
+             RETURNING uuid",
+        )
+        .bind(&self.password_hash)
+        .bind(&self.salt)
+        .bind(self.password_iterations)
+        .bind(&self.password_hint)
+        .bind(&self.akey)
+        .bind(&self.security_stamp)
+        .bind(&self.stamp_exception)
+        .bind(self.client_kdf_type)
+        .bind(self.client_kdf_iter)
+        .bind(self.client_kdf_memory)
+        .bind(self.client_kdf_parallelism)
+        .bind(self.updated_at)
+        .bind(&self.uuid)
+    }
+
+    /// Targeted update for account key rotation (`post_rotatekey`), preserving unrelated columns
+    /// and refusing to modify disabled or deleted accounts.
+    pub fn update_rotated_keys_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+        self.updated_at = Utc::now().naive_utc();
+        conn.query(
+            "UPDATE users
+             SET private_key = ?1, key_id = ?2, password_hint = ?3,
+                 password_hash = ?4, salt = ?5, password_iterations = ?6,
+                 akey = ?7, security_stamp = ?8, stamp_exception = NULL,
+                 updated_at = ?9
+             WHERE uuid = ?10 AND enabled = 1
+             RETURNING uuid",
+        )
+        .bind(&self.private_key)
+        .bind(&self.key_id)
+        .bind(&self.password_hint)
+        .bind(&self.password_hash)
+        .bind(&self.salt)
+        .bind(self.password_iterations)
+        .bind(&self.akey)
+        .bind(&self.security_stamp)
+        .bind(self.updated_at)
+        .bind(&self.uuid)
     }
 
     /// Inserts a brand-new user row without overwriting an existing account on `email` conflict,
@@ -549,10 +672,6 @@ impl User {
         } else {
             q
         })
-    }
-
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.save_query(conn)?.execute().await.map_res("Error saving user")
     }
 
     /// Builds the queries that delete the user and all owned rows in foreign-key-safe order.
@@ -964,5 +1083,26 @@ mod tests {
         assert_eq!(json["accountKeys"]["object"], "privateKeys");
         assert_eq!(json["accountKeys"]["publicKeyEncryptionKeyPair"]["publicKey"], "pub-key");
         assert_eq!(json["creationDate"], "2023-11-14T22:13:20.000000Z");
+    }
+
+    #[test]
+    fn password_and_recovery_guards_reject_malformed_rows() {
+        let mut user = User::new_for_test("alice@example.com");
+        user.password_hash = Vec::new();
+        user.password_iterations = 100_000;
+        assert!(!pollster::block_on(user.check_valid_password("anything")));
+
+        user.password_hash = vec![1, 2, 3];
+        user.password_iterations = 0;
+        assert!(!pollster::block_on(user.check_valid_password("anything")));
+
+        user.password_iterations = -5;
+        assert!(!pollster::block_on(user.check_valid_password("anything")));
+
+        user.totp_recover = Some(String::new());
+        assert!(!user.check_valid_recovery_code(""));
+        user.totp_recover = Some("ABCD1234".to_owned());
+        assert!(user.check_valid_recovery_code("abcd1234"));
+        assert!(user.check_valid_recovery_code("ABCD1234"));
     }
 }

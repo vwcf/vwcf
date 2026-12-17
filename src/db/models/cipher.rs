@@ -386,16 +386,13 @@ impl Cipher {
         self.user_uuid.iter().cloned().collect()
     }
 
-    pub fn save_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+    pub fn insert_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
         self.updated_at = Utc::now().naive_utc();
 
         conn.query(
             "INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, key, atype, name,
                 notes, fields, data, password_history, deleted_at, reprompt)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-            ON CONFLICT (uuid) DO UPDATE SET created_at = ?2, updated_at = ?3, user_uuid = ?4,
-                organization_uuid = ?5, key = ?6, atype = ?7, name = ?8, notes = ?9, fields = ?10, data = ?11,
-                password_history = ?12, deleted_at = ?13, reprompt = ?14",
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )
         .bind(&self.uuid)
         .bind(self.created_at)
@@ -413,13 +410,54 @@ impl Cipher {
         .bind(self.reprompt)
     }
 
-    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+    pub fn update_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+        self.updated_at = Utc::now().naive_utc();
+
+        conn.query(
+            "UPDATE ciphers
+             SET updated_at = ?2, organization_uuid = ?3, key = ?4, atype = ?5, name = ?6,
+                 notes = ?7, fields = ?8, data = ?9, password_history = ?10, deleted_at = ?11, reprompt = ?12
+             WHERE uuid = ?1 AND user_uuid = ?13
+             RETURNING uuid",
+        )
+        .bind(&self.uuid)
+        .bind(self.updated_at)
+        .bind(&self.organization_uuid)
+        .bind(&self.key)
+        .bind(self.atype)
+        .bind(&self.name)
+        .bind(&self.notes)
+        .bind(&self.fields)
+        .bind(&self.data)
+        .bind(&self.password_history)
+        .bind(self.deleted_at)
+        .bind(self.reprompt)
+        .bind(&self.user_uuid)
+    }
+
+    pub async fn insert(&mut self, conn: &DbConn) -> EmptyResult {
         let mut queries = Vec::with_capacity(2);
         if let Some(ref user_uuid) = self.user_uuid {
             queries.push(User::update_revision_query(user_uuid, conn));
         }
-        queries.push(self.save_query(conn));
+        queries.push(self.insert_query(conn));
         conn.batch(queries).await.map_res("Error saving cipher")
+    }
+
+    pub async fn update(&mut self, conn: &DbConn) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: CipherId,
+        }
+        let mut queries = Vec::with_capacity(2);
+        if let Some(ref user_uuid) = self.user_uuid {
+            queries.push(User::update_revision_query(user_uuid, conn));
+        }
+        let update_idx = queries.len();
+        queries.push(self.update_query(conn));
+        let results = conn.batch_results(queries).await.map_res("Error saving cipher")?;
+        Ok(first_row::<IdRow>(&results[update_idx]).map_res("Error saving cipher")?.is_some())
     }
 
     pub fn validate_cipher_data(cipher_data: &[CipherData]) -> EmptyResult {
@@ -472,6 +510,7 @@ impl Cipher {
 
     pub fn save_with_user_state_queries<'a>(
         &mut self,
+        is_new: bool,
         user_uuid: &UserId,
         folder_uuid: Option<&FolderId>,
         favorite: Option<bool>,
@@ -479,7 +518,11 @@ impl Cipher {
         conn: &'a DbConn,
     ) -> Vec<Query<'a>> {
         let mut queries = Vec::with_capacity(5);
-        queries.push(self.save_query(conn));
+        queries.push(if is_new {
+            self.insert_query(conn)
+        } else {
+            self.update_query(conn)
+        });
         queries.extend(self.move_to_folder_queries(folder_uuid, user_uuid, conn));
         if let Some(status) = favorite {
             queries.push(Favorite::set_favorite_query(status, &self.uuid, user_uuid, conn));
@@ -496,6 +539,7 @@ impl Cipher {
     /// user revision bump in one atomic D1 batch.
     pub async fn save_with_user_state(
         &mut self,
+        is_new: bool,
         user_uuid: &UserId,
         folder_uuid: Option<&FolderId>,
         favorite: Option<bool>,
@@ -504,7 +548,7 @@ impl Cipher {
     ) -> EmptyResult {
         let mut queries = Vec::with_capacity(6);
         queries.push(User::update_revision_query(user_uuid, conn));
-        queries.extend(self.save_with_user_state_queries(user_uuid, folder_uuid, favorite, archive, conn));
+        queries.extend(self.save_with_user_state_queries(is_new, user_uuid, folder_uuid, favorite, archive, conn));
         conn.batch(queries).await.map_res("Error saving cipher")
     }
 
@@ -593,9 +637,9 @@ impl Cipher {
         queries
     }
 
-    /// Builds chunked multi-row upsert queries for bulk cipher updates (e.g. account key rotation),
-    /// staying well within D1's per-statement parameter limit and per-request query limit.
-    pub fn upsert_many_with_user_state_queries<'a>(
+    /// Builds chunked multi-row UPDATE queries for bulk cipher updates (e.g. account key rotation)
+    /// without resurrecting concurrently deleted ciphers, staying within D1's 100-param limit.
+    pub fn update_many_with_user_state_queries<'a>(
         entries: &mut [(Self, Option<FolderId>, Option<bool>, ArchiveUpdate)],
         user_uuid: &UserId,
         conn: &'a DbConn,
@@ -606,26 +650,23 @@ impl Cipher {
         let now = Utc::now().naive_utc();
         let mut queries = Vec::new();
 
-        // 14 params per cipher row -> 7 rows = 98 params <= 100
-        for chunk in entries.chunks_mut(7) {
-            let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
+        // 11 params per row + 2 fixed params (updated_at, user_uuid) -> 8 rows = 90 params <= 100
+        for chunk in entries.chunks_mut(8) {
+            let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(", ");
             let mut q = conn.query(format!(
-                "INSERT INTO ciphers (uuid, created_at, updated_at, user_uuid, organization_uuid, key, atype, name,
-                    notes, fields, data, password_history, deleted_at, reprompt)
-                VALUES {values}
-                ON CONFLICT (uuid) DO UPDATE SET updated_at = excluded.updated_at, user_uuid = excluded.user_uuid,
-                    organization_uuid = excluded.organization_uuid, key = excluded.key, atype = excluded.atype,
-                    name = excluded.name, notes = excluded.notes, fields = excluded.fields, data = excluded.data,
-                    password_history = excluded.password_history, deleted_at = excluded.deleted_at,
-                    reprompt = excluded.reprompt"
+                "WITH v(uuid, organization_uuid, key, atype, name, notes, fields, data, password_history, deleted_at, reprompt)
+                AS (VALUES {values})
+                UPDATE ciphers
+                SET updated_at = ?, organization_uuid = v.organization_uuid, key = v.key, atype = v.atype,
+                    name = v.name, notes = v.notes, fields = v.fields, data = v.data,
+                    password_history = v.password_history, deleted_at = v.deleted_at, reprompt = v.reprompt
+                FROM v
+                WHERE ciphers.uuid = v.uuid AND ciphers.user_uuid = ?"
             ));
             for (c, _, _, _) in chunk {
                 c.updated_at = now;
                 q = q
                     .bind(&c.uuid)
-                    .bind(c.created_at)
-                    .bind(c.updated_at)
-                    .bind(&c.user_uuid)
                     .bind(&c.organization_uuid)
                     .bind(&c.key)
                     .bind(c.atype)
@@ -637,6 +678,7 @@ impl Cipher {
                     .bind(c.deleted_at)
                     .bind(c.reprompt);
             }
+            q = q.bind(now).bind(user_uuid);
             queries.push(q);
         }
 

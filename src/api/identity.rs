@@ -24,8 +24,8 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestGuard, AuthRequestId, Device, DeviceId, EventType, Invitation, RememberTokenGuard,
-            TwoFactor, TwoFactorIncomplete, TwoFactorSnapshot, TwoFactorType, User, UserId,
+            AuthRequest, AuthRequestGuard, AuthRequestId, Device, DeviceId, DeviceTouchResult, EventType, Invitation,
+            RememberTokenGuard, TwoFactor, TwoFactorIncomplete, TwoFactorSnapshot, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -153,6 +153,15 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         if data.auth_request.is_some() {
             err!("Username or access code is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
         }
+        // Run a dummy PBKDF2 derivation to reduce timing differences between known and unknown emails.
+        drop(
+            crypto::hash_password(
+                data.password.as_ref().unwrap().as_bytes(),
+                b"vwcf-dummy-salt-0000000000000000",
+                CONFIG.password_iterations().cast_unsigned(),
+            )
+            .await,
+        );
         err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
     };
 
@@ -346,23 +355,54 @@ async fn authenticated_response(
                 }
             )
         }
-        let persisted = Device::persisted_remember_token(&results[0])?;
+        let DeviceTouchResult::Updated {
+            remember: persisted,
+        } = Device::persisted_remember_row(&results[0])?
+        else {
+            err!(
+                "Username or access code is incorrect. Try again",
+                format!(
+                    "IP: {}. Username: {}. Device removed during auth request login.",
+                    ip.ip,
+                    user.email.escape_debug()
+                ),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        };
         device.twofactor_remember.clone_from(&persisted);
         AnonymousNotify::close_auth_request(auth_request_id).await;
         twofactor_remember
             .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
             .map(|guard| guard.new_token)
     } else if !device_persisted {
-        // Atomically insert the brand-new device (if not inserted concurrently) and advance
-        // `updated_at` + optional `twofactor_remember` after 2FA and device email checks pass.
+        // Atomically insert the brand-new device (only if the user is still enabled with the same
+        // security stamp and not inserted concurrently) and advance `updated_at` + optional
+        // `twofactor_remember` after 2FA and device email checks pass.
         let results = conn
             .batch_results(vec![
-                device.insert_if_missing_query(conn),
+                device.insert_if_missing_query(&user.security_stamp, conn),
                 device.touch_with_remember_query(twofactor_remember.as_ref(), None, conn),
             ])
             .await
             .map_res("Error saving new device")?;
-        let persisted = Device::persisted_remember_token(&results[1])?;
+        let DeviceTouchResult::Updated {
+            remember: persisted,
+        } = Device::persisted_remember_row(&results[1])?
+        else {
+            err!(
+                "Username or password is incorrect. Try again",
+                format!(
+                    "IP: {}. Username: {}. User disabled or rotated during login.",
+                    ip.ip,
+                    user.email.escape_debug()
+                ),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        };
         device.twofactor_remember.clone_from(&persisted);
         twofactor_remember
             .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
@@ -370,7 +410,19 @@ async fn authenticated_response(
     } else {
         // Update only `updated_at` (and conditionally `twofactor_remember` when newly issued and
         // unchanged concurrently) without clobbering concurrent `push_token` or `refresh_token`.
-        device.touch_with_remember(twofactor_remember.as_ref(), conn).await?
+        let DeviceTouchResult::Updated {
+            remember: token,
+        } = device.touch_with_remember(twofactor_remember.as_ref(), conn).await?
+        else {
+            err!(
+                "Username or password is incorrect. Try again",
+                format!("IP: {}. Username: {}. Device removed during login.", ip.ip, user.email.escape_debug()),
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn,
+                }
+            )
+        };
+        token
     };
 
     // Register push device (best-effort so a push relay outage never blocks login)
@@ -809,27 +861,31 @@ async fn register_verification_email(
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
     let data = data.into_inner();
+    let email = data.email.trim().to_lowercase();
+    if !util::is_valid_email(&email) {
+        err!("Invalid email address")
+    }
 
     // the registration can only continue if signup is allowed or there exists an invitation
-    if !(CONFIG.is_signup_allowed(&data.email)
+    if !(CONFIG.is_signup_allowed(&email)
         || (!CONFIG.mail_enabled()
             && CONFIG.invitations_allowed()
-            && Invitation::find_by_mail(&data.email, &conn).await.is_some()))
+            && Invitation::find_by_mail(&email, &conn).await.is_some()))
     {
         err!("Registration not allowed or user already exists")
     }
 
     let should_send_mail = CONFIG.mail_enabled() && CONFIG.signups_verify();
 
-    let token_claims = auth::generate_register_verify_claims(data.email.clone(), data.name.clone(), should_send_mail)?;
+    let token_claims = auth::generate_register_verify_claims(email.clone(), data.name.clone(), should_send_mail)?;
     let token = auth::encode_jwt(&token_claims).await;
 
     if should_send_mail {
-        let user = User::find_by_mail(&data.email, &conn).await;
+        let user = User::find_by_mail(&email, &conn).await;
         if !user.as_ref().is_some_and(|u| u.private_key.is_some() || !u.password_hash.is_empty()) {
             // Dispatch asynchronously and log delivery failures internally so neither timing nor
             // recipient-dependent transport errors reveal whether an account already exists.
-            let target_email = data.email;
+            let target_email = email;
             ctx.wait_until(async move {
                 if let Err(e) = mail::send_register_verify_email(&target_email, &token).await {
                     error!("Error sending registration verification email: {e:#?}");
@@ -858,9 +914,10 @@ async fn register_verification_email_clicked(
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
     let data = data.into_inner();
+    let email = data.email.trim().to_lowercase();
     let token_valid = auth::decode_register_verify(&data.email_verification_token)
-        .is_ok_and(|claims| claims.verified && claims.sub.eq_ignore_ascii_case(&data.email));
-    let user_exists = User::find_by_mail(&data.email, &conn)
+        .is_ok_and(|claims| claims.verified && claims.sub.eq_ignore_ascii_case(&email));
+    let user_exists = User::find_by_mail(&email, &conn)
         .await
         .is_some_and(|user| !user.password_hash.is_empty() || user.private_key.is_some());
 
