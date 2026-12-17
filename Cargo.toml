@@ -1,6 +1,6 @@
 [package]
 name = "vwcf"
-version = "0.1.0"
+version = "0.1.1"
 description = "Vaultwarden on Cloudflare Workers"
 edition = "2024"
 rust-version = "1.97.1"
