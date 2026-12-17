@@ -324,16 +324,28 @@ pub fn validate_and_format_date(dt: &str) -> String {
 
 /// Returns true or false if an email address is valid or not
 ///
-/// Some extra checks instead of only using email_address
-/// This prevents from weird email formats still excepted but in the end invalid
+/// Rejects RFC 5322 display text, domain literals, whitespace, control
+/// characters, and envelope-breaking punctuation so addresses are safe to use
+/// verbatim in SMTP commands and MIME headers.
 pub fn is_valid_email(email: &str) -> bool {
-    let Ok(email) = email_address::EmailAddress::from_str(email) else {
+    if email.is_empty()
+        || email.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\\'))
+    {
+        return false;
+    }
+    let options = email_address::Options::default().without_display_text().without_domain_literal();
+    let Ok(email) = email_address::EmailAddress::parse_with_options(email, options) else {
         return false;
     };
     let Ok(email_url) = url::Url::parse(&format!("https://{}", email.domain())) else {
         return false;
     };
-    email_url.domain().is_some() && email_url.path() == "/" && email_url.query().is_none()
+    email_url.domain().is_some()
+        && email_url.path() == "/"
+        && email_url.query().is_none()
+        && email_url.fragment().is_none()
+        && email_url.port().is_none()
+        && email_url.username().is_empty()
 }
 
 //
@@ -529,5 +541,18 @@ mod tests {
         assert_eq!(query_param_ci(&lower, "token").as_deref(), Some("xyz-789"));
         let empty: Uri = "/anonymous-hub?Token=".parse().unwrap();
         assert_eq!(query_param_ci(&empty, "token"), None);
+    }
+
+    #[test]
+    fn is_valid_email_rejects_display_text_and_smtp_injection() {
+        assert!(is_valid_email("alice@example.com"));
+        assert!(is_valid_email("alice+tag@sub.example.com"));
+        assert!(!is_valid_email("Alice <alice@example.com>"));
+        assert!(!is_valid_email("attacker@example.com>\r\nRCPT TO:<victim@example.com>"));
+        assert!(!is_valid_email("\"evil\\r\\n\"@example.com"));
+        assert!(!is_valid_email("alice@[127.0.0.1]"));
+        assert!(!is_valid_email("alice @example.com"));
+        assert!(!is_valid_email("alice@example.com\n"));
+        assert!(!is_valid_email("alice@example.com:25"));
     }
 }
