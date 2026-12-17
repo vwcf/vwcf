@@ -896,6 +896,66 @@ impl User {
         .map_res("Error saving email change request")
     }
 
+    /// Atomically updates `email_new_token` only while `email_new` and `email_new_token` match.
+    pub async fn compare_and_swap_email_new_token(
+        uuid: &UserId,
+        expected_email_new: &str,
+        expected_token: &str,
+        new_token: &str,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET email_new_token = ?1, updated_at = ?2
+                 WHERE uuid = ?3 AND email_new = ?4 AND email_new_token = ?5
+                 RETURNING uuid",
+            )
+            .bind(new_token)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+            .bind(expected_email_new)
+            .bind(expected_token)
+            .first()
+            .await
+            .map_res("Error updating email change token state")?;
+        Ok(updated.is_some())
+    }
+
+    /// Atomically clears a pending email change only while `email_new` and `email_new_token` match.
+    pub async fn clear_email_change_if_matches(
+        uuid: &UserId,
+        expected_email_new: &str,
+        expected_token: &str,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET email_new = NULL, email_new_token = NULL, updated_at = ?1
+                 WHERE uuid = ?2 AND email_new = ?3 AND email_new_token = ?4
+                 RETURNING uuid",
+            )
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+            .bind(expected_email_new)
+            .bind(expected_token)
+            .first()
+            .await
+            .map_res("Error clearing expired email change request")?;
+        Ok(updated.is_some())
+    }
+
     /// Atomically applies a pending email change + password re-encryption only while the expected
     /// pending `email_new` and `email_new_token` are still present, consuming them in one statement.
     pub fn apply_email_change_query<'a>(
@@ -970,19 +1030,21 @@ impl User {
             .and_then(|r| r.last_active)
     }
 
-    /// Resolves a user from a device identifier only when a single user has a pending 2FA login
-    /// on that device; returns `None` if zero or multiple users match so codes are never sent to
-    /// the wrong account.
+    /// Resolves a user from a device identifier only when a single user has a recent pending 2FA
+    /// login on that device; returns `None` if zero or multiple users match so codes are never sent
+    /// to the wrong account.
     pub async fn find_by_device_for_email2fa(device_uuid: &super::DeviceId, conn: &DbConn) -> Option<Self> {
         let mut users: Vec<Self> = conn
             .query(
                 "SELECT users.* FROM twofactor_incomplete
                  INNER JOIN users ON users.uuid = twofactor_incomplete.user_uuid
                  WHERE twofactor_incomplete.device_uuid = ?1
+                   AND twofactor_incomplete.login_time >= ?2
                  ORDER BY twofactor_incomplete.login_time DESC
                  LIMIT 2",
             )
             .bind(device_uuid)
+            .bind(super::TwoFactorIncomplete::active_cutoff())
             .all()
             .await
             .ok()?;

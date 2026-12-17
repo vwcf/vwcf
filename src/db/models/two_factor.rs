@@ -156,6 +156,77 @@ impl TwoFactor {
         Ok(changed == 1)
     }
 
+    /// Atomically inserts a new active 2FA provider row only when the specified challenge row
+    /// still matches `expected_challenge_data` and no active `(user_uuid, atype)` row already exists.
+    pub fn insert_new_if_challenge_matches_query<'a>(
+        &self,
+        challenge: &Self,
+        expected_challenge_data: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "INSERT INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6
+            WHERE EXISTS (
+                SELECT 1 FROM twofactor
+                WHERE uuid = ?7 AND user_uuid = ?2 AND atype = ?8 AND data = ?9
+            )
+            ON CONFLICT (user_uuid, atype) DO NOTHING
+            RETURNING uuid",
+        )
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(self.enabled)
+        .bind(&self.data)
+        .bind(self.last_used)
+        .bind(&challenge.uuid)
+        .bind(challenge.atype)
+        .bind(expected_challenge_data)
+    }
+
+    /// Atomically deletes this challenge row only if `data` still matches `expected_data` and the
+    /// newly activated provider row `active` exists in the same transaction.
+    pub fn delete_if_data_and_active_match_query<'a>(
+        &self,
+        expected_data: &str,
+        active: &Self,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "DELETE FROM twofactor
+            WHERE uuid = ?1 AND user_uuid = ?2 AND atype = ?3 AND data = ?4
+              AND EXISTS (SELECT 1 FROM twofactor WHERE uuid = ?5 AND user_uuid = ?2 AND atype = ?6)
+            RETURNING uuid",
+        )
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(expected_data)
+        .bind(&active.uuid)
+        .bind(active.atype)
+    }
+
+    /// Atomically updates `data` and ensures `enabled = 1` only if `data` still matches `expected_data`.
+    pub fn compare_and_swap_data_and_enable_query<'a>(
+        &self,
+        expected_data: &str,
+        new_data: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE twofactor
+            SET data = ?1, enabled = 1
+            WHERE uuid = ?2 AND user_uuid = ?3 AND atype = ?4 AND data = ?5
+            RETURNING uuid",
+        )
+        .bind(new_data)
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(self.atype)
+        .bind(expected_data)
+    }
+
     /// Atomically updates `data` only if it still matches `expected_data`.
     pub fn compare_and_swap_data_query<'a>(&self, expected_data: &str, new_data: &str, conn: &'a DbConn) -> Query<'a> {
         conn.query(

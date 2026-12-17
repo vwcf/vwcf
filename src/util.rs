@@ -1,13 +1,14 @@
 //
 // Web Headers and caching
 //
-use std::{collections::HashMap, fmt, str::FromStr};
+use std::{collections::HashMap, fmt, pin::Pin, str::FromStr};
 
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, header},
 };
 use chrono::{DateTime, NaiveDateTime};
+use futures_util::Stream;
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -320,6 +321,35 @@ pub fn validate_and_format_date(dt: &str) -> String {
         Ok(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         _ => String::from("1970-01-01T00:00:00.000000Z"),
     }
+}
+
+/// Reads an outbound `worker::Response` body up to `max_bytes`, failing closed if either the
+/// `Content-Length` header or streamed payload exceeds the cap.
+pub async fn read_worker_response_bounded(
+    resp: &mut worker::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, worker::Error> {
+    if let Ok(Some(len_hdr)) = resp.headers().get("content-length")
+        && let Ok(len) = len_hdr.trim().parse::<usize>()
+    {
+        if len > max_bytes {
+            return Err(worker::Error::RustError("Response body exceeds size limit".to_owned()));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut stream = resp.stream()?;
+    let mut buf = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+        let chunk = chunk?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(worker::Error::RustError("Response body exceeds size limit".to_owned()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Returns true or false if an email address is valid or not

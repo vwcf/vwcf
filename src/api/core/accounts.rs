@@ -6,7 +6,7 @@ use axum::{
     http::{StatusCode, Uri, request::Parts},
     routing::{delete, get, post, put},
 };
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
 use crate::{
@@ -1082,6 +1082,53 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     Ok(())
 }
 
+const EMAIL_CHANGE_COOLDOWN_SECS: i64 = 30;
+const MAX_EMAIL_CHANGE_CAS_RETRIES: usize = 8;
+
+/// Metadata stored as JSON in `users.email_new_token` so email-change OTPs have server-enforced
+/// expiration, attempt limits, and resend cooldown without changing the upstream D1 schema.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct EmailChangeTokenData {
+    token: String,
+    sent: i64,
+    attempts: u64,
+}
+
+impl EmailChangeTokenData {
+    fn new(token: String) -> Self {
+        Self {
+            token,
+            sent: Utc::now().timestamp(),
+            attempts: 0,
+        }
+    }
+
+    fn from_stored(raw: &str, fallback_sent: i64) -> Self {
+        serde_json::from_str(raw).unwrap_or_else(|_| Self {
+            token: raw.to_owned(),
+            sent: fallback_sent,
+            attempts: 0,
+        })
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap()
+    }
+
+    fn is_expired(&self, max_time_secs: i64, now: chrono::NaiveDateTime) -> bool {
+        let Some(dt) = DateTime::from_timestamp(self.sent, 0) else {
+            return true;
+        };
+        let Some(delta) = TimeDelta::try_seconds(max_time_secs) else {
+            return true;
+        };
+        let Some(expires_at) = dt.naive_utc().checked_add_signed(delta) else {
+            return true;
+        };
+        expires_at < now
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EmailTokenData {
@@ -1103,8 +1150,17 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
 
     let user = headers.user;
 
+    crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
+
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
+    }
+
+    if let Some(existing_raw) = user.email_new_token.as_deref() {
+        let existing = EmailChangeTokenData::from_stored(existing_raw, user.updated_at.and_utc().timestamp());
+        if Utc::now().timestamp() - existing.sent < EMAIL_CHANGE_COOLDOWN_SECS {
+            err!("Please wait before requesting another email change token");
+        }
     }
 
     if let Some(existing_user) = User::find_by_mail(&new_email, &conn).await {
@@ -1131,12 +1187,13 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     }
 
     let token = crypto::generate_email_token(6);
+    let stored_token = EmailChangeTokenData::new(token.clone()).to_json();
 
     if CONFIG.mail_enabled() {
         mail::send_change_email(&new_email, &token).await?;
     }
 
-    User::set_email_change_pending(&user.uuid, &new_email, &token, &conn).await
+    User::set_email_change_pending(&user.uuid, &new_email, &stored_token, &conn).await
 }
 
 #[derive(Deserialize)]
@@ -1161,8 +1218,13 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
     if !is_valid_email(&new_email) {
         err!("Invalid email address");
     }
+    if !CONFIG.is_email_domain_allowed(&new_email) {
+        err!("Email domain not allowed");
+    }
 
     let mut user = headers.user;
+
+    crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
 
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
@@ -1172,27 +1234,68 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
         err!("Email already in use");
     }
 
-    let Some(expected_email_new) = user.email_new.clone() else {
-        err!("No email change pending")
-    };
-    if !expected_email_new.eq_ignore_ascii_case(&new_email) {
-        err!("Email change mismatch");
-    }
-    let expected_email_new_token = user.email_new_token.clone();
+    let submitted_token = data.token.into_string();
+    let attempts_limit = u64::from(CONFIG.email_attempts_limit());
+    let max_time = i64::from(CONFIG.email_expiration_time());
 
-    if CONFIG.mail_enabled() {
-        // Only check the token if we sent out an email...
-        if let Some(ref val) = expected_email_new_token {
-            if !crypto::ct_eq(val, data.token.into_string()) {
-                err!("Token mismatch");
+    let (expected_email_new, expected_email_new_token) = if CONFIG.mail_enabled() {
+        let mut verified = None;
+        for attempt in 0..MAX_EMAIL_CHANGE_CAS_RETRIES {
+            if attempt > 0 {
+                let Some(reloaded) = User::find_by_uuid(&user.uuid, &conn).await else {
+                    err!("No email change pending")
+                };
+                user = reloaded;
             }
-        } else {
-            err!("No email change pending")
+            let Some(pending_email) = user.email_new.clone() else {
+                err!("No email change pending")
+            };
+            if !pending_email.eq_ignore_ascii_case(&new_email) {
+                err!("Email change mismatch");
+            }
+            let Some(raw_token) = user.email_new_token.clone() else {
+                err!("No email change pending")
+            };
+
+            let mut token_data = EmailChangeTokenData::from_stored(&raw_token, user.updated_at.and_utc().timestamp());
+            if token_data.attempts >= attempts_limit || token_data.is_expired(max_time, Utc::now().naive_utc()) {
+                drop(User::clear_email_change_if_matches(&user.uuid, &pending_email, &raw_token, &conn).await);
+                err!("Token has expired");
+            }
+
+            if !crypto::ct_eq(&token_data.token, &submitted_token) {
+                token_data.attempts = token_data.attempts.saturating_add(1);
+                let recorded = if token_data.attempts >= attempts_limit {
+                    User::clear_email_change_if_matches(&user.uuid, &pending_email, &raw_token, &conn).await?
+                } else {
+                    let updated = token_data.to_json();
+                    User::compare_and_swap_email_new_token(&user.uuid, &pending_email, &raw_token, &updated, &conn)
+                        .await?
+                };
+                if recorded {
+                    err!("Token mismatch");
+                }
+                continue;
+            }
+
+            verified = Some((pending_email, Some(raw_token)));
+            break;
         }
+        let Some(matched) = verified else {
+            err!("Token mismatch")
+        };
         user.verified_at = Some(Utc::now().naive_utc());
+        matched
     } else {
+        let Some(pending_email) = user.email_new.clone() else {
+            err!("No email change pending")
+        };
+        if !pending_email.eq_ignore_ascii_case(&new_email) {
+            err!("Email change mismatch");
+        }
         user.verified_at = None;
-    }
+        (pending_email, user.email_new_token.clone())
+    };
 
     user.email = new_email;
     user.email_new = None;
@@ -1946,4 +2049,30 @@ async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult
         "continuationToken": null,
         "object": "list"
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_change_token_parses_json_and_legacy_and_enforces_expiry() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        let data = EmailChangeTokenData {
+            token: "123456".to_owned(),
+            sent: 1_700_000_000,
+            attempts: 1,
+        };
+        let encoded = data.to_json();
+        let decoded = EmailChangeTokenData::from_stored(&encoded, 0);
+        assert_eq!(decoded, data);
+        assert!(!decoded.is_expired(600, now + TimeDelta::seconds(300)));
+        assert!(decoded.is_expired(600, now + TimeDelta::seconds(601)));
+
+        let legacy = EmailChangeTokenData::from_stored("654321", 1_700_000_000);
+        assert_eq!(legacy.token, "654321");
+        assert_eq!(legacy.sent, 1_700_000_000);
+        assert_eq!(legacy.attempts, 0);
+        assert!(legacy.is_expired(600, now + TimeDelta::seconds(601)));
+    }
 }

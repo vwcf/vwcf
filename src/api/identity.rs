@@ -668,12 +668,18 @@ async fn twofactor_auth(
             let results = conn
                 .batch_results(vec![
                     TwoFactor::delete_all_by_user_if_recover_matches_query(&user.uuid, &stored_recover, conn),
+                    crate::db::models::TwoFactorDuoContext::delete_all_by_user_email_if_recover_matches_query(
+                        &user.email,
+                        &user.uuid,
+                        &stored_recover,
+                        conn,
+                    ),
                     Device::clear_twofactor_remember_if_recover_matches_query(&user.uuid, &stored_recover, conn),
                     User::consume_totp_recover_query(&user.uuid, &stored_recover, conn),
                 ])
                 .await
                 .map_res("Error completing two-step recovery")?;
-            if !User::was_totp_recover_consumed(&results[2])? {
+            if !User::was_totp_recover_consumed(&results[3])? {
                 err!(
                     "Two-step token is invalid. Try again.",
                     ErrorEvent {
