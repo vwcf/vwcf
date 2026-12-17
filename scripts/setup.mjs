@@ -1,17 +1,41 @@
-// Creates the RSA key used to sign login tokens, like Vaultwarden's rsa_key.pem.
+// Creates the RSA key used to sign login tokens, like Vaultwarden's rsa_key.pem,
+// and syncs any configured `WORKER_*` secrets from the environment.
 //
-//   pnpm run setup            store it as the RSA_KEY secret of the deployed Worker
-//   pnpm run setup --local    store it in .dev.vars, for `pnpm dev`
+//   pnpm run setup                     store RSA_KEY as a secret of the deployed Worker
+//   pnpm run setup -- --config <file>  use a custom wrangler config file
+//   pnpm run setup --local             store it in .dev.vars, for `pnpm dev`
 //
-// An existing key is kept. To use the key of an existing Vaultwarden instance instead:
-//   pnpm exec wrangler secret put RSA_KEY < data/rsa_key.pem
+// Supported optional Worker secret environment variables:
+//   WORKER_RSA_KEY                replaces RSA_KEY (otherwise an existing RSA_KEY is kept)
+//   WORKER_ADMIN_TOKEN            sets ADMIN_TOKEN (also accepts ADMIN_TOKEN)
+//   WORKER_PUSH_INSTALLATION_KEY  sets PUSH_INSTALLATION_KEY
+//   WORKER_YUBICO_SECRET_KEY      sets YUBICO_SECRET_KEY
+//   WORKER_DUO_SKEY               sets DUO_SKEY
+//   WORKER_SMTP_PASSWORD          sets SMTP_PASSWORD
 
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, wrangler } from './lib.mjs';
+import { ROOT, parseJsonLoose, wrangler } from './lib.mjs';
 
-const local = process.argv.includes('--local');
+const WORKER_SECRET_NAMES = [
+  'ADMIN_TOKEN',
+  'PUSH_INSTALLATION_KEY',
+  'YUBICO_SECRET_KEY',
+  'DUO_SKEY',
+  'SMTP_PASSWORD',
+];
+
+function parseArgs(argv) {
+  let local = false;
+  let configPath = null;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--local') local = true;
+    else if (argv[i] === '--config' && argv[i + 1]) configPath = argv[++i];
+    else if (argv[i] !== '--') throw new Error(`Unknown argument: ${argv[i]}`);
+  }
+  return { local, configPath };
+}
 
 function generateKey() {
   const { privateKey } = generateKeyPairSync('rsa', {
@@ -21,6 +45,8 @@ function generateKey() {
   });
   return privateKey;
 }
+
+const { local, configPath } = parseArgs(process.argv.slice(2));
 
 if (local) {
   const file = join(ROOT, '.dev.vars');
@@ -33,11 +59,40 @@ if (local) {
     console.log('Created an RSA_KEY in .dev.vars');
   }
 } else {
-  const secrets = JSON.parse(wrangler(['secret', 'list', '--format', 'json'], { stdio: ['ignore', 'pipe', 'inherit'] }));
-  if (secrets.some((secret) => secret.name === 'RSA_KEY')) {
-    console.log('The Worker already has an RSA_KEY secret');
+  const configArgs = configPath ? ['--config', configPath] : [];
+
+  const putSecret = (name, value) => {
+    wrangler(['secret', 'put', name, ...configArgs], {
+      input: value,
+      stdio: ['pipe', 'inherit', 'inherit'],
+    });
+  };
+
+  const rawRsaKey = process.env.WORKER_RSA_KEY ?? '';
+  if (rawRsaKey.trim()) {
+    putSecret('RSA_KEY', rawRsaKey);
+    console.log('Updated the RSA_KEY secret from WORKER_RSA_KEY');
   } else {
-    wrangler(['secret', 'put', 'RSA_KEY'], { input: generateKey(), stdio: ['pipe', 'inherit', 'inherit'] });
-    console.log('Created the RSA_KEY secret');
+    const secrets = parseJsonLoose(
+      wrangler(['secret', 'list', '--format', 'json', ...configArgs], {
+        stdio: ['ignore', 'pipe', 'inherit'],
+      }),
+    );
+    if (secrets.some((secret) => secret.name === 'RSA_KEY')) {
+      console.log('The Worker already has an RSA_KEY secret');
+    } else {
+      putSecret('RSA_KEY', generateKey());
+      console.log('Created the RSA_KEY secret');
+    }
+  }
+
+  for (const name of WORKER_SECRET_NAMES) {
+    const prefixed = process.env[`WORKER_${name}`] ?? '';
+    const legacy = name === 'ADMIN_TOKEN' ? (process.env.ADMIN_TOKEN ?? '') : '';
+    const value = prefixed.trim() ? prefixed : (legacy.trim() ? legacy : '');
+    if (value) {
+      putSecret(name, value);
+      console.log(`Updated the ${name} secret`);
+    }
   }
 }

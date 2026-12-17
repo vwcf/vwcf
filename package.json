@@ -10,10 +10,12 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "web-vault": "node scripts/web-vault.mjs",
+    "bundle": "node scripts/bundle.mjs",
     "dev": "node scripts/web-vault.mjs && wrangler d1 migrations apply DB --local && wrangler dev --local-protocol https",
     "deploy": "node scripts/deploy.mjs",
     "db:check": "node scripts/db-check.mjs",
     "test:e2e": "node tests/e2e.mjs",
+    "test:deploy": "node tests/deploy.test.mjs",
     "upstream:sync": "node scripts/upstream.mjs"
   },
   "devDependencies": {

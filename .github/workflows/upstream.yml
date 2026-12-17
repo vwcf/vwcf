@@ -17,6 +17,7 @@ permissions:
 
 jobs:
   sync:
+    if: github.repository == 'vwcf/vwcf'
     runs-on: ubuntu-latest
     environment: automation
     steps:

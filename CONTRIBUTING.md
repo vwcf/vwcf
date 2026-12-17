@@ -18,6 +18,7 @@ cargo fmt --check
 cargo clippy --target wasm32-unknown-unknown
 cargo test
 pnpm db:check            # the D1 schema matches upstream's SQLite schema
+pnpm test:deploy         # verifies release bundling and local deploy CLIs
 pnpm test:e2e            # starts a local Worker and uses the Bitwarden CLI against it
 ```
 

@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   rust:
+    if: github.repository == 'vwcf/vwcf' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -26,6 +27,7 @@ jobs:
       - run: git switch -c chore/validate-knope && knope --validate
 
   worker:
+    if: github.repository == 'vwcf/vwcf' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -48,3 +50,4 @@ jobs:
 
       - run: pnpm web-vault
       - run: pnpm test:e2e
+      - run: pnpm test:deploy

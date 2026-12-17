@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   triage-issue:
-    if: github.event_name == 'issues'
+    if: github.repository == 'vwcf/vwcf' && github.event_name == 'issues'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -59,6 +59,7 @@ jobs:
 
   label-pr:
     if: >-
+      github.repository == 'vwcf/vwcf' &&
       github.event_name == 'pull_request' &&
       github.actor != 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository

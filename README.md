@@ -38,23 +38,41 @@ database schema and setting names, and it serves the same web vault. It currentl
 
 ## Deploy
 
-You need a Cloudflare account, [Node.js](https://nodejs.org/) 24 with
-[pnpm](https://pnpm.io/installation), and [Rust](https://rustup.rs/).
+There are two ways to deploy vwcf — neither requires installing Node.js or Rust locally:
 
-```sh
-git clone https://github.com/vwcf/vwcf.git
-cd vwcf
-pnpm install
-pnpm exec wrangler login
-pnpm run deploy
+### 1. GitHub Actions
+
+1. [Fork this repository](https://github.com/vwcf/vwcf/fork).
+2. Create a `production` environment under **Settings → Environments** and add your
+   `CLOUDFLARE_API_TOKEN` as an **Environment secret**.
+3. Open **Actions → Deploy** and click **Run workflow**.
+
+To configure Worker settings from GitHub, add `WORKER_<SETTING>` environment variables or secrets
+in `production` (for example `WORKER_SIGNUPS_ALLOWED=false`). To update later, click **Sync fork**
+on GitHub (set the `AUTO_DEPLOY` repository variable to `true` to redeploy automatically on sync).
+
+### 2. Local TUI / CLI
+
+Run the zero-dependency interactive installer on your machine:
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://github.com/vwcf/vwcf/releases/latest/download/deploy.ps1 | iex
 ```
 
-This creates the `vwcf` Worker and its D1 database, and prints the URL of your vault. Open it
-and create your account. Then turn off sign-ups by setting the `SIGNUPS_ALLOWED` variable to
-`false`, so nobody else can create an account on it.
+**macOS / Linux:**
 
-[docs/deploy.md](docs/deploy.md) covers custom domains, updates and backups.
-[docs/configuration.md](docs/configuration.md) lists the settings.
+```sh
+curl -fsSL https://github.com/vwcf/vwcf/releases/latest/download/deploy.sh | sh
+```
+
+Either method creates the `vwcf` Worker, its D1 database, and its `RSA_KEY` secret, and prints the
+URL of your vault. Open it and create your account, then set `SIGNUPS_ALLOWED` to `false` so nobody
+else can register.
+
+[docs/deploy.md](docs/deploy.md) covers token permissions, optional R2/email bindings, custom
+domains, updates and backups. [docs/configuration.md](docs/configuration.md) lists all settings.
 
 ## Cloudflare plans
 
