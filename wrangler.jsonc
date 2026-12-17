@@ -59,7 +59,7 @@
     { "name": "UNAUTHENTICATED_RATELIMIT", "namespace_id": "1002", "simple": { "limit": 50, "period": 60 } }
   ],
   // Settings are variables of the Worker, set in the Cloudflare dashboard. Deploys keep them.
-  // See docs/configuration.md.
+  // See https://github.com/vwcf/vwcf/wiki/Configuration.
   "keep_vars": true,
   "observability": {
     "enabled": true
