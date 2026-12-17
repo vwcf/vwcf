@@ -22,7 +22,7 @@
 [CmdletBinding()]
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$CliArgs
+    [string[]]$CliArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -142,18 +142,23 @@ function Read-Prompt {
     param([string]$Label, [string]$Default = '')
     if ($Default) {
         $ans = Read-Host "$Label [$Default]"
-        if ([string]::IsNullOrWhiteSpace($ans)) { return $Default }
+        if ($null -eq $ans -or [string]::IsNullOrWhiteSpace($ans)) { return $Default }
         return $ans.Trim()
     }
-    return (Read-Host $Label).Trim()
+    $ans = Read-Host $Label
+    if ($null -eq $ans) { return '' }
+    return $ans.Trim()
 }
 
 function Read-SecretPrompt {
     param([string]$Label)
     $sec = Read-Host $Label -AsSecureString
+    if ($null -eq $sec) { return '' }
     $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
     try {
-        return ([Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)).Trim()
+        $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+        if ($null -eq $plain) { return '' }
+        return $plain.Trim()
     } finally {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
@@ -163,7 +168,8 @@ function Read-Confirm {
     param([string]$Label, [bool]$DefaultYes = $false)
     if ($script:State.Yes) { return $true }
     $hint = if ($DefaultYes) { '[Y/n]' } else { '[y/N]' }
-    $ans = (Read-Host "$Label $hint").Trim().ToLowerInvariant()
+    $raw = Read-Host "$Label $hint"
+    $ans = if ($null -eq $raw) { '' } else { $raw.Trim().ToLowerInvariant() }
     if (-not $ans) { return $DefaultYes }
     return ($ans -eq 'y' -or $ans -eq 'yes')
 }
@@ -292,15 +298,19 @@ function Invoke-HttpRaw {
     if ($null -ne $Content) { $req.Content = $Content }
     try {
         $resp = $script:Http.SendAsync($req).GetAwaiter().GetResult()
-        $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-        $retryAfter = $null
-        if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) {
-            $retryAfter = [int][Math]::Ceiling($resp.Headers.RetryAfter.Delta.TotalSeconds)
-        }
-        return @{
-            Status     = [int]$resp.StatusCode
-            Body       = $body
-            RetryAfter = $retryAfter
+        try {
+            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+            $retryAfter = $null
+            if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) {
+                $retryAfter = [int][Math]::Ceiling($resp.Headers.RetryAfter.Delta.TotalSeconds)
+            }
+            return @{
+                Status     = [int]$resp.StatusCode
+                Body       = $body
+                RetryAfter = $retryAfter
+            }
+        } finally {
+            $resp.Dispose()
         }
     } finally {
         $req.Dispose()
@@ -357,11 +367,15 @@ function Invoke-CfApi {
 function Get-FileDownload {
     param([string]$Url, [string]$DestPath)
     $resp = $script:Http.GetAsync($Url).GetAwaiter().GetResult()
-    if (-not $resp.IsSuccessStatusCode) {
-        throw "Download failed (HTTP $([int]$resp.StatusCode)): $Url"
+    try {
+        if (-not $resp.IsSuccessStatusCode) {
+            throw "Download failed (HTTP $([int]$resp.StatusCode)): $Url"
+        }
+        $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        [IO.File]::WriteAllBytes($DestPath, $bytes)
+    } finally {
+        $resp.Dispose()
     }
-    $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-    [IO.File]::WriteAllBytes($DestPath, $bytes)
 }
 
 function Decode-JwtPayload {
@@ -393,18 +407,28 @@ function Ensure-Auth {
         if (-not $script:State.WorkerName) { $script:State.WorkerName = 'vwcf' }
         if (-not $script:State.D1Name -and $saved['d1_name']) { $script:State.D1Name = $saved['d1_name'] }
         if (-not $script:State.AccountId -and $env:CLOUDFLARE_ACCOUNT_ID) { $script:State.AccountId = $env:CLOUDFLARE_ACCOUNT_ID.Trim() }
-        if (-not $script:State.AccountId -and $saved['account_id']) {
-            $script:State.AccountId = $saved['account_id']
-            $script:State.AccountName = $saved['account_name']
+
+        $tokenOverridden = [bool]$script:State.Token
+        if (-not $script:State.Token -and $env:CLOUDFLARE_API_TOKEN) {
+            $script:State.Token = $env:CLOUDFLARE_API_TOKEN.Trim()
+            $tokenOverridden = $true
         }
-        if (-not $script:State.Token -and $env:CLOUDFLARE_API_TOKEN) { $script:State.Token = $env:CLOUDFLARE_API_TOKEN.Trim() }
-        if (-not $script:State.Token -and $saved['token_dpapi']) {
+        $savedToken = $null
+        if ($saved['token_dpapi']) {
             try {
                 $sec = ConvertTo-SecureString $saved['token_dpapi']
                 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-                try { $script:State.Token = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+                try { $savedToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
                 finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
             } catch {}
+        }
+        if (-not $script:State.Token -and $savedToken) {
+            $script:State.Token = $savedToken
+        }
+        # Only reuse saved account_id when using the saved token (or when no token was saved)
+        if (-not $script:State.AccountId -and $saved['account_id'] -and (-not $tokenOverridden -or -not $savedToken -or $script:State.Token -eq $savedToken)) {
+            $script:State.AccountId = $saved['account_id']
+            $script:State.AccountName = $saved['account_name']
         }
     }
 
@@ -431,20 +455,27 @@ function Ensure-Auth {
     }
 
     # Verify token
+    $verify = $null
+    $verifyErr = $null
     try {
         $verify = Invoke-CfApi -Method GET -Path '/user/tokens/verify'
+    } catch {
+        $verifyErr = $_
+    }
+    if ($null -ne $verify) {
         $vstatus = Get-Prop $verify 'status'
         if ($vstatus -and $vstatus -ne 'active') {
+            $script:State.Token = $null
             throw "API token status is '$vstatus', expected 'active'."
         }
-    } catch {
+    } elseif ($null -ne $verifyErr) {
         # Some scoped tokens may not allow /user/tokens/verify; test /accounts before failing
         if (-not $script:State.AccountId) {
             try {
                 $null = Invoke-CfApi -Method GET -Path '/accounts?per_page=5'
             } catch {
                 $script:State.Token = $null
-                throw "Cloudflare API token verification failed: $_"
+                throw "Cloudflare API token verification failed: $verifyErr"
             }
         }
     }
@@ -470,8 +501,11 @@ function Ensure-Auth {
             for ($i = 0; $i -lt $accounts.Count; $i++) {
                 Write-Host "    $($i + 1)) $($accounts[$i].name) ($($accounts[$i].id))"
             }
-            $pick = [int](Read-Prompt 'Account number' '1')
-            if ($pick -lt 1 -or $pick -gt $accounts.Count) { throw 'Invalid selection.' }
+            $pickRaw = Read-Prompt 'Account number' '1'
+            $pick = 0
+            if (-not [int]::TryParse($pickRaw, [ref]$pick) -or $pick -lt 1 -or $pick -gt $accounts.Count) {
+                throw "Invalid selection: '$pickRaw'."
+            }
             $script:State.AccountId = $accounts[$pick - 1].id
             $script:State.AccountName = $accounts[$pick - 1].name
         } else {
@@ -680,16 +714,17 @@ function Resolve-ReleaseBundle {
     Write-Info "Downloading $($archiveAsset.name) ($tagName)..."
     Get-FileDownload -Url $archiveAsset.browser_download_url -DestPath $archivePath
 
-    if ($shaAsset) {
-        $shaPath = Join-Path $TempDir $shaAsset.name
-        Get-FileDownload -Url $shaAsset.browser_download_url -DestPath $shaPath
-        $expected = ([IO.File]::ReadAllText($shaPath, $script:Utf8NoBom).Trim().Split(' ', [StringSplitOptions]::RemoveEmptyEntries))[0].ToLowerInvariant()
-        $actual = Get-FileSha256 -Path $archivePath
-        if ($actual -ne $expected) {
-            throw "SHA-256 verification failed for $($archiveAsset.name)! Expected $expected, got $actual."
-        }
-        Write-Ok "Verified SHA-256 ($($actual.Substring(0, 12))...)"
+    if (-not $shaAsset) {
+        throw "Release $tagName is missing its .sha256 checksum asset; refusing to deploy an unverified archive."
     }
+    $shaPath = Join-Path $TempDir $shaAsset.name
+    Get-FileDownload -Url $shaAsset.browser_download_url -DestPath $shaPath
+    $expected = ([IO.File]::ReadAllText($shaPath, $script:Utf8NoBom).Trim().Split(' ', [StringSplitOptions]::RemoveEmptyEntries))[0].ToLowerInvariant()
+    $actual = Get-FileSha256 -Path $archivePath
+    if ($actual -ne $expected) {
+        throw "SHA-256 verification failed for $($archiveAsset.name)! Expected $expected, got $actual."
+    }
+    Write-Ok "Verified SHA-256 ($($actual.Substring(0, 12))...)"
     return $archivePath
 }
 
@@ -769,12 +804,17 @@ function Upload-StaticAssets {
     Write-Info 'Starting static asset upload session...'
     $session = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/assets-upload-session" -Body $manifestJson
     $uploadJwt = Get-Prop $session 'jwt'
-    $buckets = @()
+    $buckets = New-Object 'System.Collections.Generic.List[object]'
     $rawBuckets = Get-Prop $session 'buckets'
-    if ($rawBuckets) { $buckets = @($rawBuckets) }
+    if ($rawBuckets) {
+        foreach ($b in @($rawBuckets)) {
+            $items = @($b)
+            if ($items.Count -gt 0) { $buckets.Add($items) }
+        }
+    }
 
     $totalFiles = 0
-    foreach ($b in $buckets) { $totalFiles += @($b).Count }
+    foreach ($b in $buckets) { $totalFiles += $b.Count }
 
     if ($totalFiles -eq 0) {
         Write-Ok 'All static assets already cached on Cloudflare'
@@ -1154,6 +1194,7 @@ function Invoke-Status {
 
 function Invoke-ConfigCli {
     param([string[]]$SubArgs = @())
+    if ($null -eq $SubArgs) { $SubArgs = @() }
     Ensure-Auth
     $workerName = $script:State.WorkerName
 
@@ -1257,14 +1298,15 @@ function Show-ConfigMenu {
                 Write-Ok "SIGNUPS_ALLOWED set to $next"
             }
             '2' {
-                $d = Read-Prompt 'Vault URL (e.g. https://vault.example.com, leave empty to unset)' $vars['DOMAIN']
-                if ($d) {
+                if ($vars['DOMAIN']) { Write-Host "  Current DOMAIN: $($vars['DOMAIN'])" }
+                $d = Read-Prompt "Vault URL (e.g. https://vault.example.com, '-' to unset, blank to cancel)"
+                if ($d -eq '-') {
+                    Patch-WorkerBindings -WorkerName $workerName -UnsetVars @('DOMAIN')
+                    Write-Ok 'DOMAIN unset'
+                } elseif ($d) {
                     if ($d -notmatch '^https?://') { $d = "https://$d" }
                     Patch-WorkerBindings -WorkerName $workerName -SetVars @{ DOMAIN = $d.TrimEnd('/') }
                     Write-Ok "DOMAIN set to $($d.TrimEnd('/'))"
-                } else {
-                    Patch-WorkerBindings -WorkerName $workerName -UnsetVars @('DOMAIN')
-                    Write-Ok 'DOMAIN unset'
                 }
             }
             '3' {
@@ -1334,13 +1376,14 @@ function Show-ConfigMenu {
             '6' {
                 $k = Read-Prompt 'Variable name (e.g. ICON_SERVICE)'
                 if (-not $k) { continue }
-                $v = Read-Prompt "Value for $k (leave empty to unset)" $vars[$k]
-                if ($v) {
-                    Patch-WorkerBindings -WorkerName $workerName -SetVars @{ $k = $v }
-                    Write-Ok "Set $k=$v"
-                } else {
+                if ($vars.ContainsKey($k)) { Write-Host "  Current value: $($vars[$k])" }
+                $v = Read-Prompt "Value for $k ('-' to unset, blank to cancel)"
+                if ($v -eq '-') {
                     Patch-WorkerBindings -WorkerName $workerName -UnsetVars @($k)
                     Write-Ok "Unset $k"
+                } elseif ($v) {
+                    Patch-WorkerBindings -WorkerName $workerName -SetVars @{ $k = $v }
+                    Write-Ok "Set $k=$v"
                 }
             }
             '7' {
@@ -1364,6 +1407,7 @@ function Show-ConfigMenu {
 
 function Invoke-BindingsCli {
     param([string[]]$SubArgs = @())
+    if ($null -eq $SubArgs) { $SubArgs = @() }
     Ensure-Auth
     $workerName = $script:State.WorkerName
 
@@ -1441,14 +1485,15 @@ function Show-BindingsMenu {
 
 function Find-ZoneForHostname {
     param([string]$Hostname)
-    $zones = Invoke-CfApi -Method GET -Path "/zones?account.id=$($script:State.AccountId)&per_page=50"
-    $best = $null
-    foreach ($z in @($zones)) {
-        if ($Hostname -eq $z.name -or $Hostname.EndsWith(".$($z.name)")) {
-            if ($null -eq $best -or $z.name.Length -gt $best.name.Length) { $best = $z }
+    $labels = $Hostname.Split('.')
+    for ($i = 0; $i -le ($labels.Length - 2); $i++) {
+        $candidate = ($labels[$i..($labels.Length - 1)]) -join '.'
+        $res = Invoke-CfApi -Method GET -Path "/zones?account.id=$($script:State.AccountId)&name=$([Uri]::EscapeDataString($candidate))" -AllowNotFound
+        foreach ($z in @($res)) {
+            if ($null -ne $z -and (Get-Prop $z 'name') -eq $candidate) { return $z }
         }
     }
-    return $best
+    return $null
 }
 
 function Add-CustomDomain {
@@ -1484,6 +1529,7 @@ function Remove-CustomDomain {
 
 function Invoke-DomainCli {
     param([string[]]$SubArgs = @())
+    if ($null -eq $SubArgs) { $SubArgs = @() }
     Ensure-Auth
     if ($SubArgs.Count -eq 0) {
         Show-DomainMenu
@@ -1652,15 +1698,16 @@ function Show-MainMenu {
     while ($true) {
         $workerName = $script:State.WorkerName
         $settings = Get-WorkerSettings -WorkerName $workerName
-        $secrets = if ($settings) { Get-WorkerSecrets -WorkerName $workerName } else { @() }
+        $secrets = @(if ($settings) { Get-WorkerSecrets -WorkerName $workerName })
         $subdomain = Get-AccountSubdomain
-        $domains = if ($settings) { Get-WorkerDomains -WorkerName $workerName } else { @() }
+        $domains = @(if ($settings) { Get-WorkerDomains -WorkerName $workerName })
 
         $hasDb = $false; $r2Name = $null; $hasEmail = $false
-        if ($settings -and $settings.bindings) {
-            foreach ($b in @($settings.bindings)) {
+        $menuBindings = Get-Prop $settings 'bindings'
+        if ($menuBindings) {
+            foreach ($b in @($menuBindings)) {
                 if ($b.type -eq 'd1' -and $b.name -eq 'DB') { $hasDb = $true }
-                if ($b.type -eq 'r2_bucket' -and $b.name -eq 'STORAGE') { $r2Name = $b.bucket_name }
+                if ($b.type -eq 'r2_bucket' -and $b.name -eq 'STORAGE') { $r2Name = Get-Prop $b 'bucket_name' }
                 if ($b.type -eq 'send_email' -and $b.name -eq 'EMAIL') { $hasEmail = $true }
             }
         }
@@ -1773,7 +1820,8 @@ Deploy / update options:
 # --- Entrypoint & Argument Parser ---
 
 function Invoke-VwcfMain {
-    param([string[]]$ArgsList)
+    param([string[]]$ArgsList = @())
+    if ($null -eq $ArgsList) { $ArgsList = @() }
 
     $positional = New-Object 'System.Collections.Generic.List[string]'
     $version = ''
@@ -1846,7 +1894,8 @@ function Invoke-VwcfMain {
 }
 
 try {
-    Invoke-VwcfMain -ArgsList @($CliArgs)
+    $safeArgs = if ($null -eq $CliArgs) { @() } else { @($CliArgs | Where-Object { $null -ne $_ }) }
+    Invoke-VwcfMain -ArgsList $safeArgs
 } finally {
     $script:Http.Dispose()
 }

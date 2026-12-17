@@ -1,5 +1,5 @@
 // Automated tests for release bundling (scripts/bundle.mjs, scripts/blake3.mjs) and
-// both zero-dependency local deployment CLIs (scripts/vwcf.ps1 and scripts/vwcf.sh)
+// both zero-dependency local deployment CLIs (scripts/deploy.ps1 and scripts/deploy.sh)
 // against an in-process mock Cloudflare + GitHub Releases HTTP server.
 
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { blake3Hex } from '../scripts/blake3.mjs';
-import { ROOT, computeSourceHash, extractWorkerPrefixed, readCargoVersion } from '../scripts/lib.mjs';
+import { ROOT, computeSourceHash, extractWorkerPrefixed, parseJsonLoose, readCargoVersion } from '../scripts/lib.mjs';
 
 const WORK_DIR = mkdtempSync(join(tmpdir(), 'vwcf-deploy-test-'));
 
@@ -139,22 +139,6 @@ function createTestBundle() {
     asset_count: files.length,
   };
   writeFileSync(join(pkgRoot, 'bundle.json'), JSON.stringify(bundleInfo, null, 2));
-  writeFileSync(
-    join(pkgRoot, 'bundle.env'),
-    [
-      "VWCF_VERSION='0.1.0-test'",
-      "VWCF_SRC_SHA256='deadbeef'",
-      "VWCF_VAULTWARDEN='1.37.5'",
-      "VWCF_WEB_VAULT='2026.10.1'",
-      "VWCF_COMPATIBILITY_DATE='2026-11-29'",
-      "VWCF_DO_BINDING='NOTIFICATIONS'",
-      "VWCF_DO_CLASS='NotificationHub'",
-      "VWCF_DO_MIGRATION_TAG='v1'",
-      "VWCF_CRON='0 * * * *'",
-      `VWCF_ASSET_COUNT=${files.length}`,
-      '',
-    ].join('\n'),
-  );
 
   mkdirSync(bundleDir, { recursive: true });
   const archiveName = 'vwcf-v0.1.0-test.tar.gz';
@@ -172,6 +156,8 @@ function createTestBundle() {
 function startMockServer(bundleFixture) {
   const state = {
     singleAssetMode: false,
+    omitSha256Asset: false,
+    tokenStatus: 'active',
     accountId: 'acc_test_123456',
     accountName: 'Test Account',
     subdomain: 'testuser',
@@ -222,19 +208,19 @@ function startMockServer(bundleFixture) {
       if (path === '/gh/repos/vwcf/vwcf/releases/latest' || path === '/gh/repos/vwcf/vwcf/releases/tags/v0.1.0-test') {
         state.releaseRequests.push(path);
         const base = `http://127.0.0.1:${server.address().port}`;
-        return json(res, 200, {
-          tag_name: 'v0.1.0-test',
-          assets: [
-            {
-              name: bundleFixture.archiveName,
-              browser_download_url: `${base}/dl/${bundleFixture.archiveName}`,
-            },
-            {
-              name: `${bundleFixture.archiveName}.sha256`,
-              browser_download_url: `${base}/dl/${bundleFixture.archiveName}.sha256`,
-            },
-          ],
-        });
+        const assets = [
+          {
+            name: bundleFixture.archiveName,
+            browser_download_url: `${base}/dl/${bundleFixture.archiveName}`,
+          },
+        ];
+        if (!state.omitSha256Asset) {
+          assets.push({
+            name: `${bundleFixture.archiveName}.sha256`,
+            browser_download_url: `${base}/dl/${bundleFixture.archiveName}.sha256`,
+          });
+        }
+        return json(res, 200, { tag_name: 'v0.1.0-test', assets });
       }
       if (path === `/dl/${bundleFixture.archiveName}`) {
         res.writeHead(200, { 'Content-Type': 'application/gzip' });
@@ -258,13 +244,15 @@ function startMockServer(bundleFixture) {
       if (!auth.startsWith('Bearer ')) return cfErr(res, 401, 10000, 'Unauthorized');
 
       if (method === 'GET' && cfPath === '/user/tokens/verify') {
-        return cfOk(res, { id: 'tok_1', status: 'active' });
+        return cfOk(res, { id: 'tok_1', status: state.tokenStatus });
       }
       if (method === 'GET' && cfPath === '/accounts') {
         return cfOk(res, [{ id: state.accountId, name: state.accountName }]);
       }
       if (method === 'GET' && cfPath === '/zones') {
-        return cfOk(res, state.zones);
+        const nameFilter = url.searchParams.get('name');
+        const list = nameFilter ? state.zones.filter((z) => z.name === nameFilter) : state.zones;
+        return cfOk(res, list);
       }
 
       const accPrefix = `/accounts/${state.accountId}`;
@@ -360,7 +348,8 @@ function startMockServer(bundleFixture) {
           upload: true,
           ...(state.singleAssetMode ? { wrangler_single_asset_uploads: true } : {}),
         });
-        return cfOk(res, { jwt: uploadJwt, buckets: [missing] });
+        // Include an empty bucket alongside missing hashes to verify empty-bucket handling
+        return cfOk(res, { jwt: uploadJwt, buckets: [[], missing] });
       }
 
       // Bulk asset upload
@@ -504,7 +493,9 @@ function startMockServer(bundleFixture) {
       if (sub === '/workers/domains') {
         if (method === 'GET') {
           const svc = url.searchParams.get('service');
-          return cfOk(res, [...state.domains.values()].filter((d) => !svc || d.service === svc));
+          const matches = [...state.domains.values()].filter((d) => !svc || d.service === svc);
+          if (matches.length === 0) return cfErr(res, 404, 10007, 'No custom domains');
+          return cfOk(res, matches);
         }
         if (method === 'PUT') {
           const body = JSON.parse(rawBody.toString('utf8'));
@@ -590,6 +581,11 @@ test('extractWorkerPrefixed maps WORKER_* vars, preserves double underscores, an
   assert.deepEqual(extractWorkerPrefixed(undefined), {});
 });
 
+test('parseJsonLoose ignores leading wrangler [WARNING] lines before JSON payload', () => {
+  const raw = '▲ [WARNING] Proxy environment variables detected.\n\n[{"name":"RSA_KEY"}]\n';
+  assert.deepEqual(parseJsonLoose(raw), [{ name: 'RSA_KEY' }]);
+});
+
 // --- Test 2: scripts/bundle.mjs --skip-build ---
 
 test('scripts/bundle.mjs packages build, web-vault, migrations, and BLAKE3 manifest', () => {
@@ -638,7 +634,12 @@ test('scripts/bundle.mjs packages build, web-vault, migrations, and BLAKE3 manif
 
 function spawnAsync(cmd, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    const hasInput = options.input !== undefined;
+    const child = spawn(cmd, args, { ...options, stdio: [hasInput ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    if (hasInput) {
+      child.stdin.write(options.input);
+      child.stdin.end();
+    }
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => {
@@ -794,6 +795,19 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(r.status, 0, `${label} remove failed:\n${r.stdout}\n${r.stderr}`);
     assert.equal(mock.state.workers.size, 0);
     assert.equal(mock.state.d1s.size, 0);
+
+    // 10. Reject remote release missing .sha256 asset
+    mock.state.omitSha256Asset = true;
+    r = await runCli(['deploy', '--yes'], env);
+    assert.notEqual(r.status, 0, `${label} must refuse remote release without .sha256`);
+    assert.match(r.stdout + r.stderr, /sha256/i);
+    mock.state.omitSha256Asset = false;
+
+    // 11. Reject inactive/expired token even when CLOUDFLARE_ACCOUNT_ID is preset
+    mock.state.tokenStatus = 'expired';
+    r = await runCli(['status'], { ...env, CLOUDFLARE_ACCOUNT_ID: mock.state.accountId });
+    assert.notEqual(r.status, 0, `${label} must reject expired token`);
+    assert.match(r.stdout + r.stderr, /expired/i);
   } finally {
     await mock.close();
   }
@@ -830,9 +844,11 @@ const fixture = createTestBundle();
 // --- Test 3: Windows PowerShell (PS 5.1 & PS 7) ---
 
 if (process.platform === 'win32') {
+  const availablePsBins = [];
   for (const psBin of ['powershell.exe', 'pwsh']) {
     const probe = spawnSync(psBin, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.ToString()'], { encoding: 'utf8' });
     if (probe.status !== 0) continue;
+    availablePsBins.push(psBin);
 
     test(`deploy.ps1 full lifecycle (${psBin} ${probe.stdout.trim()})`, async () => {
       await runCliLifecycleTest(
@@ -845,22 +861,50 @@ if (process.platform === 'win32') {
         fixture,
       );
     });
+
+    test(`deploy.ps1 launches TUI via Invoke-Expression (${psBin})`, async () => {
+      const mock = await startMockServer(fixture);
+      const cfgHome = mkdtempSync(join(WORK_DIR, `home-iex-${psBin.replace(/[^a-z0-9]/gi, '_')}-`));
+      try {
+        const scriptPath = join(ROOT, 'scripts', 'deploy.ps1').replaceAll("'", "''");
+        const cmd = `$code = [IO.File]::ReadAllText('${scriptPath}', [Text.UTF8Encoding]::new($false)); Invoke-Expression $code`;
+        const r = await spawnAsync(psBin, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd], {
+          cwd: ROOT,
+          input: '0\n',
+          env: {
+            ...process.env,
+            CLOUDFLARE_API_TOKEN: 'cf-test-token-123',
+            VWCF_CF_API_BASE: mock.cfApiBase,
+            VWCF_GITHUB_API_BASE: mock.ghApiBase,
+            NO_COLOR: '1',
+            APPDATA: cfgHome,
+          },
+        });
+        assert.equal(r.status, 0, `${psBin} Invoke-Expression failed:\nSTDOUT:\n${r.stdout}\nSTDERR:\n${r.stderr}`);
+        assert.match(r.stdout, /vwcf - Vaultwarden on Cloudflare Workers/);
+      } finally {
+        await mock.close();
+      }
+    });
   }
 
-  test('release-stamped deploy.ps1 pins deploy to release tag and update to latest', async () => {
-    const stampedPath = join(WORK_DIR, 'stamped-deploy.ps1');
-    const src = readFileSync(join(ROOT, 'scripts', 'deploy.ps1'), 'utf8');
-    writeFileSync(stampedPath, src.replace("$script:DefaultVersion = ''", "$script:DefaultVersion = 'v0.1.0-test'"), 'utf8');
-    await runStampedVersionTest(
-      'deploy.ps1-stamped',
-      (args, extraEnv) =>
-        spawnAsync('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stampedPath, ...args], {
-          cwd: ROOT,
-          env: { ...process.env, ...extraEnv },
-        }),
-      fixture,
-    );
-  });
+  if (availablePsBins.length > 0) {
+    const stampedPsBin = availablePsBins.includes('pwsh') ? 'pwsh' : availablePsBins[0];
+    test(`release-stamped deploy.ps1 pins deploy to release tag and update to latest (${stampedPsBin})`, async () => {
+      const stampedPath = join(WORK_DIR, 'stamped-deploy.ps1');
+      const src = readFileSync(join(ROOT, 'scripts', 'deploy.ps1'), 'utf8');
+      writeFileSync(stampedPath, src.replace("$script:DefaultVersion = ''", "$script:DefaultVersion = 'v0.1.0-test'"), 'utf8');
+      await runStampedVersionTest(
+        'deploy.ps1-stamped',
+        (args, extraEnv) =>
+          spawnAsync(stampedPsBin, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', stampedPath, ...args], {
+            cwd: ROOT,
+            env: { ...process.env, ...extraEnv },
+          }),
+        fixture,
+      );
+    });
+  }
 }
 
 // --- Test 4: POSIX shell vwcf.sh (across all available JSON backends: python3, perl, jq) ---

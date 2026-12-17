@@ -19,27 +19,25 @@
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, extractWorkerPrefixed, readCargoVersion, readWranglerConfig, run, wrangler } from './lib.mjs';
+import { ROOT, extractWorkerPrefixed, parseJsonLoose, readCargoVersion, readWranglerConfig, run, wrangler } from './lib.mjs';
 
 const prebuilt = process.argv.includes('--prebuilt');
 const deployConfigPath = join(ROOT, '.wrangler.deploy.json');
-const RESERVED_WORKER_VARS = new Set(['WORKER_NAME']);
-
-// Keep Worker secret env vars isolated to setup.mjs; strip them from web-vault and wrangler deploy.
-const baseEnv = { ...process.env };
-for (const secretEnv of [
-  'ADMIN_TOKEN',
+const WORKER_SECRET_ENV_NAMES = [
   'WORKER_RSA_KEY',
   'WORKER_ADMIN_TOKEN',
   'WORKER_PUSH_INSTALLATION_KEY',
   'WORKER_YUBICO_SECRET_KEY',
   'WORKER_DUO_SKEY',
   'WORKER_SMTP_PASSWORD',
-]) {
+];
+const RESERVED_WORKER_VARS = new Set(['WORKER_NAME', ...WORKER_SECRET_ENV_NAMES]);
+
+// Keep Worker secret env vars isolated to setup.mjs; strip them from web-vault and wrangler deploy.
+const baseEnv = { ...process.env };
+for (const secretEnv of ['ADMIN_TOKEN', ...WORKER_SECRET_ENV_NAMES]) {
   delete baseEnv[secretEnv];
 }
-
-const inherit = { stdio: 'inherit', env: baseEnv };
 
 function envTrim(name) {
   return (process.env[name] ?? '').trim();
@@ -48,12 +46,6 @@ function envTrim(name) {
 function isTruthy(name) {
   const val = envTrim(name).toLowerCase();
   return val === 'true' || val === '1' || val === 'yes';
-}
-
-function parseJsonLoose(text) {
-  const start = text.search(/[{\[]/);
-  if (start === -1) throw new Error('No JSON payload in output');
-  return JSON.parse(text.slice(start));
 }
 
 function normalizeHostname(raw) {
@@ -189,6 +181,7 @@ function writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVar
   const dbName = config.d1_databases?.[0]?.database_name ?? 'vwcf';
   const varNames = Object.keys(workerVars).sort();
 
+  const signupsDisabled = workerVars.SIGNUPS_ALLOWED?.toLowerCase() === 'false';
   const lines = [
     `## vwcf ${version} deployed`,
     '',
@@ -202,19 +195,35 @@ function writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVar
     ...(varNames.length > 0 ? [`| Synced \`WORKER_*\` vars | ${varNames.map((n) => `\`${n}\``).join(', ')} |`] : []),
     ...(vaultUrl ? [`| Vault URL | ${vaultUrl} |`] : []),
     ...(customDomain && workersDevUrl ? [`| workers.dev URL | ${workersDevUrl} |`] : []),
-    '',
-    '### Next steps (first deploy)',
-    '1. Open your vault URL and create your account.',
-    '2. Disable public sign-ups by setting `WORKER_SIGNUPS_ALLOWED` to `false` in your `production` GitHub environment (and re-running Deploy), or setting `SIGNUPS_ALLOWED` to `false` in the Cloudflare dashboard.',
-    ...(customDomain && !workerVars.DOMAIN
-      ? [`3. Set \`WORKER_DOMAIN\` (or the Cloudflare \`DOMAIN\` variable) to \`https://${customDomain}\` so email links and background tasks use your custom domain.`]
+    ...(!signupsDisabled
+      ? [
+          '',
+          '### Next steps (first deploy)',
+          '1. Open your vault URL and create your account.',
+          '2. Disable public sign-ups by setting `WORKER_SIGNUPS_ALLOWED` to `false` in your `production` GitHub environment (and re-running Deploy), or setting `SIGNUPS_ALLOWED` to `false` in the Cloudflare dashboard.',
+          ...(customDomain && !workerVars.DOMAIN
+            ? [
+                `3. Set \`WORKER_DOMAIN\` (or the Cloudflare \`DOMAIN\` variable) to \`https://${customDomain}\` so email links and background tasks use your custom domain.`,
+              ]
+            : []),
+        ]
       : []),
     '',
   ];
   appendFileSync(summaryPath, `${lines.join('\n')}\n`, 'utf8');
 }
 
-const workerVars = extractWorkerPrefixed(process.env.GITHUB_VARS_JSON, RESERVED_WORKER_VARS);
+const rawVarsJson = (process.env.GITHUB_VARS_JSON ?? '').trim();
+if (rawVarsJson) {
+  const rawVars = JSON.parse(rawVarsJson);
+  for (const secretName of WORKER_SECRET_ENV_NAMES) {
+    if (rawVars && typeof rawVars === 'object' && rawVars[secretName]) {
+      console.warn(`Warning: ignoring ${secretName} from GitHub variables; configure it as an Environment secret instead.`);
+    }
+  }
+}
+
+const workerVars = extractWorkerPrefixed(rawVarsJson, RESERVED_WORKER_VARS);
 if (Object.keys(workerVars).length > 0) {
   console.log(`Applying WORKER_* variables: ${Object.keys(workerVars).sort().join(', ')}`);
 }
@@ -251,12 +260,17 @@ try {
       env: { ...baseEnv, CI: 'true' },
     });
 
+  const hasPreResolvedDb = Boolean(config.d1_databases?.[0]?.database_id);
   let migrated = true;
-  try {
+  if (hasPreResolvedDb) {
     migrate();
-  } catch {
-    // The database doesn't exist before the first deploy if pre-creation was skipped
-    migrated = false;
+  } else {
+    try {
+      migrate();
+    } catch {
+      // The database may not exist yet before the first deploy if pre-creation was skipped
+      migrated = false;
+    }
   }
 
   const workersDevUrl = runWranglerDeploy(deployConfigPath);

@@ -1,5 +1,5 @@
 // Builds a self-contained prebuilt release bundle (`dist/vwcf-v<version>.tar.gz`) for
-// zero-dependency local deploys (vwcf.ps1 / vwcf.sh) and fast GitHub Actions deploys.
+// zero-dependency local deploys (deploy.ps1 / deploy.sh) and fast GitHub Actions deploys.
 //
 // Usage:
 //   pnpm run bundle                 build web-vault + worker WASM, then package dist/
@@ -85,10 +85,6 @@ function buildWebVaultDefault() {
     delete cleanEnv[key];
   }
   run(process.execPath, [join(ROOT, 'scripts', 'web-vault.mjs')], { cwd: ROOT, stdio: 'inherit', env: cleanEnv });
-}
-
-function shellEscape(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
 function parseArgs(argv) {
@@ -186,20 +182,6 @@ const bundleInfo = {
   asset_count: metaRows.length,
 };
 
-const bundleEnv = [
-  `VWCF_VERSION=${shellEscape(bundleInfo.version)}`,
-  `VWCF_SRC_SHA256=${shellEscape(bundleInfo.src_sha256)}`,
-  `VWCF_VAULTWARDEN=${shellEscape(bundleInfo.vaultwarden)}`,
-  `VWCF_WEB_VAULT=${shellEscape(bundleInfo.webVault)}`,
-  `VWCF_COMPATIBILITY_DATE=${shellEscape(bundleInfo.compatibility_date)}`,
-  `VWCF_DO_BINDING=${shellEscape(bundleInfo.durable_object.binding)}`,
-  `VWCF_DO_CLASS=${shellEscape(bundleInfo.durable_object.class_name)}`,
-  `VWCF_DO_MIGRATION_TAG=${shellEscape(bundleInfo.durable_object.migration_tag)}`,
-  `VWCF_CRON=${shellEscape(bundleInfo.crons[0] ?? '0 * * * *')}`,
-  `VWCF_ASSET_COUNT=${bundleInfo.asset_count}`,
-  '',
-].join('\n');
-
 const headersText = readFileSync(join(webVaultDir, '_headers'), 'utf8');
 
 mkdirSync(outDir, { recursive: true });
@@ -224,7 +206,6 @@ try {
   writeFileSync(join(pkgRoot, 'assets-meta.tsv'), `${metaRows.join('\n')}\n`, 'utf8');
   writeFileSync(join(pkgRoot, 'headers.txt'), headersText, 'utf8');
   writeFileSync(join(pkgRoot, 'bundle.json'), `${JSON.stringify(bundleInfo, null, 2)}\n`, 'utf8');
-  writeFileSync(join(pkgRoot, 'bundle.env'), bundleEnv, 'utf8');
 
   run('tar', ['-czf', archivePath, 'vwcf'], { cwd: stage, stdio: 'inherit' });
 } finally {

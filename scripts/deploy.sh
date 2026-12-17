@@ -375,6 +375,11 @@ elif op == "parse_release":
 elif op == "parse_token_status":
     d = read_json_stdin() or {}
     print(d.get("status") or "")
+elif op == "parse_bundle_info":
+    with open(args[0], "r", encoding="utf-8") as f:
+        b = json.load(f)
+    crons = b.get("crons") or ["0 * * * *"]
+    print("\t".join([str(b.get("version") or ""), str(b.get("vaultwarden") or ""), str(b.get("webVault") or ""), str(crons[0])]))
 elif op == "build_worker_metadata":
     bundle_path, headers_path, db_id, jwt, r2_bucket, enable_email, existing_tag = args
     with open(bundle_path, "r", encoding="utf-8") as f:
@@ -503,11 +508,16 @@ json_op_perl() {
   perl -MJSON::PP -MMIME::Base64 -e '
 use strict;
 use warnings;
+binmode(STDIN, ":utf8");
+binmode(STDOUT, ":utf8");
+binmode(STDERR, ":utf8");
 my $op = shift @ARGV;
 my $json = JSON::PP->new->utf8(0);
 sub read_stdin { local $/; my $s = <STDIN>; return defined $s ? $s : ""; }
-sub read_file { open my $fh, "<:raw", $_[0] or die $!; local $/; my $s = <$fh>; close $fh; return defined $s ? $s : ""; }
-sub read_json_stdin { my $s = read_stdin(); $s =~ s/^\s+|\s+$//g; return $s eq "" ? {} : $json->decode($s); }
+sub read_file { open my $fh, "<:utf8", $_[0] or die $!; local $/; my $s = <$fh>; close $fh; return defined $s ? $s : ""; }
+sub read_json_stdin { my $s = read_stdin(); $s =~ s/^\s+|\s+$//g; return $s eq "" ? undef : $json->decode($s); }
+sub as_array { return (defined $_[0] && ref($_[0]) eq "ARRAY") ? @{$_[0]} : (); }
+sub as_hash { return (defined $_[0] && ref($_[0]) eq "HASH") ? $_[0] : {}; }
 
 if ($op eq "json_str") {
   my $s = read_stdin();
@@ -517,43 +527,48 @@ if ($op eq "json_str") {
 } elsif ($op eq "cf_unwrap") {
   my $d = read_json_stdin();
   if (ref($d) eq "HASH" && exists $d->{success} && !$d->{success}) {
-    my @msgs = map { "[$_->{code}] $_->{message}" } @{$d->{errors} || []};
+    my @msgs = map { "[$_->{code}] $_->{message}" } as_array($d->{errors});
     print STDERR (@msgs ? join("; ", @msgs) : $json->encode($d)), "\n";
     exit 1;
   }
-  my $res = (ref($d) eq "HASH" && exists $d->{result}) ? $d->{result} : $d;
+  my $res = (ref($d) eq "HASH" && exists $d->{result}) ? $d->{result} : (defined $d ? $d : {});
   print $json->encode($res);
 } elsif ($op eq "cf_not_found_code") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   my %nf = map { $_ => 1 } (10007, 10006, 7404, 10002);
-  for my $e (@{$d->{errors} || []}) {
+  for my $e (as_array($d->{errors})) {
     exit 0 if ref($e) eq "HASH" && defined $e->{code} && $nf{$e->{code}};
   }
   exit 1;
 } elsif ($op eq "parse_accounts") {
-  for my $a (@{read_json_stdin() || []}) { print(($a->{id}//""), "\t", ($a->{name}//""), "\n"); }
+  for my $a (as_array(read_json_stdin())) { my $h = as_hash($a); print(($h->{id}//""), "\t", ($h->{name}//""), "\n"); }
 } elsif ($op eq "parse_d1_find") {
   my $target = shift @ARGV;
-  for my $db (@{read_json_stdin() || []}) {
-    if (($db->{name}//"") eq $target) { print(($db->{uuid}//""), "\n"); last; }
+  for my $db (as_array(read_json_stdin())) {
+    my $h = as_hash($db);
+    if (($h->{name}//"") eq $target) { print(($h->{uuid}//""), "\n"); last; }
   }
 } elsif ($op eq "parse_d1_uuid") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   print(($d->{uuid}//""), "\n");
 } elsif ($op eq "parse_d1_migrations") {
-  for my $st (@{read_json_stdin() || []}) {
-    for my $row (@{$st->{results} || []}) { print "$row->{name}\n" if exists $row->{name}; }
+  for my $st (as_array(read_json_stdin())) {
+    for my $row (as_array(as_hash($st)->{results})) {
+      my $rh = as_hash($row);
+      print "$rh->{name}\n" if exists $rh->{name};
+    }
   }
 } elsif ($op eq "parse_d1_count") {
-  my $d = read_json_stdin();
-  my $c = (ref($d) eq "ARRAY" && @$d && $d->[0]{results} && @{$d->[0]{results}}) ? ($d->[0]{results}[0]{count}//0) : 0;
+  my @arr = as_array(read_json_stdin());
+  my @rows = @arr ? as_array(as_hash($arr[0])->{results}) : ();
+  my $c = @rows ? (as_hash($rows[0])->{count}//0) : 0;
   print "$c\n";
 } elsif ($op eq "parse_d1_export") {
-  my $d = read_json_stdin();
-  my $r = $d->{result} || {};
+  my $d = as_hash(read_json_stdin());
+  my $r = as_hash($d->{result});
   print(($d->{status}//""), "\t", ($d->{at_bookmark}//""), "\t", ($r->{signed_url}//""), "\t", ($d->{error}//""), "\n");
 } elsif ($op eq "parse_upload_session") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   my $jwt = $d->{jwt} // "";
   my $single = 0;
   eval {
@@ -566,49 +581,57 @@ if ($op eq "json_str") {
     }
   };
   print "JWT\t$jwt\t$single\n";
-  for my $b (@{$d->{buckets} || []}) {
-    print "BUCKET\t", join("\t", @$b), "\n" if @$b;
+  for my $b (as_array($d->{buckets})) {
+    my @items = as_array($b);
+    print "BUCKET\t", join("\t", @items), "\n" if @items;
   }
 } elsif ($op eq "parse_jwt") {
-  my $d = read_json_stdin();
-  print "$d->{jwt}\n" if ref($d) eq "HASH" && $d->{jwt};
+  my $d = as_hash(read_json_stdin());
+  print "$d->{jwt}\n" if $d->{jwt};
 } elsif ($op eq "parse_service_migration_tag") {
-  my $d = read_json_stdin();
-  my $t = (ref($d) eq "HASH" && $d->{default_environment} && $d->{default_environment}{script}) ? ($d->{default_environment}{script}{migration_tag} // "") : "";
+  my $d = as_hash(read_json_stdin());
+  my $t = as_hash(as_hash($d->{default_environment})->{script})->{migration_tag} // "";
   print "$t\n";
 } elsif ($op eq "parse_settings") {
-  my $d = read_json_stdin();
-  for my $b (@{$d->{bindings} || []}) {
-    my ($t, $n) = ($b->{type}//"", $b->{name}//"");
-    if ($t eq "d1" && $n eq "DB") { print "D1\t", ($b->{id} || $b->{database_id} || ""), "\n"; }
-    elsif ($t eq "r2_bucket" && $n eq "STORAGE") { print "R2\t", ($b->{bucket_name}//""), "\n"; }
+  my $d = as_hash(read_json_stdin());
+  for my $b (as_array($d->{bindings})) {
+    my $bh = as_hash($b);
+    my ($t, $n) = ($bh->{type}//"", $bh->{name}//"");
+    if ($t eq "d1" && $n eq "DB") { print "D1\t", ($bh->{id} || $bh->{database_id} || ""), "\n"; }
+    elsif ($t eq "r2_bucket" && $n eq "STORAGE") { print "R2\t", ($bh->{bucket_name}//""), "\n"; }
     elsif ($t eq "send_email" && $n eq "EMAIL") { print "EMAIL\t1\n"; }
-    elsif ($t eq "plain_text") { my $v = $b->{text}//""; $v =~ s/\n/\\n/g; print "VAR\t$n\t$v\n"; }
+    elsif ($t eq "plain_text") { my $v = $bh->{text}//""; $v =~ s/\n/\\n/g; print "VAR\t$n\t$v\n"; }
   }
 } elsif ($op eq "parse_secrets") {
-  for my $s (@{read_json_stdin() || []}) { print(($s->{name}//""), "\n"); }
+  for my $s (as_array(read_json_stdin())) { print((as_hash($s)->{name}//""), "\n"); }
 } elsif ($op eq "parse_schedules") {
-  my $d = read_json_stdin();
-  for my $s (@{$d->{schedules} || []}) { print(($s->{cron}//""), "\n"); }
+  my $d = as_hash(read_json_stdin());
+  for my $s (as_array($d->{schedules})) { print((as_hash($s)->{cron}//""), "\n"); }
 } elsif ($op eq "parse_subdomain") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   print(($d->{subdomain}//""), "\n");
 } elsif ($op eq "parse_domains") {
-  for my $d (@{read_json_stdin() || []}) { print(($d->{id}//""), "\t", ($d->{hostname}//""), "\n"); }
+  for my $d (as_array(read_json_stdin())) { my $h = as_hash($d); print(($h->{id}//""), "\t", ($h->{hostname}//""), "\n"); }
 } elsif ($op eq "parse_zones") {
-  for my $z (@{read_json_stdin() || []}) { print(($z->{id}//""), "\t", ($z->{name}//""), "\n"); }
+  for my $z (as_array(read_json_stdin())) { my $h = as_hash($z); print(($h->{id}//""), "\t", ($h->{name}//""), "\n"); }
 } elsif ($op eq "parse_release") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   my ($tag, $an, $au, $sn, $su) = ($d->{tag_name}//"", "", "", "", "");
-  for my $a (@{$d->{assets} || []}) {
-    my $n = $a->{name}//"";
-    if ($n =~ /^vwcf-v.*\.tar\.gz$/) { $an = $n; $au = $a->{browser_download_url}//""; }
-    elsif ($n =~ /^vwcf-v.*\.tar\.gz\.sha256$/) { $sn = $n; $su = $a->{browser_download_url}//""; }
+  for my $a (as_array($d->{assets})) {
+    my $h = as_hash($a);
+    my $n = $h->{name}//"";
+    if ($n =~ /^vwcf-v.*\.tar\.gz$/) { $an = $n; $au = $h->{browser_download_url}//""; }
+    elsif ($n =~ /^vwcf-v.*\.tar\.gz\.sha256$/) { $sn = $n; $su = $h->{browser_download_url}//""; }
   }
   print "$tag\t$an\t$au\t$sn\t$su\n";
 } elsif ($op eq "parse_token_status") {
-  my $d = read_json_stdin();
+  my $d = as_hash(read_json_stdin());
   print(($d->{status}//""), "\n");
+} elsif ($op eq "parse_bundle_info") {
+  my $b = as_hash($json->decode(read_file($ARGV[0])));
+  my @crons = as_array($b->{crons});
+  my $c0 = @crons ? $crons[0] : "0 * * * *";
+  print(($b->{version}//""), "\t", ($b->{vaultwarden}//""), "\t", ($b->{webVault}//""), "\t", $c0, "\n");
 } elsif ($op eq "build_worker_metadata") {
   my ($bp, $hp, $db_id, $jwt, $r2, $email, $etag) = @ARGV;
   my $bundle = $json->decode(read_file($bp));
@@ -778,6 +801,9 @@ json_op_jq() {
     parse_token_status)
       jq -r '.status // ""'
       ;;
+    parse_bundle_info)
+      jq -r '"\(.version // "")\t\(.vaultwarden // "")\t\(.webVault // "")\t\((.crons // ["0 * * * *"])[0])"' "$1"
+      ;;
     build_worker_metadata)
       _bp="$1"; _hp="$2"; _db_id="$3"; _jwt="$4"; _r2="$5"; _email="$6"; _etag="$7"
       jq -c \
@@ -876,16 +902,27 @@ json_op_jq() {
 # --- Saved Config (chmod 600) ---
 
 load_saved_config() {
+  _token_overridden="${1:-0}"
   [ -f "$CONFIG_FILE" ] || return 0
+  _saved_token=""
+  _saved_acct_id=""
+  _saved_acct_name=""
   while IFS='=' read -r _k _v; do
     case "$_k" in
-      CF_ACCOUNT_ID)   [ -n "$CF_ACCOUNT_ID" ] || CF_ACCOUNT_ID="$_v" ;;
-      CF_ACCOUNT_NAME) [ -n "$CF_ACCOUNT_NAME" ] || CF_ACCOUNT_NAME="$_v" ;;
+      CF_ACCOUNT_ID)   _saved_acct_id="$_v" ;;
+      CF_ACCOUNT_NAME) _saved_acct_name="$_v" ;;
       WORKER_NAME)     [ -n "$WORKER_NAME" ] || WORKER_NAME="$_v" ;;
       D1_NAME)         [ -n "$D1_NAME" ] || D1_NAME="$_v" ;;
-      CF_TOKEN)        [ -n "$CF_TOKEN" ] || CF_TOKEN="$_v" ;;
+      CF_TOKEN)        _saved_token="$_v" ;;
     esac
   done < "$CONFIG_FILE"
+  [ -n "$CF_TOKEN" ] || CF_TOKEN="$_saved_token"
+  if [ -z "$CF_ACCOUNT_ID" ] && [ -n "$_saved_acct_id" ]; then
+    if [ "$_token_overridden" -eq 0 ] || [ -z "$_saved_token" ] || [ "$CF_TOKEN" = "$_saved_token" ]; then
+      CF_ACCOUNT_ID="$_saved_acct_id"
+      CF_ACCOUNT_NAME="$_saved_acct_name"
+    fi
+  fi
 }
 
 save_config() {
@@ -910,6 +947,7 @@ save_config() {
       fi
     } > "$CONFIG_FILE"
   )
+  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
 }
 
 clear_saved_config() {
@@ -921,7 +959,19 @@ clear_saved_config() {
 ensure_tmp() {
   if [ -z "$WORK_TMP" ] || [ ! -d "$WORK_TMP" ]; then
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/vwcf.XXXXXX")"
+    chmod 700 "$WORK_TMP" 2>/dev/null || true
   fi
+}
+
+write_auth_cfg() {
+  _tok="$1"
+  _out="$2"
+  _esc="$(printf '%s' "$_tok" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  (
+    umask 077
+    printf 'header = "Authorization: Bearer %s"\n' "$_esc" > "$_out"
+  )
+  chmod 600 "$_out" 2>/dev/null || true
 }
 
 curl_path() {
@@ -943,18 +993,20 @@ cf_api() {
 
   ensure_tmp
   _resp_file="$WORK_TMP/cf_resp.json"
+  _auth_cfg="$WORK_TMP/cf_auth.cfg"
   : > "$_resp_file"
+  write_auth_cfg "$_bearer" "$_auth_cfg"
   _url="$CF_API_BASE$_path"
 
   if [ -n "$_body_file" ]; then
     _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-      -H "Authorization: Bearer $_bearer" \
+      -K "$_auth_cfg" \
       -H "Content-Type: application/json" \
       --data-binary "@$_body_file" \
       "$_url" || printf '000')"
   else
     _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-      -H "Authorization: Bearer $_bearer" \
+      -K "$_auth_cfg" \
       "$_url" || printf '000')"
   fi
 
@@ -983,11 +1035,13 @@ cf_api_curl_cfg() {
 
   ensure_tmp
   _resp_file="$WORK_TMP/cf_resp_mp.json"
+  _auth_cfg="$WORK_TMP/cf_auth_mp.cfg"
   : > "$_resp_file"
+  write_auth_cfg "$_bearer" "$_auth_cfg"
   _url="$CF_API_BASE$_path"
 
   _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-    -H "Authorization: Bearer $_bearer" \
+    -K "$_auth_cfg" \
     -K "$_cfg" \
     "$_url" || printf '000')"
 
@@ -1011,8 +1065,14 @@ ensure_auth() {
   if [ "$_force" -eq 0 ]; then
     [ -n "$WORKER_NAME" ] || WORKER_NAME="${VWCF_WORKER_NAME:-}"
     [ -n "$CF_ACCOUNT_ID" ] || CF_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-}"
-    [ -n "$CF_TOKEN" ] || CF_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
-    load_saved_config
+    _tok_overridden=0
+    if [ -n "$CF_TOKEN" ]; then
+      _tok_overridden=1
+    elif [ -n "${CLOUDFLARE_API_TOKEN:-}" ]; then
+      CF_TOKEN="$CLOUDFLARE_API_TOKEN"
+      _tok_overridden=1
+    fi
+    load_saved_config "$_tok_overridden"
   fi
   [ -n "$WORKER_NAME" ] || WORKER_NAME="vwcf"
 
@@ -1062,6 +1122,10 @@ ensure_auth() {
         printf '    %d) %s (%s)\n' "$_idx" "$_aname" "$_aid"
       done
       prompt "Account number" "1"
+      case "$REPLY" in
+        ''|*[!0-9]*) die "Invalid selection: '$REPLY'." ;;
+      esac
+      [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "$_cnt" ] || die "Invalid selection: '$REPLY'."
       _picked="$(printf '%s\n' "$_accts" | sed -n "${REPLY}p")"
       [ -n "$_picked" ] || die "Invalid selection."
       CF_ACCOUNT_ID="$(printf '%s' "$_picked" | cut -f1)"
@@ -1226,14 +1290,13 @@ resolve_release_bundle() {
   info "Downloading $_arc_name ($_tag_name)..." >&2
   curl -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path"
 
-  if [ -n "$_sha_url" ]; then
-    _sha_path="$_dest_dir/$_sha_name"
-    curl -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path"
-    _expected="$(awk '{print tolower($1); exit}' "$_sha_path")"
-    _actual="$(sha256_file "$_arc_path")"
-    [ "$_actual" = "$_expected" ] || die "SHA-256 verification failed for $_arc_name! Expected $_expected, got $_actual."
-    ok "Verified SHA-256 ($(printf '%s' "$_actual" | cut -c1-12)...)" >&2
-  fi
+  [ -n "$_sha_url" ] || die "Release $_tag_name is missing its .sha256 checksum asset; refusing to deploy an unverified archive."
+  _sha_path="$_dest_dir/$_sha_name"
+  curl -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path"
+  _expected="$(awk '{print tolower($1); exit}' "$_sha_path")"
+  _actual="$(sha256_file "$_arc_path")"
+  [ "$_actual" = "$_expected" ] || die "SHA-256 verification failed for $_arc_name! Expected $_expected, got $_actual."
+  ok "Verified SHA-256 ($(printf '%s' "$_actual" | cut -c1-12)...)" >&2
   printf '%s' "$_arc_path"
 }
 
@@ -1330,13 +1393,16 @@ upload_static_assets() {
         _abs="$_bdir/web-vault/$_rel"
 
         _attempt=1
+        _asset_auth_cfg="$WORK_TMP/asset_auth.cfg"
+        write_auth_cfg "$_upload_jwt" "$_asset_auth_cfg"
         while [ "$_attempt" -le 4 ]; do
           _resp_f="$WORK_TMP/asset_single.json"
+          : > "$_resp_f"
           _code="$(curl -sS -o "$_resp_f" -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer $_upload_jwt" \
+            -K "$_asset_auth_cfg" \
             -H "Content-Type: $_ctype" \
             --data-binary "@$_abs" \
-            "$CF_API_BASE/accounts/$CF_ACCOUNT_ID/workers/assets/upload/$_h")"
+            "$CF_API_BASE/accounts/$CF_ACCOUNT_ID/workers/assets/upload/$_h" || printf '000')"
           if [ "$_code" -ge 200 ] && [ "$_code" -lt 300 ]; then
             _unw="$(json_op cf_unwrap < "$_resp_f")" && {
               _njwt="$(printf '%s' "$_unw" | json_op parse_jwt)"
@@ -1486,8 +1552,11 @@ cmd_deploy() {
   tar -xzf - -C "$_stage" < "$_archive"
   _bdir="$_stage/vwcf"
   [ -f "$_bdir/bundle.json" ] || die "Invalid bundle archive: missing vwcf/bundle.json"
-  # shellcheck disable=SC1091
-  . "$_bdir/bundle.env"
+  _binfo="$(json_op parse_bundle_info "$_bdir/bundle.json")"
+  VWCF_VERSION="$(printf '%s' "$_binfo" | cut -f1)"
+  VWCF_VAULTWARDEN="$(printf '%s' "$_binfo" | cut -f2)"
+  VWCF_WEB_VAULT="$(printf '%s' "$_binfo" | cut -f3)"
+  VWCF_CRON="$(printf '%s' "$_binfo" | cut -f4)"
 
   printf '\n%s  Deploying vwcf v%s (Vaultwarden %s, web vault %s) -> %s%s\n' \
     "$C_CYAN" "$VWCF_VERSION" "$VWCF_VAULTWARDEN" "$VWCF_WEB_VAULT" "$WORKER_NAME" "$C_RESET"
@@ -1781,17 +1850,18 @@ menu_config() {
         ok "SIGNUPS_ALLOWED set to $_next"
         ;;
       2)
-        prompt "Vault URL (e.g. https://vault.example.com, leave empty to unset)" "$_domain"
-        if [ -n "$REPLY" ]; then
+        [ -n "$_domain" ] && printf '  Current DOMAIN: %s\n' "$_domain"
+        prompt "Vault URL (e.g. https://vault.example.com, '-' to unset, blank to cancel)"
+        if [ "$REPLY" = "-" ]; then
+          printf 'UNSET_VAR\tDOMAIN\n' > "$_ops"
+          patch_worker_bindings "$_ops"
+          ok "DOMAIN unset"
+        elif [ -n "$REPLY" ]; then
           case "$REPLY" in http://*|https://*) _d="$REPLY" ;; *) _d="https://$REPLY" ;; esac
           _d="${_d%/}"
           printf 'SET_VAR\tDOMAIN\t%s\n' "$_d" > "$_ops"
           patch_worker_bindings "$_ops"
           ok "DOMAIN set to $_d"
-        else
-          printf 'UNSET_VAR\tDOMAIN\n' > "$_ops"
-          patch_worker_bindings "$_ops"
-          ok "DOMAIN unset"
         fi
         ;;
       3)
@@ -1882,15 +1952,17 @@ menu_config() {
         prompt "Variable name (e.g. ICON_SERVICE)"
         _vk="$REPLY"
         [ -n "$_vk" ] || continue
-        prompt "Value for $_vk (leave empty to unset)" "$(get_var_from_tsv "$_vk" "$_tsv")"
-        if [ -n "$REPLY" ]; then
-          printf 'SET_VAR\t%s\t%s\n' "$_vk" "$REPLY" > "$_ops"
-          patch_worker_bindings "$_ops"
-          ok "Set $_vk=$REPLY"
-        else
+        _cur_val="$(get_var_from_tsv "$_vk" "$_tsv")"
+        [ -n "$_cur_val" ] && printf '  Current value: %s\n' "$_cur_val"
+        prompt "Value for $_vk ('-' to unset, blank to cancel)"
+        if [ "$REPLY" = "-" ]; then
           printf 'UNSET_VAR\t%s\n' "$_vk" > "$_ops"
           patch_worker_bindings "$_ops"
           ok "Unset $_vk"
+        elif [ -n "$REPLY" ]; then
+          printf 'SET_VAR\t%s\t%s\n' "$_vk" "$REPLY" > "$_ops"
+          patch_worker_bindings "$_ops"
+          ok "Set $_vk=$REPLY"
         fi
         ;;
       7)
@@ -2015,22 +2087,20 @@ add_custom_domain() {
   _set_var="${2:-1}"
   ensure_tmp
 
-  _zones="$(cf_api GET "/zones?account.id=$CF_ACCOUNT_ID&per_page=50" | json_op parse_zones)"
   _best_id=""
   _best_name=""
-  while IFS="$(printf '\t')" read -r _zid _zname; do
-    [ -n "$_zname" ] || continue
-    case "$_host" in
-      "$_zname"|*."$_zname")
-        if [ ${#_zname} -gt ${#_best_name} ]; then
-          _best_id="$_zid"
-          _best_name="$_zname"
-        fi
-        ;;
-    esac
-  done <<EOF
-$_zones
-EOF
+  _cand="$_host"
+  while :; do
+    case "$_cand" in *.*) ;; *) break ;; esac
+    _zones="$(cf_api GET "/zones?account.id=$CF_ACCOUNT_ID&name=$(url_encode "$_cand")" "" 1 | json_op parse_zones || true)"
+    _zid="$(printf '%s\n' "$_zones" | awk -F'\t' -v c="$_cand" '$2==c{print $1; exit}')"
+    if [ -n "$_zid" ]; then
+      _best_id="$_zid"
+      _best_name="$_cand"
+      break
+    fi
+    _cand="${_cand#*.}"
+  done
 
   [ -n "$_best_id" ] || die "No matching Cloudflare zone found on your account for '$_host'. Add the domain to Cloudflare first (and ensure your token has Zone:Read + Zone:Workers Routes:Edit)."
 

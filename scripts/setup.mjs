@@ -16,7 +16,7 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT, wrangler } from './lib.mjs';
+import { ROOT, parseJsonLoose, wrangler } from './lib.mjs';
 
 const WORKER_SECRET_NAMES = [
   'ADMIN_TOKEN',
@@ -35,12 +35,6 @@ function parseArgs(argv) {
     else if (argv[i] !== '--') throw new Error(`Unknown argument: ${argv[i]}`);
   }
   return { local, configPath };
-}
-
-function parseJsonLoose(text) {
-  const start = text.search(/[{\[]/);
-  if (start === -1) throw new Error('No JSON payload in wrangler output');
-  return JSON.parse(text.slice(start));
 }
 
 function generateKey() {

@@ -29,6 +29,7 @@ export function computeSourceHash() {
     'Cargo.lock',
     'rust-toolchain.toml',
     'upstream.json',
+    'wrangler.jsonc',
     'scripts/web-vault.mjs',
     'migrations',
     'src',
@@ -87,6 +88,12 @@ export function readWranglerConfig() {
 /** Reads `vars` from wrangler.jsonc, so build-time output matches the deployed configuration. */
 export function readWranglerVars() {
   return readWranglerConfig().vars ?? {};
+}
+
+export function parseJsonLoose(text) {
+  const match = /^\s*[{\[]/m.exec(text);
+  if (!match) throw new Error('No JSON payload in output');
+  return JSON.parse(text.slice(match.index));
 }
 
 export function envBool(vars, name, fallback) {

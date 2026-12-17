@@ -49,5 +49,5 @@ jobs:
       - run: pnpm db:check
 
       - run: pnpm web-vault
-      - run: pnpm test:deploy
       - run: pnpm test:e2e
+      - run: pnpm test:deploy
