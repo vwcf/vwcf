@@ -87,9 +87,9 @@ if (local) {
   }
 
   for (const name of WORKER_SECRET_NAMES) {
-    const value =
-      (process.env[`WORKER_${name}`] ?? '').trim() ||
-      (name === 'ADMIN_TOKEN' ? (process.env.ADMIN_TOKEN ?? '').trim() : '');
+    const prefixed = process.env[`WORKER_${name}`] ?? '';
+    const legacy = name === 'ADMIN_TOKEN' ? (process.env.ADMIN_TOKEN ?? '') : '';
+    const value = prefixed.trim() ? prefixed : (legacy.trim() ? legacy : '');
     if (value) {
       putSecret(name, value);
       console.log(`Updated the ${name} secret`);

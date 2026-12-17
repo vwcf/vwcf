@@ -157,6 +157,8 @@ function startMockServer(bundleFixture) {
   const state = {
     singleAssetMode: false,
     omitSha256Asset: false,
+    verifyHttpStatus: null,
+    failWorkerDelete: false,
     tokenStatus: 'active',
     accountId: 'acc_test_123456',
     accountName: 'Test Account',
@@ -173,6 +175,7 @@ function startMockServer(bundleFixture) {
     exportPolls: 0,
     assetSessions: 0,
     releaseRequests: [],
+    eventOrder: [],
   };
 
   function makeJwt(payload) {
@@ -244,6 +247,9 @@ function startMockServer(bundleFixture) {
       if (!auth.startsWith('Bearer ')) return cfErr(res, 401, 10000, 'Unauthorized');
 
       if (method === 'GET' && cfPath === '/user/tokens/verify') {
+        if (state.verifyHttpStatus) {
+          return cfErr(res, state.verifyHttpStatus, 10000, `Token verify HTTP ${state.verifyHttpStatus}`);
+        }
         return cfOk(res, { id: 'tok_1', status: state.tokenStatus });
       }
       if (method === 'GET' && cfPath === '/accounts') {
@@ -292,7 +298,17 @@ function startMockServer(bundleFixture) {
           return cfOk(res, [{ success: true, results: [{ count: db.migrations.length }] }]);
         }
         const ins = /INSERT\s+INTO\s+"d1_migrations"\s*\(name\)\s*VALUES\s*\('([^']+)'\)/i.exec(sql);
-        if (ins) db.migrations.push(ins[1].replaceAll("''", "'"));
+        if (ins) {
+          const migName = ins[1].replaceAll("''", "'");
+          if (migName === '0001_init.sql') {
+            assert.match(sql, /CREATE TABLE users \(uuid TEXT PRIMARY KEY\);/, '0001_init.sql payload missing CREATE TABLE');
+          } else if (migName === '0002_second.sql') {
+            assert.match(sql, /PRAGMA defer_foreign_keys = true;/, '0002_second.sql payload missing PRAGMA');
+            assert.match(sql, /ALTER TABLE users ADD COLUMN name TEXT;/, '0002_second.sql payload missing ALTER TABLE');
+          }
+          state.eventOrder.push(`d1-migration:${migName}`);
+          db.migrations.push(migName);
+        }
         return cfOk(res, [{ success: true, results: [] }]);
       }
       if ((m = /^\/d1\/database\/([^/]+)\/export$/.exec(sub)) && method === 'POST') {
@@ -354,6 +370,7 @@ function startMockServer(bundleFixture) {
 
       // Bulk asset upload
       if (method === 'POST' && sub === '/workers/assets/upload' && url.searchParams.get('base64') === 'true') {
+        state.eventOrder.push('asset-upload');
         const parts = parseMultipart(rawBody, req.headers['content-type']);
         for (const p of parts) {
           const decoded = Buffer.from(p.body.toString('utf8').trim(), 'base64');
@@ -364,6 +381,7 @@ function startMockServer(bundleFixture) {
 
       // Single asset upload
       if ((m = /^\/workers\/assets\/upload\/([^/]+)$/.exec(sub)) && method === 'POST') {
+        state.eventOrder.push('asset-upload');
         state.uploadedAssets.set(m[1], {
           contentType: req.headers['content-type'] || '',
           size: rawBody.length,
@@ -444,6 +462,7 @@ function startMockServer(bundleFixture) {
           return cfOk(res, { id: name });
         }
         if (method === 'DELETE') {
+          if (state.failWorkerDelete) return cfErr(res, 500, 10000, 'Simulated Worker delete failure');
           state.workers.delete(name);
           return cfOk(res, {});
         }
@@ -460,12 +479,17 @@ function startMockServer(bundleFixture) {
         }
       }
 
-      // Worker subdomain enable
-      if ((m = /^\/workers\/scripts\/([^/]+)\/subdomain$/.exec(sub)) && method === 'POST') {
+      // Worker subdomain status & enable
+      if ((m = /^\/workers\/scripts\/([^/]+)\/subdomain$/.exec(sub))) {
         const w = state.workers.get(m[1]);
         if (!w) return cfErr(res, 404, 10007, 'Script not found');
-        w.subdomainEnabled = Boolean(JSON.parse(rawBody.toString('utf8')).enabled);
-        return cfOk(res, { enabled: w.subdomainEnabled });
+        if (method === 'GET') {
+          return cfOk(res, { enabled: w.subdomainEnabled });
+        }
+        if (method === 'POST') {
+          w.subdomainEnabled = Boolean(JSON.parse(rawBody.toString('utf8')).enabled);
+          return cfOk(res, { enabled: w.subdomainEnabled });
+        }
       }
 
       // Worker secrets
@@ -588,12 +612,15 @@ test('parseJsonLoose ignores leading wrangler [WARNING] lines before JSON payloa
 
 // --- Test 2: scripts/bundle.mjs --skip-build ---
 
-test('scripts/bundle.mjs packages build, web-vault, migrations, and BLAKE3 manifest', () => {
+test('scripts/bundle.mjs packages build, web-vault, migrations, and BLAKE3 manifest', (t) => {
   const hasRealBuild =
     existsSync(join(ROOT, 'build', 'index.js')) &&
     existsSync(join(ROOT, 'build', 'index_bg.wasm')) &&
     existsSync(join(ROOT, 'web-vault', 'index.html'));
-  if (!hasRealBuild) return; // Skip only if build/ isn't present yet (CI builds before running)
+  if (!hasRealBuild) {
+    t.skip('build/ artifacts not present');
+    return;
+  }
 
   const outDir = join(WORK_DIR, 'real-bundle-dist');
   const res = spawnSync(process.execPath, [join(ROOT, 'scripts', 'bundle.mjs'), '--skip-build', '--out', outDir], {
@@ -621,7 +648,10 @@ test('scripts/bundle.mjs packages build, web-vault, migrations, and BLAKE3 manif
   const manifestObj = JSON.parse(readFileSync(join(extractDir, 'vwcf', 'assets-manifest.json'), 'utf8'));
   assert.ok(manifestObj.manifest['/index.html'], 'manifest must include /index.html');
   assert.equal(manifestObj.manifest['/_headers'], undefined, 'manifest must exclude /_headers');
-  assert.match(manifestObj.manifest['/index.html'].hash, /^[0-9a-f]{32}$/);
+  const indexBytes = readFileSync(join(ROOT, 'web-vault', 'index.html'));
+  const expectedIndexHash = blake3Hex(Buffer.from(`${indexBytes.toString('base64')}html`, 'utf8')).slice(0, 32);
+  assert.equal(manifestObj.manifest['/index.html'].hash, expectedIndexHash);
+  assert.equal(manifestObj.manifest['/index.html'].size, indexBytes.length);
 
   // Verify release-stamped deploy scripts target v<version>, while main's scripts stay latest
   const stampedPs = readFileSync(join(outDir, 'deploy.ps1'), 'utf8');
@@ -677,10 +707,14 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(db.name, 'vwcf');
     assert.deepEqual(db.migrations, ['0001_init.sql', '0002_second.sql']);
 
-    // Verify all 3 static assets uploaded with exact UTF-8 Content-Types
+    // Verify all 3 static assets uploaded with exact UTF-8 Content-Types BEFORE D1 migrations ran
     assert.equal(mock.state.uploadedAssets.size, 3);
     const htmlHash = fixture.manifest['/index.html'].hash;
     assert.equal(mock.state.uploadedAssets.get(htmlHash).contentType, 'text/html; charset=utf-8');
+    const firstAssetIdx = mock.state.eventOrder.indexOf('asset-upload');
+    const firstMigIdx = mock.state.eventOrder.findIndex((e) => e.startsWith('d1-migration:'));
+    assert.ok(firstAssetIdx !== -1 && firstMigIdx !== -1 && firstAssetIdx < firstMigIdx,
+      `Expected asset upload before D1 migrations, got order: ${mock.state.eventOrder.join(', ')}`);
 
     const w = mock.state.workers.get('vwcf');
     assert.ok(w, 'Worker vwcf should be deployed');
@@ -775,6 +809,11 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     r = await runCli(['domain', 'remove', 'vault.example.com'], env);
     assert.equal(r.status, 0);
     assert.equal(mock.state.domains.size, 0);
+    assert.equal(
+      mock.state.workers.get('vwcf').bindings.some((b) => b.name === 'DOMAIN'),
+      false,
+      'DOMAIN binding should be cleared when matching custom domain is removed',
+    );
 
     // 7. Backup (D1 export polling)
     const backupOut = join(cfgHome, 'backup.sql');
@@ -790,7 +829,14 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(mock.state.uploadedAssets.size, 3);
     assert.equal(mock.state.uploadedAssets.get(htmlHash).contentType, 'text/html; charset=utf-8');
 
-    // 9. Remove
+    // 9. Remove: abort without deleting D1 if Worker DELETE fails, then succeed on retry
+    mock.state.failWorkerDelete = true;
+    r = await runCli(['remove', '--delete-db', '--yes'], env);
+    assert.notEqual(r.status, 0, `${label} remove must fail if Worker DELETE fails`);
+    assert.equal(mock.state.workers.size, 1, 'Worker should remain after failed DELETE');
+    assert.equal(mock.state.d1s.size, 1, 'D1 must NOT be deleted when Worker DELETE fails');
+    mock.state.failWorkerDelete = false;
+
     r = await runCli(['remove', '--delete-db', '--yes'], env);
     assert.equal(r.status, 0, `${label} remove failed:\n${r.stdout}\n${r.stderr}`);
     assert.equal(mock.state.workers.size, 0);
@@ -808,6 +854,22 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     r = await runCli(['status'], { ...env, CLOUDFLARE_ACCOUNT_ID: mock.state.accountId });
     assert.notEqual(r.status, 0, `${label} must reject expired token`);
     assert.match(r.stdout + r.stderr, /expired/i);
+
+    // 12. Accept scoped token where /user/tokens/verify returns 403 but /accounts succeeds
+    mock.state.tokenStatus = 'active';
+    mock.state.verifyHttpStatus = 403;
+    r = await runCli(['status'], env);
+    assert.equal(r.status, 0, `${label} must accept scoped token with 403 verify:\nSTDOUT:\n${r.stdout}\nSTDERR:\n${r.stderr}`);
+    mock.state.verifyHttpStatus = null;
+
+    // 13. Reject invalid Worker names and Account IDs before calling Cloudflare API
+    r = await runCli(['status', '--worker', '../../d1/database/abc'], env);
+    assert.notEqual(r.status, 0, `${label} must reject path-traversal worker name`);
+    assert.match(r.stdout + r.stderr, /invalid worker name/i);
+
+    r = await runCli(['status'], { ...env, CLOUDFLARE_ACCOUNT_ID: '../other/account' });
+    assert.notEqual(r.status, 0, `${label} must reject path-traversal account ID`);
+    assert.match(r.stdout + r.stderr, /invalid cloudflare account id/i);
   } finally {
     await mock.close();
   }

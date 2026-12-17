@@ -104,43 +104,68 @@ function buildDeployConfig(workerVars) {
   return { config, customDomain };
 }
 
+function runWranglerCapture(args, env = baseEnv) {
+  const bin = join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+  const res = spawnSync(process.execPath, [bin, ...args], {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const stdout = res.stdout ?? '';
+  const stderr = res.stderr ?? '';
+  const detail = [stderr.trim(), stdout.trim(), res.error?.message].filter(Boolean).join('\n');
+  return { ok: !res.error && res.status === 0, status: res.status, stdout, stderr, detail };
+}
+
+function isNotFoundError(text) {
+  return /\b(7404|10006)\b|not found|does not exist|couldn't find|could not find/i.test(text);
+}
+
+function isAlreadyExistsError(text) {
+  return /\b(7502|10004)\b|already exists|duplicate/i.test(text);
+}
+
 function ensureD1Database(dbName) {
   const lookup = () => {
-    const out = wrangler(['d1', 'info', dbName, '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: baseEnv });
-    const info = parseJsonLoose(out);
-    return info.uuid || info.database_id || null;
+    const res = runWranglerCapture(['d1', 'info', dbName, '--json'], baseEnv);
+    if (!res.ok) return { id: null, res };
+    const info = parseJsonLoose(res.stdout);
+    return { id: info.uuid || info.database_id || null, res };
   };
 
-  try {
-    const id = lookup();
-    if (id) return id;
-  } catch {
-    // Database does not exist yet (or lookup failed)
+  const first = lookup();
+  if (first.id) return first.id;
+  if (!first.res.ok && !isNotFoundError(first.res.detail)) {
+    throw new Error(`Failed to look up D1 database "${dbName}":\n${first.res.detail}`);
   }
 
-  try {
-    console.log(`Creating D1 database "${dbName}"...`);
-    wrangler(['d1', 'create', dbName], { stdio: 'inherit', env: { ...baseEnv, CI: 'true' } });
-    return lookup();
-  } catch {
-    // Fall back to wrangler deploy's built-in provisioning
-    return null;
+  console.log(`Creating D1 database "${dbName}"...`);
+  const created = runWranglerCapture(['d1', 'create', dbName], { ...baseEnv, CI: 'true' });
+  if (created.stdout) process.stdout.write(created.stdout);
+  if (created.stderr) process.stderr.write(created.stderr);
+  if (!created.ok && !isAlreadyExistsError(created.detail)) {
+    throw new Error(`Failed to create D1 database "${dbName}":\n${created.detail}`);
   }
+
+  const second = lookup();
+  if (second.id) return second.id;
+  throw new Error(`D1 database "${dbName}" was not found after creation:\n${second.res.detail}`);
 }
 
 function ensureR2Bucket(bucketName) {
-  try {
-    wrangler(['r2', 'bucket', 'info', bucketName, '--json'], { stdio: ['ignore', 'pipe', 'pipe'], env: baseEnv });
-    return;
-  } catch {
-    // Bucket does not exist yet
+  const info = runWranglerCapture(['r2', 'bucket', 'info', bucketName, '--json'], baseEnv);
+  if (info.ok) return;
+  if (!isNotFoundError(info.detail)) {
+    throw new Error(`Failed to look up R2 bucket "${bucketName}":\n${info.detail}`);
   }
 
-  try {
-    console.log(`Creating R2 bucket "${bucketName}"...`);
-    wrangler(['r2', 'bucket', 'create', bucketName], { stdio: 'inherit', env: { ...baseEnv, CI: 'true' } });
-  } catch {
-    // Let wrangler deploy report any R2 activation/permission error clearly
+  console.log(`Creating R2 bucket "${bucketName}"...`);
+  const created = runWranglerCapture(['r2', 'bucket', 'create', bucketName], { ...baseEnv, CI: 'true' });
+  if (created.stdout) process.stdout.write(created.stdout);
+  if (created.stderr) process.stderr.write(created.stderr);
+  if (!created.ok && !isAlreadyExistsError(created.detail)) {
+    throw new Error(`Failed to create R2 bucket "${bucketName}":\n${created.detail}`);
   }
 }
 

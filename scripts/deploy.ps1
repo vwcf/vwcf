@@ -150,6 +150,20 @@ function Read-Prompt {
     return $ans.Trim()
 }
 
+function Assert-ValidWorkerName {
+    param([string]$Name)
+    if ($Name -notmatch '^[a-z0-9][a-z0-9_-]{0,62}$') {
+        throw "Invalid Worker name '$Name'. Use 1-63 lowercase letters, digits, hyphens, or underscores."
+    }
+}
+
+function Assert-ValidAccountId {
+    param([string]$Id)
+    if ($Id -notmatch '^[a-zA-Z0-9_-]{1,64}$') {
+        throw "Invalid Cloudflare Account ID '$Id'."
+    }
+}
+
 function Read-SecretPrompt {
     param([string]$Label)
     $sec = Read-Host $Label -AsSecureString
@@ -158,7 +172,7 @@ function Read-SecretPrompt {
     try {
         $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
         if ($null -eq $plain) { return '' }
-        return $plain.Trim()
+        return $plain
     } finally {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
     }
@@ -233,14 +247,15 @@ function New-RsaPrivateKeyPem {
             $pos += $part.Length
         }
         $b64 = [Convert]::ToBase64String($der)
+        $pemType = 'RSA PRIVATE KEY'
         $sb = New-Object System.Text.StringBuilder
-        [void]$sb.Append("-----BEGIN RSA PRIVATE KEY-----`n")
+        [void]$sb.Append("-----BEGIN $pemType-----`n")
         for ($i = 0; $i -lt $b64.Length; $i += 64) {
             $chunk = [Math]::Min(64, $b64.Length - $i)
             [void]$sb.Append($b64.Substring($i, $chunk))
             [void]$sb.Append("`n")
         }
-        [void]$sb.Append("-----END RSA PRIVATE KEY-----`n")
+        [void]$sb.Append("-----END $pemType-----`n")
         return $sb.ToString()
     } finally {
         $rsa.Dispose()
@@ -449,10 +464,12 @@ function Ensure-Auth {
         Write-Host '    - Account -> Workers R2 Storage -> Edit   (attachments / file Sends)'
         Write-Host '    - Zone -> Workers Routes -> Edit + Zone -> Read   (custom domains)'
         Write-Host ''
-        $script:State.Token = Read-SecretPrompt 'Enter Cloudflare API Token'
+        $script:State.Token = (Read-SecretPrompt 'Enter Cloudflare API Token').Trim()
         if (-not $script:State.Token) { throw 'No API token provided.' }
         $promptedToken = $true
     }
+
+    Assert-ValidWorkerName $script:State.WorkerName
 
     # Verify token
     $verify = $null
@@ -469,6 +486,10 @@ function Ensure-Auth {
             throw "API token status is '$vstatus', expected 'active'."
         }
     } elseif ($null -ne $verifyErr) {
+        if ($verifyErr.Exception.Message -match 'HTTP 401\b') {
+            $script:State.Token = $null
+            throw "Cloudflare API token verification failed: $verifyErr"
+        }
         # Some scoped tokens may not allow /user/tokens/verify; test /accounts before failing
         if (-not $script:State.AccountId) {
             try {
@@ -517,6 +538,8 @@ function Ensure-Auth {
             if (-not $script:State.AccountId) { throw 'Account ID is required.' }
         }
     }
+
+    Assert-ValidAccountId $script:State.AccountId
 
     if ($promptedToken -and -not $script:State.Yes) {
         $saveToken = Read-Confirm 'Save API token locally (encrypted for your Windows user via DPAPI)?' $false
@@ -573,9 +596,19 @@ function Ensure-D1Database {
         return $existing.uuid
     }
     Write-Info "Creating D1 database '$DbName'..."
-    $created = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/d1/database" -Body @{ name = $DbName }
-    Write-Ok "Created D1 database '$DbName' ($($created.uuid))"
-    return $created.uuid
+    try {
+        $created = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/d1/database" -Body @{ name = $DbName }
+        Write-Ok "Created D1 database '$DbName' ($($created.uuid))"
+        return $created.uuid
+    } catch {
+        # Handle concurrent first-deploy race where another deploy created the database first
+        $retry = Find-D1Database -DbName $DbName
+        if ($retry) {
+            Write-Ok "Using existing D1 database '$DbName' ($($retry.uuid))"
+            return $retry.uuid
+        }
+        throw
+    }
 }
 
 function Invoke-D1Query {
@@ -920,13 +953,23 @@ function Invoke-Deploy {
     $isFirstDeploy = ($null -eq $existingService)
 
     if ($isFirstDeploy -and -not $script:State.Yes) {
-        $script:State.WorkerName = Read-Prompt 'Worker name' $script:State.WorkerName
-        if (-not $script:State.D1Name) { $script:State.D1Name = $script:State.WorkerName }
-        if ($null -eq $EnableR2) {
-            $EnableR2 = Read-Confirm 'Enable R2 file storage for attachments & file Sends? (requires R2 activated in Cloudflare)' $false
+        $prevWorkerName = $script:State.WorkerName
+        $chosenName = Read-Prompt 'Worker name' $script:State.WorkerName
+        Assert-ValidWorkerName $chosenName
+        $script:State.WorkerName = $chosenName
+        if ($chosenName -ne $prevWorkerName) {
+            $existingService = Get-WorkerService -WorkerName $chosenName
+            $existingSettings = if ($existingService) { Get-WorkerSettings -WorkerName $chosenName } else { $null }
+            $isFirstDeploy = ($null -eq $existingService)
         }
-        if ($null -eq $EnableEmail) {
-            $EnableEmail = Read-Confirm 'Enable Cloudflare Email Service binding (EMAIL)?' $false
+        if ($isFirstDeploy) {
+            if (-not $script:State.D1Name) { $script:State.D1Name = $script:State.WorkerName }
+            if ($null -eq $EnableR2) {
+                $EnableR2 = Read-Confirm 'Enable R2 file storage for attachments & file Sends? (requires R2 activated in Cloudflare)' $false
+            }
+            if ($null -eq $EnableEmail) {
+                $EnableEmail = Read-Confirm 'Enable Cloudflare Email Service binding (EMAIL)?' $false
+            }
         }
     }
 
@@ -965,22 +1008,23 @@ function Invoke-Deploy {
         Write-Host ''
         Write-Color "  Deploying vwcf v$($bundle.version) (Vaultwarden $($bundle.vaultwarden), web vault $($bundle.webVault)) -> $workerName" 'Cyan'
 
-        # 1. D1 database & migrations
+        # 1. Ensure D1 database & optional R2 bucket exist
         $dbId = if ($existingDbId) {
             Write-Ok "Using Worker's bound D1 database ($existingDbId)"
             $existingDbId
         } else {
             Ensure-D1Database -DbName $d1Name
         }
-        Apply-D1Migrations -DbId $dbId -BundleDir $bundleDir
 
-        # 2. R2 bucket (optional)
         if ($useR2) {
             Ensure-R2Bucket -BucketName $r2BucketName
         }
 
-        # 3. Upload static assets
+        # 2. Upload static assets before mutating D1 schema so a failed upload leaves D1 untouched
         $completionJwt = Upload-StaticAssets -WorkerName $workerName -BundleDir $bundleDir
+
+        # 3. Apply pending D1 migrations immediately before Worker upload
+        Apply-D1Migrations -DbId $dbId -BundleDir $bundleDir
 
         # 4. Build Worker metadata & upload script + WASM
         Write-Info "Uploading Worker '$workerName'..."
@@ -1068,12 +1112,19 @@ function Invoke-Deploy {
         $null = Invoke-CfApi -Method PUT -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/schedules" -Body $cronJson
         Write-Ok "Configured cron trigger ($($bundle.crons -join ', '))"
 
-        # 6. Enable workers.dev subdomain on first deploy
+        # 6. Enable workers.dev subdomain when no custom domains exist and subdomain is not yet enabled
         $subdomain = Get-AccountSubdomain
-        if ($isFirstDeploy -and $subdomain) {
-            try {
-                $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -Body @{ enabled = $true }
-            } catch {}
+        $domains = Get-WorkerDomains -WorkerName $workerName
+        if ($subdomain -and $domains.Count -eq 0) {
+            $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -AllowNotFound
+            $subEnabled = [bool](Get-Prop $subStatus 'enabled')
+            if ($isFirstDeploy -or -not $subEnabled) {
+                try {
+                    $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -Body @{ enabled = $true }
+                } catch {
+                    Write-Warn "Could not enable workers.dev subdomain for '$workerName': $_"
+                }
+            }
         }
 
         # 7. RSA_KEY secret
@@ -1094,7 +1145,6 @@ function Invoke-Deploy {
         }
 
         # Print summary
-        $domains = Get-WorkerDomains -WorkerName $workerName
         Write-Host ''
         Write-Color '  Deployment complete!' 'Green'
         if ($domains.Count -gt 0) {
@@ -1512,8 +1562,13 @@ function Add-CustomDomain {
     }
     Write-Ok "Attached custom domain https://$hostClean"
     if ($SetDomainVar) {
-        Patch-WorkerBindings -WorkerName $script:State.WorkerName -SetVars @{ DOMAIN = "https://$hostClean" }
-        Write-Ok "Set DOMAIN=https://$hostClean"
+        try {
+            Patch-WorkerBindings -WorkerName $script:State.WorkerName -SetVars @{ DOMAIN = "https://$hostClean" }
+            Write-Ok "Set DOMAIN=https://$hostClean"
+        } catch {
+            Write-Warn "Custom domain https://$hostClean is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$hostClean' to finish."
+            throw
+        }
     }
 }
 
@@ -1525,6 +1580,18 @@ function Remove-CustomDomain {
     if (-not $target) { throw "Custom domain '$hostClean' is not attached to '$($script:State.WorkerName)'." }
     $null = Invoke-CfApi -Method DELETE -Path "/accounts/$($script:State.AccountId)/workers/domains/$($target.id)"
     Write-Ok "Detached custom domain $hostClean"
+
+    # Clear DOMAIN variable if it still points to the removed custom domain
+    $settings = Get-WorkerSettings
+    foreach ($b in @(Get-Prop $settings 'bindings')) {
+        if ($null -ne $b -and $b.type -eq 'plain_text' -and $b.name -eq 'DOMAIN') {
+            $curDomain = (Get-Prop $b 'text')
+            if ($curDomain -and ($curDomain.TrimEnd('/').ToLowerInvariant() -in @("https://$hostClean", "http://$hostClean"))) {
+                Patch-WorkerBindings -WorkerName $script:State.WorkerName -UnsetVars @('DOMAIN')
+                Write-Ok "Cleared DOMAIN variable (was $curDomain)"
+            }
+        }
+    }
 }
 
 function Invoke-DomainCli {
@@ -1654,6 +1721,11 @@ function Invoke-Remove {
         if ($b.type -eq 'd1' -and $b.name -eq 'DB') { $dbId = Get-D1BindingId $b }
         if ($b.type -eq 'r2_bucket' -and $b.name -eq 'STORAGE') { $r2 = Get-Prop $b 'bucket_name' }
     }
+    if (-not $dbId) {
+        $d1Name = if ($script:State.D1Name) { $script:State.D1Name } else { $workerName }
+        $db = Find-D1Database -DbName $d1Name
+        if ($db) { $dbId = $db.uuid }
+    }
 
     if (-not $script:State.Yes) {
         Write-Host ''
@@ -1677,8 +1749,13 @@ function Invoke-Remove {
 
     if ($DeleteDb -and $dbId) {
         Write-Info "Deleting D1 database ($dbId)..."
-        $null = Invoke-CfApi -Method DELETE -Path "/accounts/$($script:State.AccountId)/d1/database/$dbId" -AllowNotFound
-        Write-Ok "Deleted D1 database ($dbId)"
+        try {
+            $null = Invoke-CfApi -Method DELETE -Path "/accounts/$($script:State.AccountId)/d1/database/$dbId" -AllowNotFound
+            Write-Ok "Deleted D1 database ($dbId)"
+        } catch {
+            Write-Err "Failed to delete D1 database '$dbId' (you can retry 'remove --delete-db'): $_"
+            throw
+        }
     }
     if ($DeleteR2 -and $r2) {
         Write-Info "Deleting R2 bucket '$r2'..."
@@ -1760,7 +1837,10 @@ function Show-MainMenu {
                 '6' { Invoke-Status; Pause-Tui }
                 '7' {
                     $newWorker = Read-Prompt 'Worker name' $script:State.WorkerName
-                    if ($newWorker) { $script:State.WorkerName = $newWorker }
+                    if ($newWorker) {
+                        Assert-ValidWorkerName $newWorker
+                        $script:State.WorkerName = $newWorker
+                    }
                     if (Read-Confirm 'Re-enter Cloudflare API token / switch account?' $false) {
                         Clear-SavedConfig
                         $script:State.Token = $null
@@ -1799,7 +1879,7 @@ Usage:
   deploy.ps1 logout                          Clear saved local credentials/defaults
 
 Global options:
-  --token <token>        Cloudflare API token (or set CLOUDFLARE_API_TOKEN)
+  --token <token>        Cloudflare API token (prefer CLOUDFLARE_API_TOKEN env var on shared hosts)
   --account <id>         Cloudflare Account ID (or set CLOUDFLARE_ACCOUNT_ID)
   --worker <name>        Worker script name (default: vwcf)
   --db <name>            D1 database name (default: worker name)

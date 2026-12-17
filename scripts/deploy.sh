@@ -80,6 +80,20 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command '$1' was not found. Please install it and retry."
 }
 
+validate_worker_name() {
+  case "$1" in
+    ""|*[!a-z0-9_-]*|_*|-*) die "Invalid Worker name '$1'. Use 1-63 lowercase letters, digits, hyphens, or underscores." ;;
+  esac
+  [ "${#1}" -le 63 ] || die "Invalid Worker name '$1' (max 63 characters)."
+}
+
+validate_account_id() {
+  case "$1" in
+    ""|*[!a-zA-Z0-9_-]*) die "Invalid Cloudflare Account ID '$1'." ;;
+  esac
+  [ "${#1}" -le 64 ] || die "Invalid Cloudflare Account ID '$1'."
+}
+
 read_tty() {
   if [ -r /dev/tty ]; then
     IFS= read -r _reply </dev/tty || _reply=""
@@ -375,6 +389,9 @@ elif op == "parse_release":
 elif op == "parse_token_status":
     d = read_json_stdin() or {}
     print(d.get("status") or "")
+elif op == "parse_enabled":
+    d = read_json_stdin()
+    print("1" if isinstance(d, dict) and d.get("enabled") is True else "0")
 elif op == "parse_bundle_info":
     with open(args[0], "r", encoding="utf-8") as f:
         b = json.load(f)
@@ -627,6 +644,9 @@ if ($op eq "json_str") {
 } elsif ($op eq "parse_token_status") {
   my $d = as_hash(read_json_stdin());
   print(($d->{status}//""), "\n");
+} elsif ($op eq "parse_enabled") {
+  my $d = as_hash(read_json_stdin());
+  print(($d->{enabled} ? "1" : "0"), "\n");
 } elsif ($op eq "parse_bundle_info") {
   my $b = as_hash($json->decode(read_file($ARGV[0])));
   my @crons = as_array($b->{crons});
@@ -801,6 +821,9 @@ json_op_jq() {
     parse_token_status)
       jq -r '.status // ""'
       ;;
+    parse_enabled)
+      jq -r 'if (type == "object" and .enabled == true) then "1" else "0" end'
+      ;;
     parse_bundle_info)
       jq -r '"\(.version // "")\t\(.vaultwarden // "")\t\(.webVault // "")\t\((.crons // ["0 * * * *"])[0])"' "$1"
       ;;
@@ -939,7 +962,7 @@ save_config() {
       printf 'CF_ACCOUNT_ID=%s\n' "$CF_ACCOUNT_ID"
       printf 'CF_ACCOUNT_NAME=%s\n' "$CF_ACCOUNT_NAME"
       printf 'WORKER_NAME=%s\n' "$WORKER_NAME"
-      [ -n "$D1_NAME" ] && printf 'D1_NAME=%s\n' "$D1_NAME"
+      if [ -n "$D1_NAME" ]; then printf 'D1_NAME=%s\n' "$D1_NAME"; fi
       if [ "$_include_token" -eq 1 ] && [ -n "$CF_TOKEN" ]; then
         printf 'CF_TOKEN=%s\n' "$CF_TOKEN"
       elif [ -n "$_existing_token" ]; then
@@ -1075,6 +1098,7 @@ ensure_auth() {
     load_saved_config "$_tok_overridden"
   fi
   [ -n "$WORKER_NAME" ] || WORKER_NAME="vwcf"
+  validate_worker_name "$WORKER_NAME"
 
   _prompted=0
   if [ -z "$CF_TOKEN" ]; then
@@ -1094,12 +1118,29 @@ ensure_auth() {
     _prompted=1
   fi
 
-  # Verify token (allow tokens without /user/tokens/verify if /accounts works)
-  if _vres="$(cf_api GET "/user/tokens/verify" "" 1 2>/dev/null)"; then
+  # Verify token: explicit non-active status or 401 fails immediately; 403/404 falls back to /accounts for scoped tokens
+  ensure_tmp
+  _vresp="$WORK_TMP/verify_resp.json"
+  _vauth="$WORK_TMP/verify_auth.cfg"
+  : > "$_vresp"
+  write_auth_cfg "$CF_TOKEN" "$_vauth"
+  _vcode="$(curl -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$CF_API_BASE/user/tokens/verify" 2>/dev/null)" || _vcode="000"
+  [ -n "$_vcode" ] || _vcode="000"
+  if [ "$_vcode" -ge 200 ] && [ "$_vcode" -lt 300 ]; then
+    _vres="$(json_op cf_unwrap < "$_vresp")" || die "Cloudflare API token verification failed."
     _vstatus="$(printf '%s' "$_vres" | json_op parse_token_status)"
     if [ -n "$_vstatus" ] && [ "$_vstatus" != "active" ]; then
       die "API token status is '$_vstatus', expected 'active'."
     fi
+  elif [ "$_vcode" -eq 403 ] || [ "$_vcode" -eq 404 ]; then
+    # Scoped tokens may not allow /user/tokens/verify; fall through to /accounts check
+    :
+  elif [ "$_vcode" -eq 401 ]; then
+    die "Cloudflare API token is invalid (HTTP 401)."
+  elif [ "$_vcode" -eq 000 ]; then
+    die "Could not reach Cloudflare API at $CF_API_BASE."
+  else
+    die "Cloudflare API token verification failed (HTTP $_vcode)."
   fi
 
   if [ -z "$CF_ACCOUNT_ID" ]; then
@@ -1138,6 +1179,8 @@ ensure_auth() {
       [ -n "$CF_ACCOUNT_ID" ] || die "Account ID is required."
     fi
   fi
+
+  validate_account_id "$CF_ACCOUNT_ID"
 
   if [ "$_prompted" -eq 1 ] && [ "$AUTO_YES" -eq 0 ]; then
     if confirm "Save API token locally in $CONFIG_FILE (chmod 600)?" "n"; then
@@ -1187,10 +1230,21 @@ ensure_d1_database() {
   ensure_tmp
   _body="$WORK_TMP/d1_create.json"
   printf '{"name":%s}' "$(printf '%s' "$_name" | json_op json_str)" > "$_body"
-  _res="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/d1/database" "$_body")"
-  _id="$(printf '%s' "$_res" | json_op parse_d1_uuid)"
-  ok "Created D1 database '$_name' ($_id)" >&2
-  printf '%s' "$_id"
+  if _res="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/d1/database" "$_body" 0 2>"$WORK_TMP/d1_create.err")"; then
+    _id="$(printf '%s' "$_res" | json_op parse_d1_uuid)"
+    ok "Created D1 database '$_name' ($_id)" >&2
+    printf '%s' "$_id"
+    return 0
+  fi
+  # Handle concurrent first-deploy race where another deploy created the database first
+  _id="$(find_d1_database "$_name")"
+  if [ -n "$_id" ]; then
+    ok "Using existing D1 database '$_name' ($_id)" >&2
+    printf '%s' "$_id"
+    return 0
+  fi
+  cat "$WORK_TMP/d1_create.err" >&2
+  exit 1
 }
 
 ensure_r2_bucket() {
@@ -1488,36 +1542,52 @@ cmd_deploy() {
   _existing_r2=""
   _existing_email=0
 
-  if _svc="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/services/$WORKER_NAME" "" 1)"; then
-    _is_first=0
-    _existing_mig_tag="$(printf '%s' "$_svc" | json_op parse_service_migration_tag)"
-    if _set="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" "" 1)"; then
-      _parsed_set="$WORK_TMP/parsed_settings.tsv"
-      printf '%s' "$_set" | json_op parse_settings > "$_parsed_set"
-      _existing_db_id="$(awk -F'\t' '$1=="D1"{print $2; exit}' "$_parsed_set")"
-      _existing_r2="$(awk -F'\t' '$1=="R2"{print $2; exit}' "$_parsed_set")"
-      if grep -q '^EMAIL	1$' "$_parsed_set" 2>/dev/null; then _existing_email=1; fi
+  load_existing_worker_state() {
+    _is_first=1
+    _existing_mig_tag=""
+    _existing_db_id=""
+    _existing_r2=""
+    _existing_email=0
+    if _svc="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/services/$WORKER_NAME" "" 1)"; then
+      _is_first=0
+      _existing_mig_tag="$(printf '%s' "$_svc" | json_op parse_service_migration_tag)"
+      if _set="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" "" 1)"; then
+        _parsed_set="$WORK_TMP/parsed_settings.tsv"
+        printf '%s' "$_set" | json_op parse_settings > "$_parsed_set"
+        _existing_db_id="$(awk -F'\t' '$1=="D1"{print $2; exit}' "$_parsed_set")"
+        _existing_r2="$(awk -F'\t' '$1=="R2"{print $2; exit}' "$_parsed_set")"
+        if grep -q '^EMAIL	1$' "$_parsed_set" 2>/dev/null; then _existing_email=1; fi
+      fi
     fi
-  fi
+  }
+
+  load_existing_worker_state
 
   if [ "$_is_first" -eq 1 ] && [ "$AUTO_YES" -eq 0 ]; then
     if [ "$_skip_name_prompt" -eq 0 ]; then
+      _prev_worker="$WORKER_NAME"
       prompt "Worker name" "$WORKER_NAME"
+      validate_worker_name "$REPLY"
       WORKER_NAME="$REPLY"
-    fi
-    [ -n "$D1_NAME" ] || D1_NAME="$WORKER_NAME"
-    if [ "$_r2_opt" = "auto" ]; then
-      if confirm "Enable R2 file storage for attachments & file Sends? (requires R2 activated in Cloudflare)" "n"; then
-        _r2_opt="1"
-      else
-        _r2_opt="0"
+      if [ "$WORKER_NAME" != "$_prev_worker" ]; then
+        load_existing_worker_state
       fi
     fi
-    if [ "$_email_opt" = "auto" ]; then
-      if confirm "Enable Cloudflare Email Service binding (EMAIL)?" "n"; then
-        _email_opt="1"
-      else
-        _email_opt="0"
+    if [ "$_is_first" -eq 1 ]; then
+      [ -n "$D1_NAME" ] || D1_NAME="$WORKER_NAME"
+      if [ "$_r2_opt" = "auto" ]; then
+        if confirm "Enable R2 file storage for attachments & file Sends? (requires R2 activated in Cloudflare)" "n"; then
+          _r2_opt="1"
+        else
+          _r2_opt="0"
+        fi
+      fi
+      if [ "$_email_opt" = "auto" ]; then
+        if confirm "Enable Cloudflare Email Service binding (EMAIL)?" "n"; then
+          _email_opt="1"
+        else
+          _email_opt="0"
+        fi
       fi
     fi
   fi
@@ -1561,22 +1631,23 @@ cmd_deploy() {
   printf '\n%s  Deploying vwcf v%s (Vaultwarden %s, web vault %s) -> %s%s\n' \
     "$C_CYAN" "$VWCF_VERSION" "$VWCF_VAULTWARDEN" "$VWCF_WEB_VAULT" "$WORKER_NAME" "$C_RESET"
 
-  # 1. D1 database & migrations
+  # 1. Ensure D1 database & optional R2 bucket exist
   if [ -n "$_existing_db_id" ]; then
     ok "Using Worker's bound D1 database ($_existing_db_id)"
     _db_id="$_existing_db_id"
   else
     _db_id="$(ensure_d1_database "$_d1_name")"
   fi
-  apply_d1_migrations "$_db_id" "$_bdir"
 
-  # 2. Optional R2 bucket
   if [ -n "$_r2_bucket" ]; then
     ensure_r2_bucket "$_r2_bucket"
   fi
 
-  # 3. Upload static assets
+  # 2. Upload static assets before mutating D1 schema so a failed upload leaves D1 untouched
   _completion_jwt="$(upload_static_assets "$_bdir")"
+
+  # 3. Apply pending D1 migrations immediately before Worker upload
+  apply_d1_migrations "$_db_id" "$_bdir"
 
   # 4. Upload Worker script + WASM + metadata
   info "Uploading Worker '$WORKER_NAME'..."
@@ -1606,12 +1677,21 @@ cmd_deploy() {
   cf_api PUT "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/schedules" "$_cron_file" >/dev/null
   ok "Configured cron trigger ($VWCF_CRON)"
 
-  # 6. Enable workers.dev subdomain on first deploy
+  # 6. Enable workers.dev subdomain when no custom domains exist and subdomain is not yet enabled
   _subdomain="$(get_account_subdomain || true)"
-  if [ "$_is_first" -eq 1 ] && [ -n "$_subdomain" ]; then
-    _sub_body="$WORK_TMP/subdomain.json"
-    printf '{"enabled":true}' > "$_sub_body"
-    cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 1 >/dev/null || true
+  _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
+  if [ -n "$_subdomain" ] && [ -z "$_domains" ]; then
+    _sub_enabled="0"
+    if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
+      _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
+    fi
+    if [ "$_is_first" -eq 1 ] || [ "$_sub_enabled" != "1" ]; then
+      _sub_body="$WORK_TMP/subdomain.json"
+      printf '{"enabled":true}' > "$_sub_body"
+      if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
+        warn "Could not enable workers.dev subdomain for '$WORKER_NAME': $(cat "$WORK_TMP/sub.err")"
+      fi
+    fi
   fi
 
   # 7. RSA_KEY secret
@@ -1630,7 +1710,6 @@ cmd_deploy() {
   fi
 
   # Summary
-  _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
   printf '\n%s  Deployment complete!%s\n' "$C_GREEN" "$C_RESET"
   if [ -n "$_domains" ]; then
     printf '%s\n' "$_domains" | while IFS="$(printf '\t')" read -r _did _dhost; do
@@ -1910,12 +1989,12 @@ menu_config() {
           printf 'SET_VAR\tSMTP_PORT\t%s\n' "$_sport"
           printf 'SET_VAR\tSMTP_FROM\t%s\n' "$_sfrom"
           printf 'SET_VAR\tSMTP_FROM_NAME\t%s\n' "$_sfname"
-          [ -n "$_suser" ] && printf 'SET_VAR\tSMTP_USERNAME\t%s\n' "$_suser"
+          if [ -n "$_suser" ]; then printf 'SET_VAR\tSMTP_USERNAME\t%s\n' "$_suser"; fi
         } > "$_ops"
         patch_worker_bindings "$_ops"
         if [ -n "$_suser" ]; then
           prompt_secret "SMTP_PASSWORD (leave blank to keep unchanged)"
-          [ -n "$REPLY" ] && set_worker_secret "SMTP_PASSWORD" "$REPLY"
+          if [ -n "$REPLY" ]; then set_worker_secret "SMTP_PASSWORD" "$REPLY"; fi
         fi
         ok "SMTP settings updated"
         ;;
@@ -1945,7 +2024,7 @@ menu_config() {
           fi
         } > "$_ops"
         patch_worker_bindings "$_ops"
-        [ -n "$_pkey" ] && set_worker_secret "PUSH_INSTALLATION_KEY" "$_pkey"
+        if [ -n "$_pkey" ]; then set_worker_secret "PUSH_INSTALLATION_KEY" "$_pkey"; fi
         ok "Mobile push notifications configured"
         ;;
       6)
@@ -2116,18 +2195,37 @@ add_custom_domain() {
   if [ "$_set_var" -eq 1 ]; then
     _ops="$WORK_TMP/dom_ops.tsv"
     printf 'SET_VAR\tDOMAIN\thttps://%s\n' "$_host" > "$_ops"
-    patch_worker_bindings "$_ops"
-    ok "Set DOMAIN=https://$_host"
+    if ( trap - EXIT; patch_worker_bindings "$_ops" ); then
+      ok "Set DOMAIN=https://$_host"
+    else
+      warn "Custom domain https://$_host is attached, but updating DOMAIN failed. Re-run 'config set DOMAIN=https://$_host' to finish."
+      return 1
+    fi
   fi
 }
 
 remove_custom_domain() {
   _host="$(normalize_host "$1")"
+  ensure_tmp
   _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
   _did="$(printf '%s\n' "$_domains" | awk -F'\t' -v h="$_host" '$2==h{print $1; exit}')"
   [ -n "$_did" ] || die "Custom domain '$_host' is not attached to '$WORKER_NAME'."
   cf_api DELETE "/accounts/$CF_ACCOUNT_ID/workers/domains/$_did" >/dev/null
   ok "Detached custom domain $_host"
+
+  # Clear DOMAIN variable if it still points to the removed custom domain
+  if _set="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" "" 1)"; then
+    _tsv="$WORK_TMP/rm_dom_settings.tsv"
+    printf '%s' "$_set" | json_op parse_settings > "$_tsv"
+    _cur_dom="$(get_var_from_tsv DOMAIN "$_tsv")"
+    _cur_norm="$(printf '%s' "$_cur_dom" | sed -e 's|/*$||' | tr 'A-Z' 'a-z')"
+    if [ "$_cur_norm" = "https://$_host" ] || [ "$_cur_norm" = "http://$_host" ]; then
+      _ops="$WORK_TMP/rm_dom_ops.tsv"
+      printf 'UNSET_VAR\tDOMAIN\n' > "$_ops"
+      patch_worker_bindings "$_ops"
+      ok "Cleared DOMAIN variable (was $_cur_dom)"
+    fi
+  fi
 }
 
 cmd_domain() {
@@ -2272,6 +2370,9 @@ cmd_remove() {
     _db_id="$(awk -F'\t' '$1=="D1"{print $2; exit}' "$_tsv")"
     _r2="$(awk -F'\t' '$1=="R2"{print $2; exit}' "$_tsv")"
   fi
+  if [ -z "$_db_id" ]; then
+    _db_id="$(find_d1_database "${D1_NAME:-$WORKER_NAME}")"
+  fi
 
   if [ "$AUTO_YES" -eq 0 ]; then
     printf '\n'
@@ -2290,12 +2391,20 @@ cmd_remove() {
   fi
 
   info "Deleting Worker '$WORKER_NAME'..."
-  cf_api DELETE "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME" "" 1 >/dev/null || true
+  _wdel_rc=0
+  ( trap - EXIT; cf_api DELETE "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME" "" 1 >/dev/null ) || _wdel_rc=$?
+  if [ "$_wdel_rc" -ne 0 ] && [ "$_wdel_rc" -ne 2 ]; then
+    die "Failed to delete Worker '$WORKER_NAME'; aborting before deleting storage."
+  fi
   ok "Deleted Worker '$WORKER_NAME'"
 
   if [ "$_del_db" -eq 1 ] && [ -n "$_db_id" ]; then
     info "Deleting D1 database ($_db_id)..."
-    cf_api DELETE "/accounts/$CF_ACCOUNT_ID/d1/database/$_db_id" "" 1 >/dev/null || true
+    _ddel_rc=0
+    ( trap - EXIT; cf_api DELETE "/accounts/$CF_ACCOUNT_ID/d1/database/$_db_id" "" 1 >/dev/null ) || _ddel_rc=$?
+    if [ "$_ddel_rc" -ne 0 ] && [ "$_ddel_rc" -ne 2 ]; then
+      die "Failed to delete D1 database '$_db_id' (you can retry 'remove --delete-db')."
+    fi
     ok "Deleted D1 database ($_db_id)"
   fi
 
@@ -2377,13 +2486,19 @@ menu_main() {
     case "$REPLY" in
       1)
         _mver="$VWCF_DEFAULT_VERSION"
+        _skip_np=0
         if [ "$_deployed" -eq 1 ]; then
           _mver="latest"
+          _skip_np=1
         else
           prompt "Worker name" "$WORKER_NAME"
-          [ -n "$REPLY" ] && WORKER_NAME="$REPLY"
+          if [ -n "$REPLY" ]; then
+            validate_worker_name "$REPLY"
+            WORKER_NAME="$REPLY"
+          fi
+          _skip_np=1
         fi
-        ( trap - EXIT; cmd_deploy "$_mver" "" "auto" "" "auto" "" 1 ) || true
+        ( trap - EXIT; cmd_deploy "$_mver" "" "auto" "" "auto" "" "$_skip_np" ) || true
         pause_tui
         ;;
       2) ( trap - EXIT; menu_config ) || true ;;
@@ -2393,7 +2508,10 @@ menu_main() {
       6) ( trap - EXIT; cmd_status ) || true; pause_tui ;;
       7)
         prompt "Worker name" "$WORKER_NAME"
-        [ -n "$REPLY" ] && WORKER_NAME="$REPLY"
+        if [ -n "$REPLY" ]; then
+          validate_worker_name "$REPLY"
+          WORKER_NAME="$REPLY"
+        fi
         if confirm "Re-enter Cloudflare API token / switch account?" "n"; then
           clear_saved_config
           CF_TOKEN=""
@@ -2428,7 +2546,7 @@ Usage:
   deploy.sh logout                           Clear saved local credentials/defaults
 
 Global options:
-  --token <token>        Cloudflare API token (or set CLOUDFLARE_API_TOKEN)
+  --token <token>        Cloudflare API token (prefer CLOUDFLARE_API_TOKEN env var on shared hosts)
   --account <id>         Cloudflare Account ID (or set CLOUDFLARE_ACCOUNT_ID)
   --worker <name>        Worker script name (default: vwcf)
   --db <name>            D1 database name (default: worker name)
