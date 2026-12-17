@@ -71,8 +71,10 @@ Either method creates the `vwcf` Worker, its D1 database, and its `RSA_KEY` secr
 URL of your vault. Open it and create your account, then set `SIGNUPS_ALLOWED` to `false` so nobody
 else can register.
 
-[docs/deploy.md](docs/deploy.md) covers token permissions, optional R2/email bindings, custom
-domains, updates and backups. [docs/configuration.md](docs/configuration.md) lists all settings.
+See the [wiki](https://github.com/vwcf/vwcf/wiki) for full documentation:
+[Deploying vwcf](https://github.com/vwcf/vwcf/wiki/Deploying-vwcf) covers token permissions,
+optional R2/email bindings, custom domains, updates and backups, and
+[Configuration](https://github.com/vwcf/vwcf/wiki/Configuration) lists all settings.
 
 ## Cloudflare plans
 
