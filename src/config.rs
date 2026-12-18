@@ -39,6 +39,51 @@ fn auto_detect_domain(uri: &Uri) -> String {
     format!("{scheme}://{authority}")
 }
 
+#[cfg(test)]
+pub(crate) fn init_defaults_for_test() {
+    let mut items = tests::default_items();
+    items.domain = "https://vault.example.com".to_owned();
+    CONFIG.items.set(items).ok();
+}
+
+/// Minimal push-relay configuration readable either from initialized `CONFIG` or directly from
+/// `worker::Env` (e.g. when a Durable Object wakes on `alarm()` before any HTTP request).
+#[derive(Clone)]
+pub(crate) struct PushRelayConfig {
+    pub relay_uri: String,
+    pub identity_uri: String,
+    pub installation_id: String,
+    pub installation_key: String,
+}
+
+pub(crate) fn push_relay_config(env: &worker::Env) -> Option<PushRelayConfig> {
+    if let Some(items) = CONFIG.items.get() {
+        return items.push_enabled.then(|| PushRelayConfig {
+            relay_uri: items.push_relay_uri.clone(),
+            identity_uri: items.push_identity_uri.clone(),
+            installation_id: items.push_installation_id.clone(),
+            installation_key: items.push_installation_key.clone(),
+        });
+    }
+    let mut items = ConfigItems::load(env).ok()?;
+    if !items.push_enabled {
+        return None;
+    }
+    trim_in_place(&mut items.push_relay_uri, true);
+    trim_in_place(&mut items.push_identity_uri, true);
+    trim_in_place(&mut items.push_installation_id, false);
+    trim_in_place(&mut items.push_installation_key, false);
+    if items.push_installation_id.is_empty() || items.push_installation_key.is_empty() {
+        return None;
+    }
+    Some(PushRelayConfig {
+        relay_uri: items.push_relay_uri,
+        identity_uri: items.push_identity_uri,
+        installation_id: items.push_installation_id,
+        installation_key: items.push_installation_key,
+    })
+}
+
 /// Loads the configuration on the first request. Without `DOMAIN`, the origin of that
 /// request is used, which is the URL the Worker is reached at.
 pub fn init(uri: &Uri) -> Result<(), Error> {
@@ -851,8 +896,8 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         }
     }
 
-    if cfg.password_iterations < 100_000 {
-        err!("PASSWORD_ITERATIONS should be at least 100000 or higher. The default is 100000!");
+    if !(100_000..=MAX_PASSWORD_ITERATIONS).contains(&cfg.password_iterations) {
+        err!("PASSWORD_ITERATIONS must be between 100000 and 2000000. The default is 100000!");
     }
 
     if !(1..=90).contains(&cfg.two_factor_remember_days) {
@@ -1271,6 +1316,10 @@ fn to_json<'reg, 'rc>(
     Ok(())
 }
 
+/// Upper bound on server-side PBKDF2 iterations so a misconfigured value cannot exhaust
+/// Workers CPU time on every login (still allows Vaultwarden's 600,000+ on Workers Paid).
+pub const MAX_PASSWORD_ITERATIONS: i32 = 2_000_000;
+
 /// Maximum Argon2 PHC parameters accepted for `ADMIN_TOKEN` on Cloudflare Workers (128 MiB isolate
 /// cap; `66_000` KiB accommodates Vaultwarden's documented `-k 65540` example with headroom).
 pub const MAX_ARGON2_MEMORY_KIB: u32 = 66_000;
@@ -1379,7 +1428,7 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
 mod tests {
     use super::*;
 
-    fn default_items() -> ConfigItems {
+    pub(super) fn default_items() -> ConfigItems {
         ConfigItems {
             domain: "https://vault.example.com".to_owned(),
             ..ConfigItems::default()
@@ -1810,5 +1859,20 @@ mod tests {
             "https://push.example.com/path"
         );
         assert_eq!(sanitize_support_url("bitwarden"), "bitwarden");
+    }
+
+    #[test]
+    fn validate_config_bounds_password_iterations() {
+        let mut paid = default_items();
+        paid.password_iterations = 600_000;
+        assert!(validate_config(&paid).is_ok());
+
+        let mut at_max = default_items();
+        at_max.password_iterations = 2_000_000;
+        assert!(validate_config(&at_max).is_ok());
+
+        let mut too_high = default_items();
+        too_high.password_iterations = 2_000_001;
+        assert!(validate_config(&too_high).is_err());
     }
 }

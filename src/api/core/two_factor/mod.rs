@@ -123,6 +123,11 @@ pub(super) fn generate_recover_code_query<'a>(user: &User, conn: &'a DbConn) -> 
 }
 
 pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
+    // Cap outbound emails per hourly cron run so a burst never hits the Workers
+    // subrequest limit (50 external subrequests/invocation); any remaining rows
+    // drain on the next cron tick.
+    const MAX_NOTIFICATIONS_PER_RUN: i32 = 20;
+
     debug!("Sending notifications for incomplete 2FA logins");
 
     if CONFIG.incomplete_2fa_time_limit() == 0 || !CONFIG.mail_enabled() {
@@ -139,26 +144,57 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
         return;
     };
 
-    let incomplete_logins = match TwoFactorIncomplete::find_logins_before(&time_before, conn).await {
-        Ok(rows) => rows,
+    let incomplete_logins =
+        match TwoFactorIncomplete::find_logins_before_with_email(&time_before, MAX_NOTIFICATIONS_PER_RUN, conn).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                error!("Error loading incomplete 2FA logins: {e:?}");
+                return;
+            }
+        };
+
+    if incomplete_logins.is_empty() {
+        return;
+    }
+
+    // Atomically claim & delete exact (user_uuid, device_uuid, login_time) rows before sending
+    // emails so: (1) orphaned rows without a user are cleaned up, (2) a concurrently inserted
+    // newer attempt for the same device is preserved, (3) a permanently failing recipient cannot
+    // head-of-line block newer rows on subsequent ticks, and (4) a D1 failure never causes
+    // duplicate alerts.
+    let claim_queries = incomplete_logins
+        .iter()
+        .map(|login| {
+            TwoFactorIncomplete::claim_by_user_device_and_time_query(
+                &login.user_uuid,
+                &login.device_uuid,
+                login.login_time,
+                conn,
+            )
+        })
+        .collect();
+    let claim_results = match conn.batch_results(claim_queries).await {
+        Ok(results) => results,
         Err(e) => {
-            error!("Error loading incomplete 2FA logins: {e:?}");
+            error!("Error claiming incomplete 2FA records: {e:#?}");
             return;
         }
     };
 
-    for login in incomplete_logins {
-        let Some(user) = User::find_by_uuid(&login.user_uuid, conn).await else {
+    for (login, result) in incomplete_logins.into_iter().zip(claim_results.iter()) {
+        if !TwoFactorIncomplete::was_claimed(result).unwrap_or(false) {
+            continue;
+        }
+        let Some(user_email) = login.user_email else {
             error!("User '{}', not found!", login.user_uuid);
-            drop(login.delete(conn).await);
             continue;
         };
         info!(
             "User {} did not complete a 2FA login within the configured time limit. IP: {}",
-            user.email, login.ip_address
+            user_email, login.ip_address
         );
-        match mail::send_incomplete_2fa_login(
-            &user.email,
+        if let Err(e) = mail::send_incomplete_2fa_login(
+            &user_email,
             &login.ip_address,
             &login.login_time,
             &login.device_name,
@@ -166,14 +202,7 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
         )
         .await
         {
-            Ok(()) => {
-                if let Err(e) = login.delete(conn).await {
-                    error!("Error deleting incomplete 2FA record: {e:#?}");
-                }
-            }
-            Err(e) => {
-                error!("Error sending incomplete 2FA email: {e:#?}");
-            }
+            error!("Error sending incomplete 2FA email: {e:#?}");
         }
     }
 }

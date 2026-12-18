@@ -26,6 +26,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
 
+pub(crate) use crate::api::push::{MAX_PUSH_UNREGISTER_PER_REQUEST, queue_overflow_push_unregistrations};
 pub use crate::api::{
     notifications::{AnonymousNotify, NotificationHub, Notify, UpdateType},
     push::{
@@ -281,12 +282,132 @@ impl<S: Send + Sync> FromRequestParts<S> for Multipart {
     }
 }
 
-// Same limits as upstream's Rocket configuration
-const JSON_LIMIT: usize = 20 * 1024 * 1024;
+// Default JSON body cap for normal API requests (1 MiB) and large JSON cap (20 MiB, matching
+// upstream's Rocket limit) reserved for authenticated bulk import and key rotation endpoints.
+const JSON_LIMIT: usize = 1024 * 1024;
+const LARGE_JSON_LIMIT: usize = 20 * 1024 * 1024;
 const FORM_LIMIT: usize = 32 * 1024;
 
-/// A JSON request body or response, like Rocket's `Json`.
+/// Extracts `ClientIp` and enforces the unauthenticated per-IP rate limit before subsequent
+/// extractors (such as `Json<T>`) read or parse the request body.
+pub struct RateLimitedClientIp(pub crate::auth::ClientIp);
+
+impl Deref for RateLimitedClientIp {
+    type Target = crate::auth::ClientIp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedClientIp {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ip = crate::auth::ClientIp::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+        Ok(Self(ip))
+    }
+}
+
+/// Extracts `ClientIp` and enforces the stricter email-endpoint per-IP rate limit before reading
+/// or parsing the request body.
+pub struct RateLimitedEmailIp(pub crate::auth::ClientIp);
+
+impl Deref for RateLimitedEmailIp {
+    type Target = crate::auth::ClientIp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedEmailIp {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ip = crate::auth::ClientIp::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_email_ip(&ip.ip).await?;
+        Ok(Self(ip))
+    }
+}
+
+/// Extracts `ClientIp` and enforces the login per-IP rate limit before reading or parsing the
+/// request body.
+pub struct RateLimitedLoginIp(pub crate::auth::ClientIp);
+
+impl Deref for RateLimitedLoginIp {
+    type Target = crate::auth::ClientIp;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedLoginIp {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let ip = crate::auth::ClientIp::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_login(&ip.ip).await?;
+        Ok(Self(ip))
+    }
+}
+
+/// Extracts authenticated `Headers` and enforces the per-account `import` rate limit before
+/// `LargeJson<T>` buffers or parses a 20 MiB request body.
+pub struct RateLimitedImportHeaders(pub crate::auth::Headers);
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedImportHeaders {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let headers = crate::auth::Headers::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_user_action("import", &headers.user.uuid).await?;
+        Ok(Self(headers))
+    }
+}
+
+/// Extracts authenticated `Headers` and enforces the per-account password-verification rate limit
+/// before `LargeJson<T>` buffers or parses a 20 MiB request body.
+pub struct RateLimitedPasswordHeaders(pub crate::auth::Headers);
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedPasswordHeaders {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let headers = crate::auth::Headers::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
+        Ok(Self(headers))
+    }
+}
+
+/// A JSON request body or response, like Rocket's `Json` (capped at 1 MiB for incoming bodies).
 pub struct Json<T>(pub T);
+
+/// A large JSON request body (up to 20 MiB) for authenticated bulk vault operations (import and
+/// key rotation).
+pub struct LargeJson<T>(pub T);
+
+impl<T> LargeJson<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequestParts<S> for LargeJson<T> {
+    type Rejection = crate::Error;
+
+    fn from_request_parts(parts: &mut Parts, _state: &S) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        SendFuture::new(async move {
+            let body = take_body(parts, LARGE_JSON_LIMIT).await?;
+            match serde_json::from_slice(&body) {
+                Ok(value) => Ok(LargeJson(value)),
+                Err(e) => err_code!("Error parsing JSON", e.to_string(), StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
+            }
+        })
+    }
+}
 
 impl<T> Json<T> {
     pub fn into_inner(self) -> T {

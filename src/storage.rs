@@ -20,9 +20,10 @@ use crate::{
 };
 
 const STORAGE_BINDING: &str = "STORAGE";
-/// Minimum part size for R2 multipart uploads (5 MiB). Files up to this size use a single `put`,
-/// and larger files stream in exact 5 MiB parts so peak isolate memory stays low.
-const MULTIPART_PART_SIZE: usize = 5 * 1024 * 1024;
+/// Part size for R2 multipart uploads (10 MiB, >= R2's 5 MiB minimum). Files up to this size use
+/// a single `put`, and larger files stream in exact 10 MiB parts to cut R2 Class A ops in half
+/// while keeping peak isolate memory well below Workers' 128 MiB cap.
+const MULTIPART_PART_SIZE: usize = 10 * 1024 * 1024;
 /// Maximum keys accepted by R2 `delete_multiple` in a single call.
 const DELETE_BATCH_SIZE: usize = 1000;
 

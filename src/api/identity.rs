@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        AnonymousNotify, ApiResult, EmptyResult, Form, Json, JsonResult, WorkerCtx,
+        AnonymousNotify, ApiResult, EmptyResult, Form, Json, JsonResult, RateLimitedClientIp, RateLimitedEmailIp,
+        WorkerCtx,
         core::{
             accounts::{PreloginData, RegisterData, kdf_upgrade, prelogin, register},
             log_user_event,
@@ -44,13 +45,19 @@ pub fn routes() -> Router {
 }
 
 #[worker::send]
-async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbConn) -> JsonResult {
+async fn login(
+    _ip: RateLimitedClientIp,
+    data: Form<ConnectData>,
+    client_header: ClientHeaders,
+    conn: DbConn,
+) -> JsonResult {
     let data: ConnectData = data.into_inner();
 
     let mut user_id: Option<UserId> = None;
 
     let login_result = match data.grant_type.as_ref() {
         "refresh_token" => {
+            crate::ratelimit::check_limit_login(&client_header.ip.ip).await?;
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }
@@ -69,7 +76,6 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         }
         "authorization_code" => err!("SSO sign-in is not available"),
         "send_access" => {
-            crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip).await?;
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.send_id.as_ref(), "send_id cannot be blank")?;
 
@@ -821,13 +827,13 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
 }
 
 #[worker::send]
-async fn post_prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    prelogin(data, ip, conn).await
+async fn post_prelogin(_ip: RateLimitedClientIp, data: Json<PreloginData>, conn: DbConn) -> JsonResult {
+    prelogin(data, conn).await
 }
 
 #[worker::send]
-async fn prelogin_password(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    prelogin(data, ip, conn).await
+async fn prelogin_password(_ip: RateLimitedClientIp, data: Json<PreloginData>, conn: DbConn) -> JsonResult {
+    prelogin(data, conn).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -870,14 +876,12 @@ fn accepts_json(headers: &HeaderMap) -> bool {
 
 #[worker::send]
 async fn register_verification_email(
+    _ip: RateLimitedEmailIp,
     data: Json<RegisterVerificationData>,
     accept: HeaderMap,
-    ip: ClientIp,
     conn: DbConn,
     ctx: WorkerCtx,
 ) -> ApiResult<RegisterVerificationResponse> {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
     let data = data.into_inner();
     let email = data.email.trim().to_lowercase();
     if !util::is_valid_email(&email) {
@@ -894,6 +898,9 @@ async fn register_verification_email(
     }
 
     let should_send_mail = CONFIG.mail_enabled() && CONFIG.signups_verify();
+    if should_send_mail {
+        crate::ratelimit::check_limit_email_recipient(&email).await?;
+    }
 
     let token_claims = auth::generate_register_verify_claims(email.clone(), data.name.clone(), should_send_mail)?;
     let token = auth::encode_jwt(&token_claims).await;
@@ -925,12 +932,10 @@ async fn register_verification_email(
 
 #[worker::send]
 async fn register_verification_email_clicked(
+    _ip: RateLimitedClientIp,
     data: Json<RegisterVerificationEmailClickedData>,
-    ip: ClientIp,
     conn: DbConn,
 ) -> EmptyResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
     let data = data.into_inner();
     let email = data.email.trim().to_lowercase();
     let token_valid = auth::decode_register_verify(&data.email_verification_token)
@@ -947,8 +952,7 @@ async fn register_verification_email_clicked(
 }
 
 #[worker::send]
-async fn register_finish(data: Json<RegisterData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+async fn register_finish(_ip: RateLimitedClientIp, data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     register(data, conn).await
 }
 

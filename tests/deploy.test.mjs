@@ -93,6 +93,7 @@ function createTestBundle() {
   writeFileSync(join(pkgRoot, 'migrations', '0001_init.sql'), 'CREATE TABLE users (uuid TEXT PRIMARY KEY);\n');
   writeFileSync(join(pkgRoot, 'migrations', '0002_second.sql'), 'PRAGMA defer_foreign_keys = true;\nALTER TABLE users ADD COLUMN name TEXT; -- comment\n');
   writeFileSync(join(pkgRoot, 'migrations-list.txt'), '0001_init.sql\n0002_second.sql\n');
+  writeFileSync(join(pkgRoot, 'd1-indexes.sql'), 'CREATE INDEX IF NOT EXISTS idx_vwcf_users_name ON users (name);\n');
 
   const files = [
     ['index.html', '<!doctype html><html><body>vwcf</body></html>\n', 'text/html; charset=utf-8'],
@@ -768,8 +769,9 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(mock.state.workers.get('vwcf').metadata.migrations, undefined, 'Should omit DO migrations after v1');
     assert.deepEqual(mock.state.workers.get('vwcf').metadata.observability, { enabled: true }, 'ENABLE_OBSERVABILITY=true must enable observability');
     assert.equal(mock.state.workers.get('vwcf').secrets.get('RSA_KEY'), rsaPem, 'RSA_KEY must be kept on update');
-    // Only CREATE TABLE IF NOT EXISTS + SELECT name ran (2 queries), no INSERTs
-    assert.equal(db.sqlLog.length, prevSqlCount + 2);
+    // Only CREATE TABLE IF NOT EXISTS + SELECT name + idempotent d1-indexes.sql ran (3 queries), no INSERTs
+    assert.equal(db.sqlLog.length, prevSqlCount + 3);
+    assert.ok(db.sqlLog.at(-1).includes('idx_vwcf_users_name'), 'update must re-apply idempotent d1-indexes.sql');
 
     // 3. Config vars & secrets (PATCH /settings preserves all other bindings via inherit)
     r = await runCli(['config', 'set', 'SIGNUPS_ALLOWED=false', 'ICON_SERVICE=duckduckgo'], env);

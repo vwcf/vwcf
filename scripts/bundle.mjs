@@ -127,8 +127,9 @@ const indexJs = join(ROOT, 'build', 'index.js');
 const indexWasm = join(ROOT, 'build', 'index_bg.wasm');
 const webVaultDir = join(ROOT, 'web-vault');
 const migrationsDir = join(ROOT, 'migrations');
+const indexesSql = join(ROOT, 'resources', 'd1-indexes.sql');
 
-for (const required of [indexJs, indexWasm, join(webVaultDir, 'index.html'), join(webVaultDir, '_headers')]) {
+for (const required of [indexJs, indexWasm, join(webVaultDir, 'index.html'), join(webVaultDir, '_headers'), indexesSql]) {
   if (!existsSync(required)) throw new Error(`Missing build artifact: ${relative(ROOT, required)}`);
 }
 
@@ -209,6 +210,7 @@ try {
   for (const name of migrations) {
     copyFileSync(join(migrationsDir, name), join(pkgRoot, 'migrations', name));
   }
+  copyFileSync(indexesSql, join(pkgRoot, 'd1-indexes.sql'));
   cpSync(webVaultDir, join(pkgRoot, 'web-vault'), { recursive: true });
 
   writeFileSync(join(pkgRoot, 'migrations-list.txt'), `${migrations.join('\n')}\n`, 'utf8');

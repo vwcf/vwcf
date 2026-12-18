@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData,
+        ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData, RateLimitedLoginIp,
         core::{
             log_user_event,
             two_factor::{VerificationTokenData, generate_recover_code_query},
@@ -53,15 +53,17 @@ struct SendEmailLoginData {
 /// User is trying to login and wants to use email 2FA.
 /// Does not require Bearer token
 #[worker::send]
-async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: ClientHeaders, conn: DbConn) -> EmptyResult {
+async fn send_email_login(
+    _ip: RateLimitedLoginIp,
+    data: Json<SendEmailLoginData>,
+    client_headers: ClientHeaders,
+    conn: DbConn,
+) -> EmptyResult {
     let data: SendEmailLoginData = data.into_inner();
 
     if !CONFIG._enable_email_2fa() {
         err!("Email 2FA is disabled")
     }
-
-    // Ratelimit the login
-    crate::ratelimit::check_limit_login(&client_headers.ip.ip).await?;
 
     // Get the user
     let email = match &data.email {
@@ -218,6 +220,7 @@ pub async fn send_token(user_id: &UserId, conn: &DbConn) -> EmptyResult {
     }
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
+    crate::ratelimit::check_limit_email_recipient(&twofactor_data.email).await?;
     twofactor_data.set_token(generated_token);
     let updated_data = twofactor_data.to_json();
 
@@ -298,6 +301,7 @@ async fn send_email(data: Json<SendEmailData>, headers: Headers, conn: DbConn) -
     if !is_valid_email(&target_email) {
         err!("Invalid email address")
     }
+    crate::ratelimit::check_limit_email_recipient(&target_email).await?;
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
     let twofactor_data = EmailTokenData::new(target_email, Some(generated_token));

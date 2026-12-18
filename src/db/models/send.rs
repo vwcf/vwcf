@@ -561,9 +561,11 @@ impl Send {
         Ok(())
     }
 
-    /// Purge all sends that are past their deletion date.
+    /// Purge expired sends in bounded batches so a large backlog drains across hourly
+    /// cron ticks instead of exhausting D1/R2/CPU quotas in a single invocation.
     pub async fn purge(conn: &DbConn) {
         const PURGE_BATCH_SIZE: usize = 500;
+        const MAX_PURGE_BATCHES: usize = 5;
 
         #[derive(Deserialize)]
         struct PurgedSendRow {
@@ -573,7 +575,7 @@ impl Send {
             data: String,
         }
 
-        loop {
+        for _ in 0..MAX_PURGE_BATCHES {
             let now = Utc::now().naive_utc();
             let expired: Vec<PurgedSendRow> = match conn
                 .query(

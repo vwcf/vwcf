@@ -11,7 +11,7 @@
     "setup": "node scripts/setup.mjs",
     "web-vault": "node scripts/web-vault.mjs",
     "bundle": "node scripts/bundle.mjs",
-    "dev": "node scripts/web-vault.mjs && wrangler d1 migrations apply DB --local && wrangler dev --local-protocol https",
+    "dev": "node scripts/web-vault.mjs && wrangler d1 migrations apply DB --local && wrangler d1 execute DB --local --file resources/d1-indexes.sql && wrangler dev --local-protocol https",
     "deploy": "node scripts/deploy.mjs",
     "db:check": "node scripts/db-check.mjs",
     "test:e2e": "node tests/e2e.mjs",

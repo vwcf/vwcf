@@ -939,23 +939,31 @@ function Apply-D1Migrations {
     $pending = @($migFiles | Where-Object { -not $applied.Contains($_) })
     if ($pending.Count -eq 0) {
         Write-Ok "D1 schema is up to date ($($applied.Count) migrations applied)"
-        return
+    } else {
+        Write-Info "Applying $($pending.Count) D1 migration(s)..."
+        $i = 0
+        foreach ($name in $pending) {
+            $i++
+            $sqlPath = Join-Path (Join-Path $BundleDir 'migrations') $name
+            $sql = [IO.File]::ReadAllText($sqlPath, $script:Utf8NoBom)
+            $escaped = $name.Replace("'", "''")
+            $fullSql = "$sql`nINSERT INTO `"d1_migrations`" (name) VALUES ('$escaped');"
+            $null = Invoke-D1Query -DbId $DbId -Sql $fullSql
+            if ($i -eq $pending.Count -or ($i % 10 -eq 0)) {
+                Write-Host "    Applied $i/$($pending.Count): $name"
+            }
+        }
+        Write-Ok "Applied $($pending.Count) migration(s)"
     }
 
-    Write-Info "Applying $($pending.Count) D1 migration(s)..."
-    $i = 0
-    foreach ($name in $pending) {
-        $i++
-        $sqlPath = Join-Path (Join-Path $BundleDir 'migrations') $name
-        $sql = [IO.File]::ReadAllText($sqlPath, $script:Utf8NoBom)
-        $escaped = $name.Replace("'", "''")
-        $fullSql = "$sql`nINSERT INTO `"d1_migrations`" (name) VALUES ('$escaped');"
-        $null = Invoke-D1Query -DbId $DbId -Sql $fullSql
-        if ($i -eq $pending.Count -or ($i % 10 -eq 0)) {
-            Write-Host "    Applied $i/$($pending.Count): $name"
+    $indexesPath = Join-Path $BundleDir 'd1-indexes.sql'
+    if (Test-Path -LiteralPath $indexesPath) {
+        $idxSql = [IO.File]::ReadAllText($indexesPath, $script:Utf8NoBom)
+        if ($idxSql.Trim() -ne '') {
+            $null = Invoke-D1Query -DbId $DbId -Sql $idxSql
+            Write-Ok 'Ensured D1 secondary indexes'
         }
     }
-    Write-Ok "Applied $($pending.Count) migration(s)"
 }
 
 # --- Workers Static Assets Upload ---

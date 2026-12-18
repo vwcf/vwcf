@@ -313,11 +313,19 @@ if (Array.isArray(config.r2_buckets)) {
 
 writeFileSync(deployConfigPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 try {
-  const migrate = () =>
+  const migrate = () => {
     wrangler(['d1', 'migrations', 'apply', 'DB', '--remote', '--config', deployConfigPath], {
       stdio: 'inherit',
       env: { ...baseEnv, CI: 'true' },
     });
+    const indexesFile = join(ROOT, 'resources', 'd1-indexes.sql');
+    if (existsSync(indexesFile)) {
+      wrangler(['d1', 'execute', 'DB', '--remote', '--file', indexesFile, '--config', deployConfigPath], {
+        stdio: 'inherit',
+        env: { ...baseEnv, CI: 'true' },
+      });
+    }
+  };
 
   const hasPreResolvedDb = Boolean(config.d1_databases?.[0]?.database_id);
   let migrated = true;

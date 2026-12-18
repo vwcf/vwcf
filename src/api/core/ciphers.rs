@@ -13,7 +13,8 @@ use worker::send::SendFuture;
 use crate::{
     CONFIG,
     api::{
-        self, ApiResult, EmptyResult, Json, JsonResult, Multipart, Notify, PasswordOrOtpData, UpdateType,
+        self, ApiResult, EmptyResult, Json, JsonResult, LargeJson, Multipart, Notify, PasswordOrOtpData,
+        RateLimitedImportHeaders, UpdateType,
         core::{SIZE_525_MB, folders::FolderData, log_event},
     },
     auth::{ClientVersion, Headers},
@@ -601,10 +602,40 @@ struct RelationsData {
     value: usize,
 }
 
+const MAX_IMPORT_CIPHERS: usize = 5_000;
+const MAX_IMPORT_FOLDERS: usize = 1_000;
+const MAX_IMPORT_FOLDER_RELATIONSHIPS: usize = 5_000;
+/// Maximum cipher IDs accepted in a single bulk move/delete/restore/archive request (~195 KiB of
+/// JSON UUIDs, well below the 1 MiB `Json<T>` cap) so bulk operations stay within D1/CPU budgets.
+const MAX_BULK_CIPHER_IDS: usize = 5_000;
+
+fn validate_bulk_cipher_ids(count: usize) -> EmptyResult {
+    if count > MAX_BULK_CIPHER_IDS {
+        err!("Too many ciphers selected in a single request", format!("count={count}, max={MAX_BULK_CIPHER_IDS}"));
+    }
+    Ok(())
+}
+
+fn validate_import_bounds(ciphers: usize, folders: usize, relationships: usize) -> EmptyResult {
+    if ciphers > MAX_IMPORT_CIPHERS || folders > MAX_IMPORT_FOLDERS || relationships > MAX_IMPORT_FOLDER_RELATIONSHIPS {
+        err!(
+            "Import exceeds maximum allowed size",
+            format!("ciphers={ciphers}, folders={folders}, relationships={relationships}")
+        );
+    }
+    Ok(())
+}
+
 #[worker::send]
-async fn post_ciphers_import(data: Json<ImportData>, mut headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn post_ciphers_import(
+    RateLimitedImportHeaders(mut headers): RateLimitedImportHeaders,
+    data: LargeJson<ImportData>,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
     // Personal ownership org policy is not ported yet.
     let data: ImportData = data.into_inner();
+    validate_import_bounds(data.ciphers.len(), data.folders.len(), data.folder_relationships.len())?;
 
     // Validate the import before continuing
     // Bitwarden does not process the import if there is one item invalid.
@@ -1252,6 +1283,7 @@ async fn post_attachment_v2_data(
     conn: DbConn,
     nt: Notify,
 ) -> EmptyResult {
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
     let bucket = storage::bucket()?;
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
@@ -1286,6 +1318,7 @@ async fn post_attachment(
     conn: DbConn,
     nt: Notify,
 ) -> JsonResult {
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
         err!("Cipher doesn't exist")
     };
@@ -1319,6 +1352,7 @@ async fn post_attachment_share(
     nt: Notify,
 ) -> JsonResult {
     storage::require_configured()?;
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
         err!("Cipher doesn't exist")
@@ -1515,6 +1549,7 @@ async fn move_cipher_selected(
     nt: Notify,
 ) -> EmptyResult {
     let data = data.into_inner();
+    validate_bulk_cipher_ids(data.ids.len())?;
 
     if let Some(ref folder_id) = data.folder_id
         && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, &conn).await.is_none()
@@ -1683,6 +1718,7 @@ async fn delete_multiple_ciphers(
     nt: Notify,
 ) -> EmptyResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     if !ids.is_empty() {
         let ciphers = Cipher::find_by_uuids(&ids, &conn).await?;
         if ciphers.len() != ids.len() {
@@ -1778,6 +1814,7 @@ async fn restore_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -1889,6 +1926,7 @@ async fn archive_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -1931,6 +1969,7 @@ async fn unarchive_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -2025,5 +2064,23 @@ impl CipherSyncData {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_import_bounds_enforces_item_caps() {
+        assert!(validate_import_bounds(0, 0, 0).is_ok());
+        assert!(
+            validate_import_bounds(MAX_IMPORT_CIPHERS, MAX_IMPORT_FOLDERS, MAX_IMPORT_FOLDER_RELATIONSHIPS).is_ok()
+        );
+        assert!(validate_import_bounds(MAX_IMPORT_CIPHERS + 1, 0, 0).is_err());
+        assert!(validate_import_bounds(0, MAX_IMPORT_FOLDERS + 1, 0).is_err());
+        assert!(validate_import_bounds(0, 0, MAX_IMPORT_FOLDER_RELATIONSHIPS + 1).is_err());
+        assert!(validate_bulk_cipher_ids(MAX_BULK_CIPHER_IDS).is_ok());
+        assert!(validate_bulk_cipher_ids(MAX_BULK_CIPHER_IDS + 1).is_err());
     }
 }

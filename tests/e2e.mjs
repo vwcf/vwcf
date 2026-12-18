@@ -661,8 +661,8 @@ async function attachmentsAndSends(token, profileId) {
   assert.equal(delAttRes.cipher.attachments.length, 1);
   assert.equal((await fetchBytes(legacyAtt.url)).status, 404);
 
-  // >5 MiB attachment exercises the streaming R2 multipart upload and zero-copy streaming download paths
-  const largePayload = randomBytes(5 * 1024 * 1024 + 128 * 1024);
+  // >10 MiB attachment exercises the streaming R2 multipart upload and zero-copy streaming download paths
+  const largePayload = randomBytes(10 * 1024 * 1024 + 128 * 1024);
   const largeSha256 = createHash('sha256').update(largePayload).digest('hex');
   const largeInit = await api(`/api/ciphers/${cipher.id}/attachment/v2`, {
     token,
@@ -679,7 +679,7 @@ async function attachmentsAndSends(token, profileId) {
   assert.equal(createHash('sha256').update(largeDl.buf).digest('hex'), largeSha256);
 
   if (TEST_LIMITS) {
-    // Local Worker sets USER_ATTACHMENT_LIMIT=6144 KiB; 5.125 MiB + 4 KiB used, so +2 MiB exceeds it
+    // Local Worker sets USER_ATTACHMENT_LIMIT=11264 KiB; 10.125 MiB + 4 KiB used, so +2 MiB exceeds it
     const overAttLimit = await apiRaw(`/api/ciphers/${cipher.id}/attachment/v2`, {
       token,
       json: { key: '2.over', fileName: '2.over', fileSize: 2 * 1024 * 1024 },
@@ -3422,7 +3422,7 @@ async function testLocalWorker() {
         `YUBICO_CLIENT_ID=${YUBICO_CLIENT_ID}`,
         `YUBICO_SECRET_KEY=${YUBICO_SECRET_KEY}`,
         `YUBICO_SERVER=${yubicoMock.url}`,
-        'USER_ATTACHMENT_LIMIT=6144',
+        'USER_ATTACHMENT_LIMIT=11264',
         'USER_SEND_LIMIT=1024',
       ].join('\n') + '\n',
     );
@@ -3475,6 +3475,11 @@ async function testLocalWorker() {
         env: localEnv,
         stdio: 'ignore',
       });
+      execFileSync(
+        process.execPath,
+        [wranglerJs, 'd1', 'execute', 'DB', '--local', '--persist-to', persistTo, '--file', join(ROOT, 'resources', 'd1-indexes.sql')],
+        { cwd: ROOT, env: localEnv, stdio: 'ignore' },
+      );
       worker = spawn(
         process.execPath,
         [wranglerJs, 'dev', '--port', String(LOCAL_PORT), '--ip', '127.0.0.1', '--persist-to', persistTo, '--env-file', envFile,
@@ -3745,6 +3750,17 @@ async function accountManagement(initialPasswordHash, publicKey) {
   await api(`/api/devices/identifier/${deviceIdentifier}/clear-token`, { method: 'PUT' });
 
   step('bulk import and vault purge');
+  const oversizedImport = await apiRaw('/api/ciphers/import', {
+    token,
+    json: {
+      folders: Array.from({ length: 1001 }, (_, i) => ({ name: `2.f-${i}` })),
+      ciphers: [],
+      folderRelationships: [],
+    },
+  });
+  assert.equal(oversizedImport.status, 400);
+  assert.match(oversizedImport.text, /Import exceeds maximum allowed size/i);
+
   await api('/api/ciphers/import', {
     token,
     json: {

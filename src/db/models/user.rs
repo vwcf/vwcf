@@ -919,6 +919,60 @@ impl User {
         Ok(updated.is_some())
     }
 
+    /// Atomically claims the `POST /api/accounts/verify-email` cooldown slot so a user cannot
+    /// hammer verification emails faster than the cooldown interval (including concurrently).
+    /// Intentionally leaves `updated_at` untouched so legacy email-change tokens that fall back
+    /// to `updated_at` do not have their expiry window extended.
+    pub async fn claim_verify_email_cooldown(
+        uuid: &UserId,
+        now: NaiveDateTime,
+        cutoff: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET last_verifying_at = ?1
+                 WHERE uuid = ?2
+                   AND (last_verifying_at IS NULL OR last_verifying_at <= ?3)
+                 RETURNING uuid",
+            )
+            .bind(now)
+            .bind(uuid)
+            .bind(cutoff)
+            .first()
+            .await
+            .map_res("Error updating verification email cooldown")?;
+        Ok(updated.is_some())
+    }
+
+    /// Restores the previous `last_verifying_at` timestamp if sending the verification email
+    /// fails, only while the row still holds our claimed `claimed_at` value.
+    pub async fn release_verify_email_cooldown(
+        uuid: &UserId,
+        claimed_at: NaiveDateTime,
+        previous: Option<NaiveDateTime>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.query(
+            "UPDATE users
+             SET last_verifying_at = ?1
+             WHERE uuid = ?2 AND last_verifying_at = ?3",
+        )
+        .bind(previous)
+        .bind(uuid)
+        .bind(claimed_at)
+        .execute()
+        .await
+        .map_res("Error releasing verification email cooldown")
+    }
+
     /// Stores a pending email-change request without overwriting unrelated columns.
     /// Atomically claims a pending email-change token slot only while `email_new_token` still
     /// matches `expected_token` (so concurrent resend requests cannot both pass cooldown and

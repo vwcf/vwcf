@@ -39,11 +39,63 @@ const RECORD_SEPARATOR: u8 = 0x1e;
 const INITIAL_RESPONSE: &[u8] = &[0x7b, 0x7d, RECORD_SEPARATOR]; // {, }, <RS>
 const PING: &[u8] = &[0x02, 0x91, 0x06];
 /// Maximum concurrent anonymous WebSocket connections allowed per pending auth request.
-const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 10;
+const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 4;
 /// Maximum concurrent authenticated WebSocket connections allowed per user hub.
-const MAX_AUTHENTICATED_SOCKETS_PER_USER: usize = 50;
+const MAX_AUTHENTICATED_SOCKETS_PER_USER: usize = 25;
 /// Maximum allowed incoming client WebSocket frame size (handshake or SignalR ping).
 const MAX_WS_INCOMING_BYTES: usize = 256;
+/// Fixed window for per-socket SignalR ping throttling (Bitwarden pings every 15s).
+const PING_WINDOW_MS: i64 = 30_000;
+/// Maximum SignalR pings allowed per socket in `PING_WINDOW_MS` (3x normal 15s keepalive rate).
+const MAX_PINGS_PER_WINDOW: u32 = 6;
+/// Upper bound on in-memory ping-window entries before pruning expired entries.
+const MAX_TRACKED_PING_WINDOWS: usize = 256;
+/// Dedicated Durable Object name used to drain overflow push-relay unregistrations across
+/// bounded `alarm()` batches so no push registration is ever discarded when >40 devices exist.
+pub(crate) const PUSH_CLEANUP_HUB_NAME: &str = "push-cleanup";
+const PENDING_PUSH_UNREG_PREFIX: &str = "push_unreg:";
+const MAX_PUSH_UNREG_RETRIES: u32 = 5;
+const DO_STORAGE_BATCH_LIMIT: usize = 128;
+
+fn push_unreg_storage_key(push_id: &str) -> Option<String> {
+    if push_id.is_empty() {
+        None
+    } else {
+        Some(format!("{PENDING_PUSH_UNREG_PREFIX}{push_id}"))
+    }
+}
+
+fn push_unreg_retry_delay_secs(attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(4);
+    5_i64 << shift
+}
+
+#[derive(Default)]
+struct PingRateLimiter {
+    windows: std::collections::HashMap<u32, (i64, u32)>,
+}
+
+impl PingRateLimiter {
+    fn check_and_record(&mut self, conn_id: u32, now_ms: i64) -> bool {
+        if self.windows.len() >= MAX_TRACKED_PING_WINDOWS {
+            self.windows.retain(|_, (start, _)| now_ms.saturating_sub(*start) < PING_WINDOW_MS);
+        }
+        let entry = self.windows.entry(conn_id).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(entry.0) >= PING_WINDOW_MS {
+            *entry = (now_ms, 1);
+            return true;
+        }
+        if entry.1 >= MAX_PINGS_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn remove(&mut self, conn_id: u32) {
+        self.windows.remove(&conn_id);
+    }
+}
 
 #[derive(Deserialize, Copy, Clone, Eq, PartialEq)]
 struct InitialMessage<'a> {
@@ -238,12 +290,22 @@ mod hub {
     use data_encoding::BASE64;
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
-    use super::{INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PING, is_initial_message, valid_close_code};
+    use super::{
+        DO_STORAGE_BATCH_LIMIT, INITIAL_RESPONSE, MAX_PUSH_UNREG_RETRIES, MAX_WS_INCOMING_BYTES,
+        PENDING_PUSH_UNREG_PREFIX, PING, PingRateLimiter, is_initial_message, push_unreg_retry_delay_secs,
+        push_unreg_storage_key, valid_close_code,
+    };
+    use crate::{
+        api::push::{MAX_PUSH_UNREGISTER_PER_REQUEST, unregister_push_device_with_env},
+        db::models::PushId,
+    };
 
     #[derive(Serialize, Deserialize)]
     struct SocketState {
         exp: i64,
         handshaked: bool,
+        #[serde(default)]
+        conn_id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +315,7 @@ mod hub {
     #[durable_object]
     pub struct NotificationHub {
         state: State,
+        env: worker::Env,
         /// Cached last `/broadcast-anon` payload and extended expiry in memory for single-request
         /// `anon:*` hubs so an approval arriving between the Worker's D1 check and DO `GET /hub`
         /// is never lost and inherits the extended redemption window.
@@ -260,14 +323,53 @@ mod hub {
         /// Set by `/close` when an auth request is denied or redeemed so late in-flight `GET /hub`
         /// upgrades validated before `/close` are rejected instead of accepted.
         closed: Cell<bool>,
+        /// Cached DO alarm timestamp so warm hubs avoid redundant SQLite `get_alarm`/`delete_alarm`
+        /// storage operations on every socket connect or empty `/close`.
+        alarm_known: Cell<bool>,
+        alarm_ms: Cell<Option<i64>>,
+        /// Cached knowledge of whether `PENDING_PUSH_UNREG_KEY` may exist in storage so normal
+        /// WebSocket hubs avoid extra storage reads during expiry alarms.
+        pending_push_known: Cell<bool>,
+        has_pending_push: Cell<bool>,
+        /// In-memory per-socket SignalR ping limiter to prevent rapid WS ping floods from burning
+        /// Durable Object request/duration quotas.
+        ping_limiter: RefCell<PingRateLimiter>,
+    }
+
+    impl NotificationHub {
+        async fn cached_alarm_ms(&self) -> Option<i64> {
+            if self.alarm_known.get() {
+                return self.alarm_ms.get();
+            }
+            let existing = self.state.storage().get_alarm().await.ok().flatten();
+            self.alarm_known.set(true);
+            self.alarm_ms.set(existing);
+            existing
+        }
+
+        async fn set_cached_alarm(&self, alarm_at: DateTime<Utc>, context: &str) {
+            match self.state.storage().set_alarm(alarm_at).await {
+                Ok(()) => {
+                    self.alarm_known.set(true);
+                    self.alarm_ms.set(Some(alarm_at.timestamp_millis()));
+                }
+                Err(e) => warn!("Error {context}: {e}"),
+            }
+        }
     }
 
     impl DurableObject for NotificationHub {
-        fn new(state: State, _env: worker::Env) -> Self {
+        fn new(state: State, env: worker::Env) -> Self {
             Self {
                 state,
+                env,
                 last_anon_broadcast: RefCell::new(None),
                 closed: Cell::new(false),
+                alarm_known: Cell::new(false),
+                alarm_ms: Cell::new(None),
+                pending_push_known: Cell::new(false),
+                has_pending_push: Cell::new(false),
+                ping_limiter: RefCell::new(PingRateLimiter::default()),
             }
         }
 
@@ -309,11 +411,9 @@ mod hub {
                     }
                     if let Some(alarm_at) = DateTime::from_timestamp(exp.saturating_add(1), 0) {
                         let alarm_ms = alarm_at.timestamp_millis();
-                        let existing = self.state.storage().get_alarm().await.ok().flatten();
-                        if existing.is_none_or(|a| alarm_ms < a)
-                            && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                        {
-                            warn!("Error setting hub expiry alarm: {e}");
+                        let existing = self.cached_alarm_ms().await;
+                        if existing.is_none_or(|a| alarm_ms < a) {
+                            self.set_cached_alarm(alarm_at, "setting hub expiry alarm").await;
                         }
                     }
                     let pending_message = req
@@ -322,11 +422,13 @@ mod hub {
                         .and_then(|v| BASE64.decode(v.as_bytes()).ok())
                         .or_else(|| cached_anon.map(|(payload, _)| payload));
 
+                    let conn_id = u32::from_le_bytes(crate::crypto::get_random_bytes::<4>()).max(1);
                     let pair = WebSocketPair::new()?;
                     self.state.accept_web_socket(&pair.server);
                     if let Err(e) = pair.server.serialize_attachment(SocketState {
                         exp,
                         handshaked: false,
+                        conn_id,
                         device_id,
                         pending_message,
                     }) {
@@ -431,11 +533,9 @@ mod hub {
                     if let Some(next_exp) = earliest_active_exp
                         && let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0)
                     {
-                        let existing = self.state.storage().get_alarm().await.ok().flatten();
-                        if existing.is_none_or(|a| alarm_at.timestamp_millis() > a)
-                            && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                        {
-                            warn!("Error updating anonymous hub expiry alarm: {e}");
+                        let existing = self.cached_alarm_ms().await;
+                        if existing.is_none_or(|a| alarm_at.timestamp_millis() > a) {
+                            self.set_cached_alarm(alarm_at, "updating anonymous hub expiry alarm").await;
                         }
                     }
                     worker::Response::empty()
@@ -443,10 +543,61 @@ mod hub {
                 (Method::Post, "/close") => {
                     self.closed.set(true);
                     *self.last_anon_broadcast.borrow_mut() = None;
-                    for ws in self.state.get_websockets() {
+                    let sockets = self.state.get_websockets();
+                    let had_sockets = !sockets.is_empty();
+                    for ws in sockets {
                         ws.close(Some(1000), Some("Auth request closed")).ok();
                     }
-                    self.state.storage().delete_alarm().await.ok();
+                    // Delete any persisted alarm (including on a cold hub whose in-memory alarm
+                    // cache was reset after hibernation), while skipping the storage write when we
+                    // confirm no alarm exists.
+                    let has_alarm = had_sockets || self.cached_alarm_ms().await.is_some();
+                    if has_alarm {
+                        if self.state.storage().delete_alarm().await.is_ok() {
+                            self.alarm_known.set(true);
+                            self.alarm_ms.set(None);
+                        }
+                    } else {
+                        self.alarm_known.set(true);
+                        self.alarm_ms.set(None);
+                    }
+                    worker::Response::empty()
+                }
+                (Method::Post, "/queue-push-unregister") => {
+                    let body = req.bytes().await?;
+                    let Ok(incoming) = serde_json::from_slice::<Vec<String>>(&body) else {
+                        return worker::Response::error("Invalid push unregister payload", 400);
+                    };
+                    let mut unique_keys: Vec<String> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for id in incoming {
+                        if let Some(key) = push_unreg_storage_key(&id)
+                            && seen.insert(key.clone())
+                        {
+                            unique_keys.push(key);
+                        }
+                    }
+                    if unique_keys.is_empty() {
+                        return worker::Response::empty();
+                    }
+                    // Store each pending push ID under its own key (`push_unreg:<id>`) in bounded
+                    // 128-key transactions so concurrent queue requests and alarm drains never
+                    // overwrite each other and there is no single-key value size cap.
+                    for chunk in unique_keys.chunks(DO_STORAGE_BATCH_LIMIT) {
+                        let batch: std::collections::BTreeMap<&str, u32> =
+                            chunk.iter().map(|k| (k.as_str(), 0u32)).collect();
+                        if let Err(e) = self.state.storage().put_multiple(batch).await {
+                            error!("Error persisting overflow push unregistrations: {e}");
+                            return worker::Response::error("Failed to queue push unregistrations", 500);
+                        }
+                    }
+                    self.pending_push_known.set(true);
+                    self.has_pending_push.set(true);
+                    let next_tick = Utc::now() + chrono::TimeDelta::seconds(1);
+                    let existing_alarm = self.cached_alarm_ms().await;
+                    if existing_alarm.is_none_or(|a| next_tick.timestamp_millis() < a) {
+                        self.set_cached_alarm(next_tick, "scheduling push unregistration alarm").await;
+                    }
                     worker::Response::empty()
                 }
                 _ => worker::Response::error("Not Found", 404),
@@ -454,9 +605,13 @@ mod hub {
         }
 
         async fn alarm(&self) -> worker::Result<worker::Response> {
+            self.alarm_known.set(true);
+            self.alarm_ms.set(None);
             let now = Utc::now().timestamp();
             let mut earliest_active_exp: Option<i64> = None;
-            for ws in self.state.get_websockets() {
+            let sockets = self.state.get_websockets();
+            let has_sockets = !sockets.is_empty();
+            for ws in sockets {
                 if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
                     && now <= state.exp
                 {
@@ -465,14 +620,106 @@ mod hub {
                     ws.close(Some(1000), Some("Token expired")).ok();
                 }
             }
-            if let Some(next_exp) = earliest_active_exp {
-                if let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0)
-                    && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                {
-                    warn!("Error rescheduling anonymous hub expiry alarm: {e}");
-                }
-            } else {
+            if earliest_active_exp.is_none() {
                 *self.last_anon_broadcast.borrow_mut() = None;
+            }
+
+            let mut push_reschedule_at: Option<DateTime<Utc>> = None;
+            if !has_sockets && (!self.pending_push_known.get() || self.has_pending_push.get()) {
+                let opts = worker::ListOptions::new()
+                    .prefix(PENDING_PUSH_UNREG_PREFIX)
+                    .limit(MAX_PUSH_UNREGISTER_PER_REQUEST + 1);
+                match self.state.storage().list_with_options(opts).await {
+                    Ok(map) => {
+                        let mut entries: Vec<(String, u32)> = Vec::new();
+                        for pair in map.entries().into_iter().flatten() {
+                            let arr = js_sys::Array::from(&pair);
+                            if let Some(key) = arr.get(0).as_string() {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "Attempt counter is a small non-negative integer"
+                                )]
+                                let attempts = arr.get(1).as_f64().map_or(0, |v| v.max(0.0) as u32);
+                                entries.push((key, attempts));
+                            }
+                        }
+                        if entries.is_empty() {
+                            self.pending_push_known.set(true);
+                            self.has_pending_push.set(false);
+                        } else {
+                            let has_more = entries.len() > MAX_PUSH_UNREGISTER_PER_REQUEST;
+                            entries.truncate(MAX_PUSH_UNREGISTER_PER_REQUEST);
+                            let mut to_delete: Vec<String> = Vec::new();
+                            let mut to_retry: std::collections::BTreeMap<String, u32> =
+                                std::collections::BTreeMap::new();
+                            let mut min_retry_attempts: Option<u32> = None;
+
+                            for (key, attempts) in entries {
+                                let Some(raw_id) = key.strip_prefix(PENDING_PUSH_UNREG_PREFIX) else {
+                                    to_delete.push(key);
+                                    continue;
+                                };
+                                match unregister_push_device_with_env(&self.env, &PushId::from(raw_id.to_owned())).await
+                                {
+                                    Ok(()) => to_delete.push(key),
+                                    Err(e) => {
+                                        let next_attempts = attempts.saturating_add(1);
+                                        if next_attempts >= MAX_PUSH_UNREG_RETRIES {
+                                            error!(
+                                                "Dropping push unregistration after {MAX_PUSH_UNREG_RETRIES} failed attempts: {e:?}"
+                                            );
+                                            to_delete.push(key);
+                                        } else {
+                                            warn!("Retrying failed push unregistration later: {e:?}");
+                                            min_retry_attempts = Some(
+                                                min_retry_attempts.map_or(next_attempts, |m| m.min(next_attempts)),
+                                            );
+                                            to_retry.insert(key, next_attempts);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !to_delete.is_empty()
+                                && let Err(e) = self.state.storage().delete_multiple(to_delete).await
+                            {
+                                error!("Error deleting completed push unregistrations: {e}");
+                            }
+                            if !to_retry.is_empty()
+                                && let Err(e) = self.state.storage().put_multiple(&to_retry).await
+                            {
+                                error!("Error persisting retry state for push unregistrations: {e}");
+                            }
+
+                            self.pending_push_known.set(true);
+                            if has_more {
+                                self.has_pending_push.set(true);
+                                push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(1));
+                            } else if let Some(min_attempts) = min_retry_attempts {
+                                self.has_pending_push.set(true);
+                                push_reschedule_at = Some(
+                                    Utc::now() + chrono::TimeDelta::seconds(push_unreg_retry_delay_secs(min_attempts)),
+                                );
+                            } else {
+                                self.has_pending_push.set(false);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("Error listing queued push unregistrations in alarm: {e}");
+                        push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(5));
+                    }
+                }
+            }
+
+            let ws_alarm_at = earliest_active_exp.and_then(|exp| DateTime::from_timestamp(exp.saturating_add(1), 0));
+            let next_alarm = match (ws_alarm_at, push_reschedule_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(alarm_at) = next_alarm {
+                self.set_cached_alarm(alarm_at, "rescheduling hub alarm").await;
             }
             worker::Response::empty()
         }
@@ -525,8 +772,24 @@ mod hub {
                         ws.close(Some(1002), Some("Unexpected message")).ok();
                         return Ok(());
                     }
+                    // Upgrade pre-deploy hibernated attachments that lack a `conn_id` once so
+                    // legacy sockets never share a single rate-limit bucket (`0`).
+                    if state.conn_id == 0 {
+                        state.conn_id = u32::from_le_bytes(crate::crypto::get_random_bytes::<4>()).max(1);
+                        if let Err(e) = ws.serialize_attachment(&state) {
+                            warn!("Error upgrading legacy WS state, closing socket: {e}");
+                            ws.close(None, None::<&str>).ok();
+                            return Ok(());
+                        }
+                    }
+                    if !self.ping_limiter.borrow_mut().check_and_record(state.conn_id, Utc::now().timestamp_millis()) {
+                        self.ping_limiter.borrow_mut().remove(state.conn_id);
+                        ws.close(Some(1008), Some("Ping rate limit exceeded")).ok();
+                        return Ok(());
+                    }
                     if let Err(e) = ws.send_with_bytes(PING) {
                         warn!("Error sending WS ping response: {e}");
+                        self.ping_limiter.borrow_mut().remove(state.conn_id);
                         ws.close(None, None::<&str>).ok();
                     }
                 }
@@ -541,6 +804,9 @@ mod hub {
             reason: String,
             _was_clean: bool,
         ) -> worker::Result<()> {
+            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>() {
+                self.ping_limiter.borrow_mut().remove(state.conn_id);
+            }
             match valid_close_code(code) {
                 Some(c) => ws.close(Some(c), Some(reason.as_str())),
                 None => ws.close(None, None::<&str>),
@@ -551,6 +817,9 @@ mod hub {
 
         async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
             warn!("WS error: {error}");
+            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>() {
+                self.ping_limiter.borrow_mut().remove(state.conn_id);
+            }
             ws.close(None, None::<&str>).ok();
             Ok(())
         }
@@ -1170,5 +1439,39 @@ mod tests {
         assert_eq!(payload[0], (Value::from("Id"), Value::from("req-1")));
         assert_eq!(payload[1], (Value::from("UserId"), Value::from("user-1")));
         assert_eq!(msg[2], (Value::from("UserId"), Value::from("user-1")));
+    }
+
+    #[test]
+    fn ping_rate_limiter_allows_normal_keepalives_and_blocks_floods() {
+        let mut limiter = PingRateLimiter::default();
+        // Normal Bitwarden 15s keepalive interval passes indefinitely
+        for step in 0..20 {
+            assert!(limiter.check_and_record(1, step * 15_000));
+        }
+
+        // Burst up to MAX_PINGS_PER_WINDOW is allowed, next immediate ping is rejected
+        let base = 1_000_000;
+        for _ in 0..MAX_PINGS_PER_WINDOW {
+            assert!(limiter.check_and_record(2, base));
+        }
+        assert!(!limiter.check_and_record(2, base + 100));
+
+        // Window resets after PING_WINDOW_MS
+        assert!(limiter.check_and_record(2, base + PING_WINDOW_MS));
+
+        // Explicit removal clears connection state
+        limiter.remove(2);
+        assert!(limiter.check_and_record(2, base + PING_WINDOW_MS));
+    }
+
+    #[test]
+    fn push_unreg_key_and_backoff_helpers() {
+        assert_eq!(push_unreg_storage_key(""), None);
+        assert_eq!(push_unreg_storage_key("abc-123").as_deref(), Some("push_unreg:abc-123"));
+        assert_eq!(push_unreg_retry_delay_secs(1), 5);
+        assert_eq!(push_unreg_retry_delay_secs(2), 10);
+        assert_eq!(push_unreg_retry_delay_secs(3), 20);
+        assert_eq!(push_unreg_retry_delay_secs(4), 40);
+        assert_eq!(push_unreg_retry_delay_secs(10), 80);
     }
 }

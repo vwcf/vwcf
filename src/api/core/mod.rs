@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, Json, JsonResult, Notify, UpdateType, admin::FAKE_ADMIN_UUID},
+    api::{EmptyResult, Json, JsonResult, Notify, RateLimitedClientIp, UpdateType, admin::FAKE_ADMIN_UUID},
     auth::{Headers, decode_invite},
     db::{DbConn, models::User},
     util::{FeatureFlagFilter, parse_experimental_client_feature_flags},
@@ -186,6 +186,7 @@ struct OrgPolicyTokenQuery {
 /// invitation emails (`FAKE_ADMIN_UUID`). Real organizations are not ported yet.
 #[worker::send]
 async fn get_org_policies_token(
+    _ip: RateLimitedClientIp,
     Path(org_id): Path<String>,
     Query(query): Query<OrgPolicyTokenQuery>,
     conn: DbConn,
