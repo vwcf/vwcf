@@ -727,6 +727,7 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(w.metadata.migrations.new_tag, 'v1');
     assert.deepEqual(w.metadata.migrations.steps[0].new_sqlite_classes, ['NotificationHub']);
     assert.equal(w.metadata.assets.config._headers, '/*\n  X-Content-Type-Options: nosniff\n');
+    assert.deepEqual(w.metadata.observability, { enabled: false }, 'observability must default to disabled');
     assert.equal(w.subdomainEnabled, true);
     assert.deepEqual(w.schedules, [{ cron: '0 * * * *' }]);
 
@@ -738,11 +739,13 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     const sig = sign('sha256', Buffer.from('vwcf-jwt'), privKey);
     assert.equal(verify('sha256', Buffer.from('vwcf-jwt'), createPublicKey(privKey), sig), true);
 
-    // 2. Update deploy (idempotent: 0 re-migrations, 0 asset uploads, no DO migration resent, RSA_KEY preserved)
+    // 2. Update deploy (idempotent: 0 re-migrations, 0 asset uploads, no DO migration resent, RSA_KEY preserved;
+    //    also verify ENABLE_OBSERVABILITY=true opts in)
     const prevSqlCount = db.sqlLog.length;
-    r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], env);
+    r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], { ...env, ENABLE_OBSERVABILITY: 'true' });
     assert.equal(r.status, 0, `${label} update failed:\n${r.stdout}\n${r.stderr}`);
     assert.equal(mock.state.workers.get('vwcf').metadata.migrations, undefined, 'Should omit DO migrations after v1');
+    assert.deepEqual(mock.state.workers.get('vwcf').metadata.observability, { enabled: true }, 'ENABLE_OBSERVABILITY=true must enable observability');
     assert.equal(mock.state.workers.get('vwcf').secrets.get('RSA_KEY'), rsaPem, 'RSA_KEY must be kept on update');
     // Only CREATE TABLE IF NOT EXISTS + SELECT name ran (2 queries), no INSERTs
     assert.equal(db.sqlLog.length, prevSqlCount + 2);
@@ -779,11 +782,12 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(r.status, 0, `${label} bindings email enable failed:\n${r.stdout}\n${r.stderr}`);
     assert.ok(mock.state.workers.get('vwcf').bindings.some((b) => b.type === 'send_email' && b.name === 'EMAIL'));
 
-    // Update without --r2/--email flags must preserve existing R2 & Email bindings
+    // Update without --r2/--email flags must preserve existing R2 & Email bindings (and default observability back to false)
     r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], env);
     assert.equal(r.status, 0, `${label} update after bindings failed:\n${r.stdout}\n${r.stderr}`);
     assert.ok(mock.state.workers.get('vwcf').bindings.some((b) => b.type === 'r2_bucket' && b.bucket_name === 'my-vwcf-r2'));
     assert.ok(mock.state.workers.get('vwcf').bindings.some((b) => b.type === 'send_email' && b.name === 'EMAIL'));
+    assert.deepEqual(mock.state.workers.get('vwcf').metadata.observability, { enabled: false });
 
     r = await runCli(['bindings', 'r2', 'disable'], env);
     assert.equal(r.status, 0);
