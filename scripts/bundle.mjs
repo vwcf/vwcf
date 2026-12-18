@@ -56,7 +56,7 @@ function buildWorker() {
   try {
     run('worker-build', ['--version'], { stdio: 'ignore' });
   } catch {
-    run('cargo', ['install', '-q', 'worker-build@^0.9'], { cwd: ROOT, stdio: 'inherit' });
+    run('cargo', ['install', '-q', '--locked', 'worker-build@=0.9.0'], { cwd: ROOT, stdio: 'inherit' });
   }
   run('worker-build', ['--release'], { cwd: ROOT, stdio: 'inherit' });
 }

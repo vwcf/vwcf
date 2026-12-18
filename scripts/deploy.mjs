@@ -33,11 +33,16 @@ const WORKER_SECRET_ENV_NAMES = [
 ];
 const RESERVED_WORKER_VARS = new Set(['WORKER_NAME', ...WORKER_SECRET_ENV_NAMES]);
 
-// Keep Worker secret env vars isolated to setup.mjs; strip them from web-vault and wrangler deploy.
+// Keep Worker secret env vars isolated to setup.mjs; strip them (and GITHUB_VARS_JSON)
+// from web-vault, cargo/worker-build, and wrangler deploy.
 const baseEnv = { ...process.env };
-for (const secretEnv of ['ADMIN_TOKEN', ...WORKER_SECRET_ENV_NAMES]) {
+for (const secretEnv of ['ADMIN_TOKEN', 'GITHUB_VARS_JSON', ...WORKER_SECRET_ENV_NAMES]) {
   delete baseEnv[secretEnv];
 }
+// Build steps (web-vault and Rust/worker-build) must not receive Cloudflare credentials.
+const buildEnv = { ...baseEnv };
+delete buildEnv.CLOUDFLARE_API_TOKEN;
+delete buildEnv.CLOUDFLARE_ACCOUNT_ID;
 
 function envTrim(name) {
   return (process.env[name] ?? '').trim();
@@ -57,13 +62,20 @@ function normalizeHostname(raw) {
   return value.replace(/\/.*$/, '').toLowerCase();
 }
 
+function buildWorker() {
+  try {
+    run('worker-build', ['--version'], { stdio: 'ignore', env: buildEnv });
+  } catch {
+    run('cargo', ['install', '-q', '--locked', 'worker-build@=0.9.0'], { cwd: ROOT, stdio: 'inherit', env: buildEnv });
+  }
+  run('worker-build', ['--release'], { cwd: ROOT, stdio: 'inherit', env: buildEnv });
+}
+
 function buildDeployConfig(workerVars) {
   const config = readWranglerConfig();
   delete config.$schema;
-
-  if (prebuilt) {
-    delete config.build;
-  }
+  // Build runs before wrangler deploy without Cloudflare credentials in env (or --prebuilt is used).
+  delete config.build;
 
   const baseName = config.name || 'vwcf';
   const workerName = envTrim('WORKER_NAME') || baseName;
@@ -94,6 +106,9 @@ function buildDeployConfig(workerVars) {
     config.routes ??= [];
     if (!config.routes.some((r) => typeof r === 'object' && r.pattern === customDomain && r.custom_domain)) {
       config.routes.push({ pattern: customDomain, custom_domain: true });
+    }
+    if (!customDomain.endsWith('.workers.dev') && customDomain !== 'workers.dev') {
+      config.workers_dev = false;
     }
   }
 
@@ -219,7 +234,7 @@ function writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVar
     `| Email binding | ${hasEmail ? 'Enabled (`EMAIL`)' : 'Disabled'} |`,
     ...(varNames.length > 0 ? [`| Synced \`WORKER_*\` vars | ${varNames.map((n) => `\`${n}\``).join(', ')} |`] : []),
     ...(vaultUrl ? [`| Vault URL | ${vaultUrl} |`] : []),
-    ...(customDomain && workersDevUrl ? [`| workers.dev URL | ${workersDevUrl} |`] : []),
+    ...(config.workers_dev !== false && customDomain && workersDevUrl ? [`| workers.dev URL | ${workersDevUrl} |`] : []),
     ...(!signupsDisabled
       ? [
           '',
@@ -256,8 +271,9 @@ if (Object.keys(workerVars).length > 0) {
 if (!prebuilt) {
   run(process.execPath, [join(ROOT, 'scripts', 'web-vault.mjs')], {
     stdio: 'inherit',
-    env: { ...baseEnv, ...workerVars },
+    env: { ...buildEnv, ...workerVars },
   });
+  buildWorker();
 } else {
   for (const required of [join(ROOT, 'build', 'index.js'), join(ROOT, 'build', 'index_bg.wasm'), join(ROOT, 'web-vault', 'index.html')]) {
     if (!existsSync(required)) throw new Error(`Prebuilt artifact missing: ${required}`);
@@ -277,7 +293,7 @@ if (Array.isArray(config.r2_buckets)) {
   }
 }
 
-writeFileSync(deployConfigPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+writeFileSync(deployConfigPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 try {
   const migrate = () =>
     wrangler(['d1', 'migrations', 'apply', 'DB', '--remote', '--config', deployConfigPath], {

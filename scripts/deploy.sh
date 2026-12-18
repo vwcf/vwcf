@@ -80,6 +80,17 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "Required command '$1' was not found. Please install it and retry."
 }
 
+_NL='
+'
+_CR="$(printf '\r')"
+_TAB="$(printf '\t')"
+
+validate_no_newlines() {
+  case "$1" in
+    *"$_NL"*|*"$_CR"*) die "Invalid $2: must not contain newline characters." ;;
+  esac
+}
+
 validate_worker_name() {
   case "$1" in
     ""|*[!a-z0-9_-]*|_*|-*) die "Invalid Worker name '$1'. Use 1-63 lowercase letters, digits, hyphens, or underscores." ;;
@@ -92,6 +103,137 @@ validate_account_id() {
     ""|*[!a-zA-Z0-9_-]*) die "Invalid Cloudflare Account ID '$1'." ;;
   esac
   [ "${#1}" -le 64 ] || die "Invalid Cloudflare Account ID '$1'."
+}
+
+validate_version() {
+  _v="$1"
+  [ -n "$_v" ] || return 0
+  case "$_v" in
+    latest|LATEST) return 0 ;;
+    *..*|*[!0-9A-Za-z._-]*) die "Invalid release version '$_v'." ;;
+  esac
+  [ "${#_v}" -le 64 ] || die "Invalid release version '$_v'."
+}
+
+validate_release_asset_name() {
+  _n="$1"
+  case "$_n" in
+    vwcf-v*.tar.gz|vwcf-v*.tar.gz.sha256) ;;
+    *) die "Invalid release asset filename '$_n'." ;;
+  esac
+  case "$_n" in
+    *..*|*/*|*\\*|*[!0-9A-Za-z._-]*) die "Invalid release asset filename '$_n'." ;;
+  esac
+}
+
+validate_download_url() {
+  _u="$1"
+  validate_no_newlines "$_u" "URL"
+  case "$_u" in
+    https://*|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*) return 0 ;;
+    *) die "Refusing insecure URL (HTTPS required): $_u" ;;
+  esac
+}
+
+validate_migration_name() {
+  case "$1" in
+    *.sql) ;;
+    *) die "Invalid migration filename '$1'." ;;
+  esac
+  case "$1" in
+    *..*|*/*|*\\*|*[!0-9A-Za-z._-]*) die "Invalid migration filename '$1'." ;;
+  esac
+}
+
+validate_asset_hash() {
+  case "$1" in
+    ""|*[!0-9a-f]*) die "Invalid asset hash '$1'." ;;
+  esac
+  [ "${#1}" -eq 32 ] || die "Invalid asset hash '$1'."
+}
+
+validate_asset_relpath() {
+  _rp="$1"
+  [ -n "$_rp" ] || die "Empty asset path in bundle metadata."
+  validate_no_newlines "$_rp" "asset path"
+  case "$_rp" in
+    /*|*\\*|?:*|*\"*) die "Invalid asset path '$_rp' in bundle metadata." ;;
+  esac
+  case "/$_rp/" in
+    */../*) die "Invalid asset path traversal '$_rp' in bundle metadata." ;;
+  esac
+}
+
+validate_asset_ctype() {
+  validate_no_newlines "$1" "asset Content-Type"
+  case "$1" in
+    *\"*) die "Invalid asset Content-Type '$1'." ;;
+  esac
+}
+
+validate_var_entry() {
+  _vk="$1"
+  _vv="$2"
+  validate_no_newlines "$_vk" "variable name"
+  validate_no_newlines "$_vv" "variable value"
+  case "$_vk" in
+    ""|*"$_TAB"*) die "Invalid variable name '$_vk'." ;;
+  esac
+}
+
+validate_tar_archive() {
+  _arc="$1"
+  _tv="$WORK_TMP/tar_tv.txt"
+  _tz="$WORK_TMP/tar_tz.txt"
+  tar -tvzf - < "$_arc" > "$_tv" || die "Failed to inspect bundle archive '$_arc'."
+  tar -tzf - < "$_arc" > "$_tz" || die "Failed to list bundle archive '$_arc'."
+  while IFS= read -r _line; do
+    [ -n "$_line" ] || continue
+    case "$_line" in
+      -*|d*) ;;
+      *) die "Refusing bundle archive with unsupported entry type: $_line" ;;
+    esac
+  done < "$_tv"
+  while IFS= read -r _entry; do
+    _entry="${_entry%$_CR}"
+    [ -n "$_entry" ] || continue
+    case "$_entry" in
+      /*|*\\*|?:*) die "Refusing bundle archive with unsafe path: $_entry" ;;
+    esac
+    _clean="${_entry#./}"
+    case "/$_clean/" in
+      */../*) die "Refusing bundle archive with path traversal entry: $_entry" ;;
+    esac
+    case "$_clean" in
+      vwcf|vwcf/*) ;;
+      *) die "Refusing bundle archive entry outside vwcf/: $_entry" ;;
+    esac
+  done < "$_tz"
+}
+
+is_workers_dev_host() {
+  _ih="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
+  case "$_ih" in
+    workers.dev|*.workers.dev) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+has_non_workers_dev_domain() {
+  _hdoms="$1"
+  [ -n "$_hdoms" ] || return 1
+  ensure_tmp
+  _hfound=0
+  _htmp="$WORK_TMP/check_domains.tsv"
+  printf '%s\n' "$_hdoms" > "$_htmp"
+  while IFS="$_TAB" read -r _hid _hhost; do
+    [ -n "$_hhost" ] || continue
+    if ! is_workers_dev_host "$_hhost"; then
+      _hfound=1
+      break
+    fi
+  done < "$_htmp"
+  [ "$_hfound" -eq 1 ]
 }
 
 read_tty() {
@@ -963,6 +1105,16 @@ save_config() {
   if [ "$_include_token" -eq 0 ] && [ -f "$CONFIG_FILE" ]; then
     _existing_token="$(awk -F= '$1=="CF_TOKEN"{sub(/^CF_TOKEN=/,""); print; exit}' "$CONFIG_FILE" 2>/dev/null || true)"
   fi
+  validate_no_newlines "$CF_ACCOUNT_ID" "CF_ACCOUNT_ID"
+  validate_no_newlines "$CF_ACCOUNT_NAME" "CF_ACCOUNT_NAME"
+  validate_no_newlines "$WORKER_NAME" "WORKER_NAME"
+  validate_no_newlines "$D1_NAME" "D1_NAME"
+  validate_no_newlines "$CF_TOKEN" "CF_TOKEN"
+  validate_no_newlines "$_existing_token" "saved CF_TOKEN"
+  _saving_token=0
+  if { [ "$_include_token" -eq 1 ] && [ -n "$CF_TOKEN" ]; } || [ -n "$_existing_token" ]; then
+    _saving_token=1
+  fi
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR" 2>/dev/null || true
   (
@@ -979,7 +1131,17 @@ save_config() {
       fi
     } > "$CONFIG_FILE"
   )
-  chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+  if ! chmod 600 "$CONFIG_FILE" 2>/dev/null; then
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*) ;;
+      *)
+        if [ "$_saving_token" -eq 1 ]; then
+          rm -f "$CONFIG_FILE"
+          die "Failed to set chmod 600 on $CONFIG_FILE; refusing to store API token."
+        fi
+        ;;
+    esac
+  fi
 }
 
 clear_saved_config() {
@@ -998,6 +1160,7 @@ ensure_tmp() {
 write_auth_cfg() {
   _tok="$1"
   _out="$2"
+  validate_no_newlines "$_tok" "API token"
   _esc="$(printf '%s' "$_tok" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
   (
     umask 077
@@ -1008,9 +1171,9 @@ write_auth_cfg() {
 
 curl_path() {
   if command -v cygpath >/dev/null 2>&1; then
-    cygpath -m "$1"
+    cygpath -m "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
   else
-    printf '%s' "$1"
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
   fi
 }
 
@@ -1029,18 +1192,36 @@ cf_api() {
   : > "$_resp_file"
   write_auth_cfg "$_bearer" "$_auth_cfg"
   _url="$CF_API_BASE$_path"
+  validate_download_url "$_url"
 
-  if [ -n "$_body_file" ]; then
-    _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-      -K "$_auth_cfg" \
-      -H "Content-Type: application/json" \
-      --data-binary "@$_body_file" \
-      "$_url" || printf '000')"
-  else
-    _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-      -K "$_auth_cfg" \
-      "$_url" || printf '000')"
-  fi
+  case "$_url" in
+    https://*)
+      if [ -n "$_body_file" ]; then
+        _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+          -K "$_auth_cfg" \
+          -H "Content-Type: application/json" \
+          --data-binary "@$_body_file" \
+          "$_url" || printf '000')"
+      else
+        _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+          -K "$_auth_cfg" \
+          "$_url" || printf '000')"
+      fi
+      ;;
+    *)
+      if [ -n "$_body_file" ]; then
+        _code="$(curl -g -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+          -K "$_auth_cfg" \
+          -H "Content-Type: application/json" \
+          --data-binary "@$_body_file" \
+          "$_url" || printf '000')"
+      else
+        _code="$(curl -g -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+          -K "$_auth_cfg" \
+          "$_url" || printf '000')"
+      fi
+      ;;
+  esac
 
   if [ "$_allow_404" -eq 1 ] && [ "$_code" -eq 404 ]; then
     return 2
@@ -1071,11 +1252,22 @@ cf_api_curl_cfg() {
   : > "$_resp_file"
   write_auth_cfg "$_bearer" "$_auth_cfg"
   _url="$CF_API_BASE$_path"
+  validate_download_url "$_url"
 
-  _code="$(curl -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
-    -K "$_auth_cfg" \
-    -K "$_cfg" \
-    "$_url" || printf '000')"
+  case "$_url" in
+    https://*)
+      _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+        -K "$_auth_cfg" \
+        -K "$_cfg" \
+        "$_url" || printf '000')"
+      ;;
+    *)
+      _code="$(curl -g -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+        -K "$_auth_cfg" \
+        -K "$_cfg" \
+        "$_url" || printf '000')"
+      ;;
+  esac
 
   if [ "$_code" -lt 200 ] || [ "$_code" -ge 300 ]; then
     _err_msg="$(json_op cf_unwrap < "$_resp_file" 2>&1 >/dev/null || cat "$_resp_file")"
@@ -1133,7 +1325,12 @@ ensure_auth() {
   _vauth="$WORK_TMP/verify_auth.cfg"
   : > "$_vresp"
   write_auth_cfg "$CF_TOKEN" "$_vauth"
-  _vcode="$(curl -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$CF_API_BASE/user/tokens/verify" 2>/dev/null)" || _vcode="000"
+  _vurl="$CF_API_BASE/user/tokens/verify"
+  validate_download_url "$_vurl"
+  case "$_vurl" in
+    https://*) _vcode="$(curl -g --proto =https --tlsv1.2 -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$_vurl" 2>/dev/null)" || _vcode="000" ;;
+    *)         _vcode="$(curl -g -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$_vurl" 2>/dev/null)" || _vcode="000" ;;
+  esac
   [ -n "$_vcode" ] || _vcode="000"
   if [ "$_vcode" -ge 200 ] && [ "$_vcode" -lt 300 ]; then
     _vres="$(json_op cf_unwrap < "$_vresp")" || die "Cloudflare API token verification failed."
@@ -1294,8 +1491,12 @@ set_worker_secret() {
   _body="$WORK_TMP/secret_put.json"
   _nj="$(printf '%s' "$_sname" | json_op json_str)"
   _vj="$(printf '%s' "$_sval" | json_op json_str)"
-  printf '{"name":%s,"text":%s,"type":"secret_text"}' "$_nj" "$_vj" > "$_body"
+  (
+    umask 077
+    printf '{"name":%s,"text":%s,"type":"secret_text"}' "$_nj" "$_vj" > "$_body"
+  )
   cf_api PUT "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" "$_body" >/dev/null
+  rm -f "$_body"
 }
 
 remove_worker_secret() {
@@ -1307,6 +1508,35 @@ get_account_subdomain() {
   if _res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/subdomain" "" 1)"; then
     printf '%s' "$_res" | json_op parse_subdomain
   fi
+}
+
+set_worker_subdomain_enabled() {
+  _want="$1"
+  _force_set="${2:-0}"
+  _sub_enabled="0"
+  if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
+    _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
+  fi
+  if [ "$_want" = "true" ]; then
+    if [ "$_force_set" -eq 1 ] || [ "$_sub_enabled" != "1" ]; then
+      _sub_body="$WORK_TMP/subdomain.json"
+      printf '{"enabled":true}' > "$_sub_body"
+      if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
+        warn "Could not enable workers.dev subdomain for '$WORKER_NAME': $(cat "$WORK_TMP/sub.err")"
+        return 1
+      fi
+    fi
+  else
+    if [ "$_force_set" -eq 1 ] || [ "$_sub_enabled" = "1" ]; then
+      _sub_body="$WORK_TMP/subdomain.json"
+      printf '{"enabled":false}' > "$_sub_body"
+      if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
+        warn "Could not disable workers.dev subdomain for '$WORKER_NAME': $(cat "$WORK_TMP/sub.err")"
+        return 1
+      fi
+    fi
+  fi
+  return 0
 }
 
 # --- Bundle Download & Verification ---
@@ -1324,6 +1554,7 @@ resolve_release_bundle() {
   fi
 
   if [ -n "$_req_ver" ] && [ "$_req_ver" != "latest" ] && [ "$_req_ver" != "LATEST" ]; then
+    validate_version "$_req_ver"
     case "$_req_ver" in
       v*) _tag="$_req_ver" ;;
       *)  _tag="v$_req_ver" ;;
@@ -1333,9 +1564,13 @@ resolve_release_bundle() {
     _rel_url="$GH_API_BASE/repos/$VWCF_REPO/releases/latest"
   fi
 
+  validate_download_url "$_rel_url"
   info "Checking GitHub release ($_rel_url)..." >&2
   _rel_json="$_dest_dir/release.json"
-  _code="$(curl -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")"
+  case "$_rel_url" in
+    https://*) _code="$(curl -g --proto =https --tlsv1.2 -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")" ;;
+    *)         _code="$(curl -g -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")" ;;
+  esac
   if [ "$_code" -lt 200 ] || [ "$_code" -ge 300 ]; then
     die "Could not fetch release info from GitHub (HTTP $_code). Has a release been published on $VWCF_REPO yet?"
   fi
@@ -1348,14 +1583,24 @@ resolve_release_bundle() {
   _sha_url="$(printf '%s' "$_parsed" | cut -f5)"
 
   [ -n "$_arc_url" ] || die "Release $_tag_name does not contain a prebuilt vwcf bundle (.tar.gz)."
+  validate_release_asset_name "$_arc_name"
+  validate_download_url "$_arc_url"
 
   _arc_path="$_dest_dir/$_arc_name"
   info "Downloading $_arc_name ($_tag_name)..." >&2
-  curl -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path"
+  case "$_arc_url" in
+    https://*) curl -g --proto =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path" ;;
+    *)         curl -g -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path" ;;
+  esac
 
   [ -n "$_sha_url" ] || die "Release $_tag_name is missing its .sha256 checksum asset; refusing to deploy an unverified archive."
+  validate_release_asset_name "$_sha_name"
+  validate_download_url "$_sha_url"
   _sha_path="$_dest_dir/$_sha_name"
-  curl -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path"
+  case "$_sha_url" in
+    https://*) curl -g --proto =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path" ;;
+    *)         curl -g -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path" ;;
+  esac
   _expected="$(awk '{print tolower($1); exit}' "$_sha_path")"
   _actual="$(sha256_file "$_arc_path")"
   [ "$_actual" = "$_expected" ] || die "SHA-256 verification failed for $_arc_name! Expected $_expected, got $_actual."
@@ -1376,8 +1621,10 @@ apply_d1_migrations() {
   _pending_file="$WORK_TMP/pending_migs.txt"
   : > "$_pending_file"
   while IFS= read -r _mname; do
+    _mname="${_mname%$_CR}"
     [ -n "$_mname" ] || continue
-    if ! grep -Fxq "$_mname" "$_applied_file" 2>/dev/null; then
+    validate_migration_name "$_mname"
+    if ! grep -Fxq -- "$_mname" "$_applied_file" 2>/dev/null; then
       printf '%s\n' "$_mname" >> "$_pending_file"
     fi
   done < "$_bdir/migrations-list.txt"
@@ -1448,24 +1695,42 @@ upload_static_assets() {
     while IFS= read -r _bline; do
       [ -n "$_bline" ] || continue
       _hashes="$(printf '%s' "$_bline" | cut -f2- | tr '\t' '\n')"
+      set -f
       for _h in $_hashes; do
+        set +f
+        validate_asset_hash "$_h"
         _meta="$(lookup_asset_meta "$_h" "$_bdir/assets-meta.tsv")"
         [ -n "$_meta" ] || die "Asset hash $_h missing from bundle metadata."
         _rel="$(printf '%s' "$_meta" | cut -f1)"
         _ctype="$(printf '%s' "$_meta" | cut -f2)"
+        validate_asset_relpath "$_rel"
+        validate_asset_ctype "$_ctype"
         _abs="$_bdir/web-vault/$_rel"
 
         _attempt=1
         _asset_auth_cfg="$WORK_TMP/asset_auth.cfg"
         write_auth_cfg "$_upload_jwt" "$_asset_auth_cfg"
+        _up_url="$CF_API_BASE/accounts/$CF_ACCOUNT_ID/workers/assets/upload/$_h"
+        validate_download_url "$_up_url"
         while [ "$_attempt" -le 4 ]; do
           _resp_f="$WORK_TMP/asset_single.json"
           : > "$_resp_f"
-          _code="$(curl -sS -o "$_resp_f" -w '%{http_code}' -X POST \
-            -K "$_asset_auth_cfg" \
-            -H "Content-Type: $_ctype" \
-            --data-binary "@$_abs" \
-            "$CF_API_BASE/accounts/$CF_ACCOUNT_ID/workers/assets/upload/$_h" || printf '000')"
+          case "$_up_url" in
+            https://*)
+              _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_f" -w '%{http_code}' -X POST \
+                -K "$_asset_auth_cfg" \
+                -H "Content-Type: $_ctype" \
+                --data-binary "@$_abs" \
+                "$_up_url" || printf '000')"
+              ;;
+            *)
+              _code="$(curl -g -sS -o "$_resp_f" -w '%{http_code}' -X POST \
+                -K "$_asset_auth_cfg" \
+                -H "Content-Type: $_ctype" \
+                --data-binary "@$_abs" \
+                "$_up_url" || printf '000')"
+              ;;
+          esac
           if [ "$_code" -ge 200 ] && [ "$_code" -lt 300 ]; then
             _unw="$(json_op cf_unwrap < "$_resp_f")" && {
               _njwt="$(printf '%s' "$_unw" | json_op parse_jwt)"
@@ -1484,7 +1749,9 @@ upload_static_assets() {
         if [ "$_done" -eq "$_total_files" ] || [ $((_done % 25)) -eq 0 ]; then
           printf '    Uploaded %d/%d assets...\n' "$_done" "$_total_files" >&2
         fi
+        set -f
       done
+      set +f
     done < "$_buckets_file"
   else
     info "Uploading $_total_files static asset(s) in $_bucket_count batch(es)..." >&2
@@ -1496,16 +1763,23 @@ upload_static_assets() {
       : > "$_cfg"
       _fcount=0
       _hashes="$(printf '%s' "$_bline" | cut -f2- | tr '\t' '\n')"
+      set -f
       for _h in $_hashes; do
+        set +f
+        validate_asset_hash "$_h"
         _meta="$(lookup_asset_meta "$_h" "$_bdir/assets-meta.tsv")"
         [ -n "$_meta" ] || die "Asset hash $_h missing from bundle metadata."
         _rel="$(printf '%s' "$_meta" | cut -f1)"
         _ctype="$(printf '%s' "$_meta" | cut -f2)"
+        validate_asset_relpath "$_rel"
+        validate_asset_ctype "$_ctype"
         _b64f="$_b64_dir/$_h"
         base64 < "$_bdir/web-vault/$_rel" | tr -d '\r\n' > "$_b64f"
         printf 'form = "%s=@%s;filename=%s;headers=\\"Content-Type: %s\\""\n' "$_h" "$(curl_path "$_b64f")" "$_h" "$_ctype" >> "$_cfg"
         _fcount=$((_fcount + 1))
+        set -f
       done
+      set +f
 
       _attempt=1
       while [ "$_attempt" -le 4 ]; do
@@ -1628,6 +1902,7 @@ cmd_deploy() {
   mkdir -p "$_stage"
 
   _archive="$(resolve_release_bundle "$_ver" "$_bundle_arg" "$_stage")"
+  validate_tar_archive "$_archive"
   tar -xzf - -C "$_stage" < "$_archive"
   _bdir="$_stage/vwcf"
   [ -f "$_bdir/bundle.json" ] || die "Invalid bundle archive: missing vwcf/bundle.json"
@@ -1686,20 +1961,18 @@ cmd_deploy() {
   cf_api PUT "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/schedules" "$_cron_file" >/dev/null
   ok "Configured cron trigger ($VWCF_CRON)"
 
-  # 6. Enable workers.dev subdomain when no custom domains exist and subdomain is not yet enabled
+  # 6. Enable workers.dev subdomain when no non-workers.dev custom domain exists; disable it otherwise
   _subdomain="$(get_account_subdomain || true)"
   _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
-  if [ -n "$_subdomain" ] && [ -z "$_domains" ]; then
-    _sub_enabled="0"
-    if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
-      _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
-    fi
-    if [ "$_is_first" -eq 1 ] || [ "$_sub_enabled" != "1" ]; then
-      _sub_body="$WORK_TMP/subdomain.json"
-      printf '{"enabled":true}' > "$_sub_body"
-      if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
-        warn "Could not enable workers.dev subdomain for '$WORKER_NAME': $(cat "$WORK_TMP/sub.err")"
-      fi
+  _has_non_wdev=0
+  if has_non_workers_dev_domain "$_domains"; then
+    _has_non_wdev=1
+  fi
+  if [ -n "$_subdomain" ]; then
+    if [ "$_has_non_wdev" -eq 1 ]; then
+      set_worker_subdomain_enabled "false" 0 || true
+    else
+      set_worker_subdomain_enabled "true" "$_is_first" || true
     fi
   fi
 
@@ -1725,7 +1998,7 @@ cmd_deploy() {
       [ -n "$_dhost" ] && printf '  Vault URL: https://%s\n' "$_dhost"
     done
   fi
-  if [ -n "$_subdomain" ]; then
+  if [ -n "$_subdomain" ] && [ "$_has_non_wdev" -eq 0 ]; then
     printf '  workers.dev URL: https://%s.%s.workers.dev\n' "$WORKER_NAME" "$_subdomain"
   fi
   if [ "$_is_first" -eq 1 ]; then
@@ -1850,6 +2123,7 @@ cmd_config() {
             _k="${_pair%%=*}"
             _v="${_pair#*=}"
             [ -n "$_k" ] || die "Invalid KEY=VALUE: $_pair"
+            validate_var_entry "$_k" "$_v"
             printf 'SET_VAR\t%s\t%s\n' "$_k" "$_v" >> "$_ops"
             _keys="${_keys:+$_keys, }$_k"
             ;;
@@ -1865,6 +2139,7 @@ cmd_config() {
       : > "$_ops"
       _keys=""
       for _k in "$@"; do
+        validate_var_entry "$_k" ""
         printf 'UNSET_VAR\t%s\n' "$_k" >> "$_ops"
         _keys="${_keys:+$_keys, }$_k"
       done
@@ -2228,6 +2503,12 @@ add_custom_domain() {
       return 1
     fi
   fi
+
+  if ! is_workers_dev_host "$_host"; then
+    if set_worker_subdomain_enabled "false" 0; then
+      ok "Disabled workers.dev subdomain"
+    fi
+  fi
 }
 
 remove_custom_domain() {
@@ -2250,6 +2531,17 @@ remove_custom_domain() {
       printf 'UNSET_VAR\tDOMAIN\n' > "$_ops"
       patch_worker_bindings "$_ops"
       ok "Cleared DOMAIN variable (was $_cur_dom)"
+    fi
+  fi
+
+  # Re-enable workers.dev subdomain when no non-workers.dev custom domains remain
+  _rem_domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
+  if ! has_non_workers_dev_domain "$_rem_domains"; then
+    _subdomain="$(get_account_subdomain || true)"
+    if [ -n "$_subdomain" ]; then
+      if set_worker_subdomain_enabled "true" 0; then
+        ok "Re-enabled workers.dev subdomain (https://$WORKER_NAME.$_subdomain.workers.dev)"
+      fi
     fi
   fi
 }
@@ -2375,7 +2667,15 @@ cmd_backup() {
   done
   [ -n "$_signed_url" ] || die "Timed out waiting for D1 export."
 
-  curl -fsSL "$_signed_url" -o "$_out_path"
+  validate_download_url "$_signed_url"
+  (
+    umask 077
+    case "$_signed_url" in
+      https://*) curl -g --proto =https --tlsv1.2 -fsSL "$_signed_url" -o "$_out_path" ;;
+      *)         curl -g -fsSL "$_signed_url" -o "$_out_path" ;;
+    esac
+  )
+  chmod 600 "$_out_path" 2>/dev/null || true
   _bytes="$(wc -c < "$_out_path" | tr -d ' ')"
   ok "Saved SQL backup to $_out_path (${_bytes} bytes)"
 }

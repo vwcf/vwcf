@@ -73,7 +73,7 @@ jobs:
             archive="$(jq -r '.archive // empty' "$meta_file")"
             archive_sha="$(jq -r '.sha256 // empty' "$meta_file")"
 
-            if [ -n "$archive" ] && [ -n "$archive_sha" ] && { [ "$mode" = "release" ] || [ "$remote_src_sha" = "$local_src_sha" ]; }; then
+            if [[ "$archive" =~ ^vwcf-v[0-9A-Za-z._-]+\.tar\.gz$ ]] && [[ "$archive" != *..* ]] && [[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]] && { [ "$mode" = "release" ] || [ "$remote_src_sha" = "$local_src_sha" ]; }; then
               echo "Using prebuilt release bundle v${version} (${archive})."
               echo "use_prebuilt=true" >> "$GITHUB_OUTPUT"
               echo "bundle_url=${base_url}/${archive}" >> "$GITHUB_OUTPUT"
@@ -92,7 +92,7 @@ jobs:
               archive="$(jq -r '.archive // empty' "$meta_file")"
               archive_sha="$(jq -r '.sha256 // empty' "$meta_file")"
               tag="$(jq -r '.tag // empty' "$meta_file")"
-              if [ -n "$archive" ] && [ -n "$archive_sha" ]; then
+              if [[ "$archive" =~ ^vwcf-v[0-9A-Za-z._-]+\.tar\.gz$ ]] && [[ "$archive" != *..* ]] && [[ "$archive_sha" =~ ^[0-9a-f]{64}$ ]] && [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
                 echo "Using latest prebuilt release bundle ${tag} (${archive})."
                 echo "use_prebuilt=true" >> "$GITHUB_OUTPUT"
                 echo "bundle_url=${latest_base}/${archive}" >> "$GITHUB_OUTPUT"
@@ -112,11 +112,34 @@ jobs:
         env:
           BUNDLE_URL: ${{ steps.resolve.outputs.bundle_url }}
           BUNDLE_SHA256: ${{ steps.resolve.outputs.bundle_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           archive="$RUNNER_TEMP/vwcf-bundle.tar.gz"
           extract="$RUNNER_TEMP/vwcf-bundle"
-          curl -fsSL "$BUNDLE_URL" -o "$archive"
+          curl -g --proto =https --tlsv1.2 -fsSL "$BUNDLE_URL" -o "$archive"
           echo "${BUNDLE_SHA256}  ${archive}" | sha256sum -c -
+          gh attestation verify "$archive" --repo vwcf/vwcf
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            case "$line" in
+              -*|d*) ;;
+              *) echo "::error::Refusing bundle archive with unsupported entry type: $line"; exit 1 ;;
+            esac
+          done < <(tar -tvzf "$archive")
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            clean="${entry#./}"
+            case "$entry" in
+              /*|*\\*) echo "::error::Refusing bundle archive with unsafe path: $entry"; exit 1 ;;
+            esac
+            case "/$clean/" in
+              */../*) echo "::error::Refusing bundle archive with path traversal: $entry"; exit 1 ;;
+            esac
+            case "$clean" in
+              vwcf|vwcf/*) ;;
+              *) echo "::error::Refusing bundle archive entry outside vwcf/: $entry"; exit 1 ;;
+            esac
+          done < <(tar -tzf "$archive")
           rm -rf "$extract"
           mkdir -p "$extract"
           tar -xzf "$archive" -C "$extract"

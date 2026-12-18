@@ -28,12 +28,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Ensure TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework 4.8)
+# Enforce TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework 4.8) without retaining legacy TLS 1.0/1.1/SSL3
 try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-} catch {}
-try {
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 12288 # Tls13
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor 12288 # Tls13
+    } catch {}
 } catch {}
 
 Add-Type -AssemblyName System.Net.Http
@@ -73,8 +73,13 @@ function Get-D1BindingId {
     return Get-Prop $Binding 'database_id'
 }
 
+function Test-IsWindowsPlatform {
+    if ($PSVersionTable.PSVersion.Major -lt 6) { return $true }
+    return [bool]$IsWindows
+}
+
 function Get-ConfigPath {
-    $base = if ($env:APPDATA) { $env:APPDATA } elseif ($HOME) { Join-Path $HOME '.config' } else { [IO.Path]::GetTempPath() }
+    $base = if ($env:APPDATA) { $env:APPDATA } elseif ($HOME) { Join-Path $HOME '.config' } else { throw 'Neither APPDATA nor HOME is set; cannot determine config directory safely.' }
     return Join-Path (Join-Path $base 'vwcf') 'config.json'
 }
 
@@ -104,10 +109,12 @@ function Save-Config {
     }
     if ($script:State.D1Name) { $data['d1_name'] = $script:State.D1Name }
     if ($IncludeToken -and $script:State.Token) {
-        try {
+        if (Test-IsWindowsPlatform) {
             $sec = ConvertTo-SecureString $script:State.Token -AsPlainText -Force
             $data['token_dpapi'] = ConvertFrom-SecureString $sec
-        } catch {}
+        } else {
+            Write-Warn 'DPAPI token encryption is only available on Windows; API token was not saved.'
+        }
     } else {
         $existing = Read-SavedConfig
         if ($existing.ContainsKey('token_dpapi') -and $existing['token_dpapi']) {
@@ -162,6 +169,49 @@ function Assert-ValidAccountId {
     if ($Id -notmatch '^[a-zA-Z0-9_-]{1,64}$') {
         throw "Invalid Cloudflare Account ID '$Id'."
     }
+}
+
+function Assert-ValidVersion {
+    param([string]$Version)
+    if (-not $Version -or $Version.ToLowerInvariant() -eq 'latest') { return }
+    if ($Version.Length -gt 64 -or $Version.Contains('..') -or $Version -notmatch '^[0-9A-Za-z._-]+$') {
+        throw "Invalid release version '$Version'."
+    }
+}
+
+function Assert-SafeUrl {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url) -or $Url -match '[\r\n]') {
+        throw "Refusing invalid URL: $Url"
+    }
+    if ($Url -match '^https://' -or $Url -match '^http://(127\.0\.0\.1|localhost)(:|/|$)') {
+        return
+    }
+    throw "Refusing insecure URL (HTTPS required): $Url"
+}
+
+function Assert-ValidBundleModuleName {
+    param([string]$Name, [string]$Field)
+    if (-not $Name -or $Name.Contains('..') -or $Name -notmatch '^[0-9A-Za-z._-]+$') {
+        throw "Invalid bundle $Field filename '$Name'."
+    }
+}
+
+function Test-IsWorkersDevHost {
+    param([string]$Hostname)
+    if (-not $Hostname) { return $false }
+    $h = $Hostname.Trim().ToLowerInvariant()
+    return ($h -eq 'workers.dev' -or $h.EndsWith('.workers.dev'))
+}
+
+function Test-HasNonWorkersDevDomain {
+    param([object[]]$Domains)
+    foreach ($d in @($Domains)) {
+        if ($null -eq $d) { continue }
+        $h = Get-Prop $d 'hostname'
+        if ($h -and -not (Test-IsWorkersDevHost $h)) { return $true }
+    }
+    return $false
 }
 
 function Read-SecretPrompt {
@@ -306,6 +356,7 @@ function Invoke-HttpRaw {
         [string]$BearerToken = $null,
         [System.Net.Http.HttpContent]$Content = $null
     )
+    Assert-SafeUrl -Url $Url
     $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), $Url)
     if ($BearerToken) {
         $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $BearerToken)
@@ -381,6 +432,7 @@ function Invoke-CfApi {
 
 function Get-FileDownload {
     param([string]$Url, [string]$DestPath)
+    Assert-SafeUrl -Url $Url
     $resp = $script:Http.GetAsync($Url).GetAwaiter().GetResult()
     try {
         if (-not $resp.IsSuccessStatusCode) {
@@ -429,7 +481,7 @@ function Ensure-Auth {
             $tokenOverridden = $true
         }
         $savedToken = $null
-        if ($saved['token_dpapi']) {
+        if ($saved['token_dpapi'] -and (Test-IsWindowsPlatform)) {
             try {
                 $sec = ConvertTo-SecureString $saved['token_dpapi']
                 $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
@@ -569,6 +621,21 @@ function Get-WorkerSecrets {
 function Get-AccountSubdomain {
     $res = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/subdomain" -AllowNotFound
     return Get-Prop $res 'subdomain'
+}
+
+function Set-WorkerSubdomainEnabled {
+    param(
+        [string]$WorkerName = $script:State.WorkerName,
+        [bool]$Enabled,
+        [bool]$Force = $false
+    )
+    $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -AllowNotFound
+    $subEnabled = [bool](Get-Prop $subStatus 'enabled')
+    if ($Force -or ($subEnabled -ne $Enabled)) {
+        $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -Body @{ enabled = $Enabled }
+        return $true
+    }
+    return $false
 }
 
 function Get-WorkerDomains {
@@ -719,6 +786,7 @@ function Resolve-ReleaseBundle {
         return (Resolve-Path -LiteralPath $LocalBundle).Path
     }
 
+    Assert-ValidVersion -Version $Version
     $releaseUrl = if ($Version -and $Version.ToLowerInvariant() -ne 'latest') {
         $tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
         "$($script:GitHubApiBase)/repos/$($script:Repo)/releases/tags/$tag"
@@ -736,8 +804,8 @@ function Resolve-ReleaseBundle {
     $archiveAsset = $null
     $shaAsset = $null
     foreach ($asset in @($release.assets)) {
-        if ($asset.name -match '^vwcf-v.*\.tar\.gz$') { $archiveAsset = $asset }
-        elseif ($asset.name -match '^vwcf-v.*\.tar\.gz\.sha256$') { $shaAsset = $asset }
+        if ($asset.name -match '^vwcf-v[0-9A-Za-z._-]+\.tar\.gz$' -and -not $asset.name.Contains('..')) { $archiveAsset = $asset }
+        elseif ($asset.name -match '^vwcf-v[0-9A-Za-z._-]+\.tar\.gz\.sha256$' -and -not $asset.name.Contains('..')) { $shaAsset = $asset }
     }
     if (-not $archiveAsset) {
         throw "Release $tagName does not contain a prebuilt vwcf bundle (.tar.gz)."
@@ -767,6 +835,31 @@ function Extract-Bundle {
     if (-not $tar) {
         throw 'tar.exe was not found. Windows 10 (1803+) or Windows 11 is required.'
     }
+    $tvOut = & $tar.Source -tvzf $ArchivePath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to inspect bundle archive (tar exit code $LASTEXITCODE)." }
+    foreach ($line in @($tvOut)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $typeChar = $line[0]
+        if ($typeChar -ne '-' -and $typeChar -ne 'd') {
+            throw "Refusing bundle archive with unsupported entry type ($typeChar): $line"
+        }
+    }
+    $tzOut = & $tar.Source -tzf $ArchivePath
+    if ($LASTEXITCODE -ne 0) { throw "Failed to list bundle archive (tar exit code $LASTEXITCODE)." }
+    foreach ($entry in @($tzOut)) {
+        $cleanEntry = $entry.TrimEnd("`r")
+        if (-not $cleanEntry) { continue }
+        if ($cleanEntry.StartsWith('/') -or $cleanEntry.Contains('\') -or $cleanEntry -match '^[A-Za-z]:') {
+            throw "Refusing bundle archive with unsafe path: $cleanEntry"
+        }
+        $norm = $cleanEntry -replace '^\./', ''
+        if (($norm.Split('/')) -contains '..') {
+            throw "Refusing bundle archive with path traversal entry: $cleanEntry"
+        }
+        if ($norm -ne 'vwcf' -and -not $norm.StartsWith('vwcf/')) {
+            throw "Refusing bundle archive entry outside vwcf/: $cleanEntry"
+        }
+    }
     & $tar.Source -xzf $ArchivePath -C $DestDir
     if ($LASTEXITCODE -ne 0) { throw "Failed to extract bundle (tar exit code $LASTEXITCODE)." }
     $pkgDir = Join-Path $DestDir 'vwcf'
@@ -782,6 +875,11 @@ function Apply-D1Migrations {
     param([string]$DbId, [string]$BundleDir)
     $migListPath = Join-Path $BundleDir 'migrations-list.txt'
     $migFiles = @([IO.File]::ReadAllLines($migListPath, $script:Utf8NoBom) | Where-Object { $_.Trim() -ne '' })
+    foreach ($mf in $migFiles) {
+        if ($mf.Contains('..') -or $mf -notmatch '^[0-9A-Za-z._-]+\.sql$') {
+            throw "Invalid migration filename '$mf' in bundle."
+        }
+    }
 
     $createSql = 'CREATE TABLE IF NOT EXISTS "d1_migrations"(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);'
     $null = Invoke-D1Query -DbId $DbId -Sql $createSql
@@ -830,7 +928,15 @@ function Upload-StaticAssets {
         if (-not $line.Trim()) { continue }
         $cols = $line.Split("`t")
         if ($cols.Length -ge 4) {
-            $hashMap[$cols[0]] = @{ RelPath = $cols[1]; Size = [long]$cols[2]; ContentType = $cols[3] }
+            $h = $cols[0]
+            $rp = $cols[1]
+            $ct = $cols[3]
+            if ($h -notmatch '^[0-9a-f]{32}$') { throw "Invalid asset hash '$h' in bundle metadata." }
+            if (-not $rp -or $rp.StartsWith('/') -or $rp.Contains('\') -or $rp -match '^[A-Za-z]:' -or $rp -match '[\r\n]' -or (($rp.Split('/')) -contains '..')) {
+                throw "Invalid asset path '$rp' in bundle metadata."
+            }
+            if ($ct -match '[\r\n]') { throw "Invalid asset Content-Type '$ct' in bundle metadata." }
+            $hashMap[$h] = @{ RelPath = $rp; Size = [long]$cols[2]; ContentType = $ct }
         }
     }
 
@@ -1082,6 +1188,8 @@ function Invoke-Deploy {
             $metadata['migrations'] = $migObj
         }
 
+        Assert-ValidBundleModuleName -Name $bundle.main_module -Field 'main_module'
+        Assert-ValidBundleModuleName -Name $bundle.wasm_module -Field 'wasm_module'
         $jsBytes = [IO.File]::ReadAllBytes((Join-Path (Join-Path $bundleDir 'build') $bundle.main_module))
         $wasmBytes = [IO.File]::ReadAllBytes((Join-Path (Join-Path $bundleDir 'build') $bundle.wasm_module))
 
@@ -1112,18 +1220,20 @@ function Invoke-Deploy {
         $null = Invoke-CfApi -Method PUT -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/schedules" -Body $cronJson
         Write-Ok "Configured cron trigger ($($bundle.crons -join ', '))"
 
-        # 6. Enable workers.dev subdomain when no custom domains exist and subdomain is not yet enabled
+        # 6. Enable workers.dev subdomain when no non-workers.dev custom domain exists; disable it otherwise
         $subdomain = Get-AccountSubdomain
         $domains = Get-WorkerDomains -WorkerName $workerName
-        if ($subdomain -and $domains.Count -eq 0) {
-            $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -AllowNotFound
-            $subEnabled = [bool](Get-Prop $subStatus 'enabled')
-            if ($isFirstDeploy -or -not $subEnabled) {
-                try {
-                    $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -Body @{ enabled = $true }
-                } catch {
-                    Write-Warn "Could not enable workers.dev subdomain for '$workerName': $_"
+        $hasNonWdev = Test-HasNonWorkersDevDomain -Domains $domains
+        if ($subdomain) {
+            try {
+                if ($hasNonWdev) {
+                    $null = Set-WorkerSubdomainEnabled -WorkerName $workerName -Enabled $false
+                } else {
+                    $null = Set-WorkerSubdomainEnabled -WorkerName $workerName -Enabled $true -Force:$isFirstDeploy
                 }
+            } catch {
+                $action = if ($hasNonWdev) { 'disable' } else { 'enable' }
+                Write-Warn "Could not $action workers.dev subdomain for '$workerName': $_"
             }
         }
 
@@ -1150,7 +1260,7 @@ function Invoke-Deploy {
         if ($domains.Count -gt 0) {
             foreach ($d in $domains) { Write-Host "  Vault URL: https://$($d.hostname)" }
         }
-        if ($subdomain) {
+        if ($subdomain -and -not $hasNonWdev) {
             Write-Host "  workers.dev URL: https://$workerName.$subdomain.workers.dev"
         }
         if ($isFirstDeploy) {
@@ -1583,6 +1693,15 @@ function Add-CustomDomain {
             throw $patchErr
         }
     }
+    if (-not (Test-IsWorkersDevHost $hostClean)) {
+        try {
+            if (Set-WorkerSubdomainEnabled -WorkerName $script:State.WorkerName -Enabled $false) {
+                Write-Ok 'Disabled workers.dev subdomain'
+            }
+        } catch {
+            Write-Warn "Could not disable workers.dev subdomain for '$($script:State.WorkerName)': $_"
+        }
+    }
 }
 
 function Remove-CustomDomain {
@@ -1602,6 +1721,21 @@ function Remove-CustomDomain {
             if ($curDomain -and ($curDomain.TrimEnd('/').ToLowerInvariant() -in @("https://$hostClean", "http://$hostClean"))) {
                 Patch-WorkerBindings -WorkerName $script:State.WorkerName -UnsetVars @('DOMAIN')
                 Write-Ok "Cleared DOMAIN variable (was $curDomain)"
+            }
+        }
+    }
+
+    # Re-enable workers.dev subdomain when no non-workers.dev custom domains remain
+    $remaining = Get-WorkerDomains
+    if (-not (Test-HasNonWorkersDevDomain -Domains $remaining)) {
+        $subdomain = Get-AccountSubdomain
+        if ($subdomain) {
+            try {
+                if (Set-WorkerSubdomainEnabled -WorkerName $script:State.WorkerName -Enabled $true) {
+                    Write-Ok "Re-enabled workers.dev subdomain (https://$($script:State.WorkerName).$subdomain.workers.dev)"
+                }
+            } catch {
+                Write-Warn "Could not re-enable workers.dev subdomain for '$($script:State.WorkerName)': $_"
             }
         }
     }

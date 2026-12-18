@@ -4,14 +4,14 @@
   "main": "build/index.js",
   "compatibility_date": "2026-11-29",
   "build": {
-    "command": "cargo install -q \"worker-build@^0.9\" && worker-build --release",
+    "command": "cargo install -q --locked \"worker-build@=0.9.0\" && worker-build --release",
     "watch_dir": "src"
   },
   // The web vault, prepared by `pnpm web-vault`, is served as static assets. These paths go to the Worker.
   "assets": {
     "directory": "web-vault",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/admin", "/admin/*", "/api/*", "/identity/*", "/icons/*", "/notifications/*", "/attachments/*", "/alive", "/app-id.json", "/.well-known/*"]
+    "run_worker_first": ["/", "/index.html", "/admin", "/admin/*", "/api/*", "/identity/*", "/icons/*", "/notifications/*", "/attachments/*", "/alive", "/app-id.json", "/.well-known/*"]
   },
   "d1_databases": [
     {

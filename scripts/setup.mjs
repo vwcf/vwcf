@@ -14,7 +14,7 @@
 //   WORKER_SMTP_PASSWORD          sets SMTP_PASSWORD
 
 import { generateKeyPairSync } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT, parseJsonLoose, wrangler } from './lib.mjs';
 
@@ -55,7 +55,10 @@ if (local) {
     console.log('.dev.vars already has an RSA_KEY');
   } else {
     const key = JSON.stringify(generateKey());
-    writeFileSync(file, `${vars}${vars && !vars.endsWith('\n') ? '\n' : ''}RSA_KEY=${key}\n`);
+    writeFileSync(file, `${vars}${vars && !vars.endsWith('\n') ? '\n' : ''}RSA_KEY=${key}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      chmodSync(file, 0o600);
+    } catch {}
     console.log('Created an RSA_KEY in .dev.vars');
   }
 } else {

@@ -5,7 +5,7 @@ all-features = true
 
 [advisories]
 version = 2
-yanked = "warn"
+yanked = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0543", reason = "chrono is required by worker and matches upstream Vaultwarden" },
 ]
