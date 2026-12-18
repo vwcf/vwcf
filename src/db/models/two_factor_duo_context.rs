@@ -45,19 +45,17 @@ impl TwoFactorDuoContext {
         now: i64,
         conn: &DbConn,
     ) -> ApiResult<Option<Self>> {
-        conn.query(
-            "DELETE FROM twofactor_duo_ctx WHERE state = ?1 AND LOWER(user_email) = LOWER(?2) AND exp > ?3 RETURNING *",
-        )
-        .bind(state)
-        .bind(user_email)
-        .bind(now)
-        .first()
-        .await
-        .map_res("Error consuming context from twofactor_duo_ctx")
+        conn.query("DELETE FROM twofactor_duo_ctx WHERE state = ?1 AND user_email = LOWER(?2) AND exp > ?3 RETURNING *")
+            .bind(state)
+            .bind(user_email)
+            .bind(now)
+            .first()
+            .await
+            .map_res("Error consuming context from twofactor_duo_ctx")
     }
 
     pub fn delete_all_by_user_email_query<'a>(user_email: &str, conn: &'a DbConn) -> Query<'a> {
-        conn.query("DELETE FROM twofactor_duo_ctx WHERE LOWER(user_email) = LOWER(?1)").bind(user_email)
+        conn.query("DELETE FROM twofactor_duo_ctx WHERE user_email = LOWER(?1)").bind(user_email)
     }
 
     pub fn delete_all_by_user_email_if_recover_matches_query<'a>(
@@ -68,7 +66,7 @@ impl TwoFactorDuoContext {
     ) -> Query<'a> {
         conn.query(
             "DELETE FROM twofactor_duo_ctx
-             WHERE LOWER(user_email) = LOWER(?1)
+             WHERE user_email = LOWER(?1)
                AND EXISTS (SELECT 1 FROM users WHERE uuid = ?2 AND totp_recover = ?3)",
         )
         .bind(user_email)

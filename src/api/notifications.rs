@@ -39,11 +39,44 @@ const RECORD_SEPARATOR: u8 = 0x1e;
 const INITIAL_RESPONSE: &[u8] = &[0x7b, 0x7d, RECORD_SEPARATOR]; // {, }, <RS>
 const PING: &[u8] = &[0x02, 0x91, 0x06];
 /// Maximum concurrent anonymous WebSocket connections allowed per pending auth request.
-const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 10;
+const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 4;
 /// Maximum concurrent authenticated WebSocket connections allowed per user hub.
-const MAX_AUTHENTICATED_SOCKETS_PER_USER: usize = 50;
+const MAX_AUTHENTICATED_SOCKETS_PER_USER: usize = 25;
 /// Maximum allowed incoming client WebSocket frame size (handshake or SignalR ping).
 const MAX_WS_INCOMING_BYTES: usize = 256;
+/// Fixed window for per-socket SignalR ping throttling (Bitwarden pings every 15s).
+const PING_WINDOW_MS: i64 = 30_000;
+/// Maximum SignalR pings allowed per socket in `PING_WINDOW_MS` (3x normal 15s keepalive rate).
+const MAX_PINGS_PER_WINDOW: u32 = 6;
+/// Upper bound on in-memory ping-window entries before pruning expired entries.
+const MAX_TRACKED_PING_WINDOWS: usize = 256;
+
+#[derive(Default)]
+struct PingRateLimiter {
+    windows: std::collections::HashMap<u32, (i64, u32)>,
+}
+
+impl PingRateLimiter {
+    fn check_and_record(&mut self, conn_id: u32, now_ms: i64) -> bool {
+        if self.windows.len() >= MAX_TRACKED_PING_WINDOWS {
+            self.windows.retain(|_, (start, _)| now_ms.saturating_sub(*start) < PING_WINDOW_MS);
+        }
+        let entry = self.windows.entry(conn_id).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(entry.0) >= PING_WINDOW_MS {
+            *entry = (now_ms, 1);
+            return true;
+        }
+        if entry.1 >= MAX_PINGS_PER_WINDOW {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    fn remove(&mut self, conn_id: u32) {
+        self.windows.remove(&conn_id);
+    }
+}
 
 #[derive(Deserialize, Copy, Clone, Eq, PartialEq)]
 struct InitialMessage<'a> {
@@ -238,12 +271,14 @@ mod hub {
     use data_encoding::BASE64;
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
-    use super::{INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PING, is_initial_message, valid_close_code};
+    use super::{INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PING, PingRateLimiter, is_initial_message, valid_close_code};
 
     #[derive(Serialize, Deserialize)]
     struct SocketState {
         exp: i64,
         handshaked: bool,
+        #[serde(default)]
+        conn_id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,6 +295,35 @@ mod hub {
         /// Set by `/close` when an auth request is denied or redeemed so late in-flight `GET /hub`
         /// upgrades validated before `/close` are rejected instead of accepted.
         closed: Cell<bool>,
+        /// Cached DO alarm timestamp so warm hubs avoid redundant SQLite `get_alarm`/`delete_alarm`
+        /// storage operations on every socket connect or empty `/close`.
+        alarm_known: Cell<bool>,
+        alarm_ms: Cell<Option<i64>>,
+        /// In-memory per-socket SignalR ping limiter to prevent rapid WS ping floods from burning
+        /// Durable Object request/duration quotas.
+        ping_limiter: RefCell<PingRateLimiter>,
+    }
+
+    impl NotificationHub {
+        async fn cached_alarm_ms(&self) -> Option<i64> {
+            if self.alarm_known.get() {
+                return self.alarm_ms.get();
+            }
+            let existing = self.state.storage().get_alarm().await.ok().flatten();
+            self.alarm_known.set(true);
+            self.alarm_ms.set(existing);
+            existing
+        }
+
+        async fn set_cached_alarm(&self, alarm_at: DateTime<Utc>, context: &str) {
+            match self.state.storage().set_alarm(alarm_at).await {
+                Ok(()) => {
+                    self.alarm_known.set(true);
+                    self.alarm_ms.set(Some(alarm_at.timestamp_millis()));
+                }
+                Err(e) => warn!("Error {context}: {e}"),
+            }
+        }
     }
 
     impl DurableObject for NotificationHub {
@@ -268,6 +332,9 @@ mod hub {
                 state,
                 last_anon_broadcast: RefCell::new(None),
                 closed: Cell::new(false),
+                alarm_known: Cell::new(false),
+                alarm_ms: Cell::new(None),
+                ping_limiter: RefCell::new(PingRateLimiter::default()),
             }
         }
 
@@ -309,11 +376,9 @@ mod hub {
                     }
                     if let Some(alarm_at) = DateTime::from_timestamp(exp.saturating_add(1), 0) {
                         let alarm_ms = alarm_at.timestamp_millis();
-                        let existing = self.state.storage().get_alarm().await.ok().flatten();
-                        if existing.is_none_or(|a| alarm_ms < a)
-                            && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                        {
-                            warn!("Error setting hub expiry alarm: {e}");
+                        let existing = self.cached_alarm_ms().await;
+                        if existing.is_none_or(|a| alarm_ms < a) {
+                            self.set_cached_alarm(alarm_at, "setting hub expiry alarm").await;
                         }
                     }
                     let pending_message = req
@@ -322,11 +387,13 @@ mod hub {
                         .and_then(|v| BASE64.decode(v.as_bytes()).ok())
                         .or_else(|| cached_anon.map(|(payload, _)| payload));
 
+                    let conn_id = u32::from_le_bytes(crate::crypto::get_random_bytes::<4>()).max(1);
                     let pair = WebSocketPair::new()?;
                     self.state.accept_web_socket(&pair.server);
                     if let Err(e) = pair.server.serialize_attachment(SocketState {
                         exp,
                         handshaked: false,
+                        conn_id,
                         device_id,
                         pending_message,
                     }) {
@@ -431,11 +498,9 @@ mod hub {
                     if let Some(next_exp) = earliest_active_exp
                         && let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0)
                     {
-                        let existing = self.state.storage().get_alarm().await.ok().flatten();
-                        if existing.is_none_or(|a| alarm_at.timestamp_millis() > a)
-                            && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                        {
-                            warn!("Error updating anonymous hub expiry alarm: {e}");
+                        let existing = self.cached_alarm_ms().await;
+                        if existing.is_none_or(|a| alarm_at.timestamp_millis() > a) {
+                            self.set_cached_alarm(alarm_at, "updating anonymous hub expiry alarm").await;
                         }
                     }
                     worker::Response::empty()
@@ -443,10 +508,20 @@ mod hub {
                 (Method::Post, "/close") => {
                     self.closed.set(true);
                     *self.last_anon_broadcast.borrow_mut() = None;
-                    for ws in self.state.get_websockets() {
+                    let sockets = self.state.get_websockets();
+                    let had_sockets = !sockets.is_empty();
+                    for ws in sockets {
                         ws.close(Some(1000), Some("Auth request closed")).ok();
                     }
-                    self.state.storage().delete_alarm().await.ok();
+                    if had_sockets || self.alarm_ms.get().is_some() {
+                        if self.state.storage().delete_alarm().await.is_ok() {
+                            self.alarm_known.set(true);
+                            self.alarm_ms.set(None);
+                        }
+                    } else {
+                        self.alarm_known.set(true);
+                        self.alarm_ms.set(None);
+                    }
                     worker::Response::empty()
                 }
                 _ => worker::Response::error("Not Found", 404),
@@ -454,6 +529,8 @@ mod hub {
         }
 
         async fn alarm(&self) -> worker::Result<worker::Response> {
+            self.alarm_known.set(true);
+            self.alarm_ms.set(None);
             let now = Utc::now().timestamp();
             let mut earliest_active_exp: Option<i64> = None;
             for ws in self.state.get_websockets() {
@@ -466,10 +543,8 @@ mod hub {
                 }
             }
             if let Some(next_exp) = earliest_active_exp {
-                if let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0)
-                    && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                {
-                    warn!("Error rescheduling anonymous hub expiry alarm: {e}");
+                if let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0) {
+                    self.set_cached_alarm(alarm_at, "rescheduling anonymous hub expiry alarm").await;
                 }
             } else {
                 *self.last_anon_broadcast.borrow_mut() = None;
@@ -525,8 +600,14 @@ mod hub {
                         ws.close(Some(1002), Some("Unexpected message")).ok();
                         return Ok(());
                     }
+                    if !self.ping_limiter.borrow_mut().check_and_record(state.conn_id, Utc::now().timestamp_millis()) {
+                        self.ping_limiter.borrow_mut().remove(state.conn_id);
+                        ws.close(Some(1008), Some("Ping rate limit exceeded")).ok();
+                        return Ok(());
+                    }
                     if let Err(e) = ws.send_with_bytes(PING) {
                         warn!("Error sending WS ping response: {e}");
+                        self.ping_limiter.borrow_mut().remove(state.conn_id);
                         ws.close(None, None::<&str>).ok();
                     }
                 }
@@ -541,6 +622,9 @@ mod hub {
             reason: String,
             _was_clean: bool,
         ) -> worker::Result<()> {
+            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>() {
+                self.ping_limiter.borrow_mut().remove(state.conn_id);
+            }
             match valid_close_code(code) {
                 Some(c) => ws.close(Some(c), Some(reason.as_str())),
                 None => ws.close(None, None::<&str>),
@@ -551,6 +635,9 @@ mod hub {
 
         async fn websocket_error(&self, ws: WebSocket, error: worker::Error) -> worker::Result<()> {
             warn!("WS error: {error}");
+            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>() {
+                self.ping_limiter.borrow_mut().remove(state.conn_id);
+            }
             ws.close(None, None::<&str>).ok();
             Ok(())
         }
@@ -1170,5 +1257,28 @@ mod tests {
         assert_eq!(payload[0], (Value::from("Id"), Value::from("req-1")));
         assert_eq!(payload[1], (Value::from("UserId"), Value::from("user-1")));
         assert_eq!(msg[2], (Value::from("UserId"), Value::from("user-1")));
+    }
+
+    #[test]
+    fn ping_rate_limiter_allows_normal_keepalives_and_blocks_floods() {
+        let mut limiter = PingRateLimiter::default();
+        // Normal Bitwarden 15s keepalive interval passes indefinitely
+        for step in 0..20 {
+            assert!(limiter.check_and_record(1, step * 15_000));
+        }
+
+        // Burst up to MAX_PINGS_PER_WINDOW is allowed, next immediate ping is rejected
+        let base = 1_000_000;
+        for _ in 0..MAX_PINGS_PER_WINDOW {
+            assert!(limiter.check_and_record(2, base));
+        }
+        assert!(!limiter.check_and_record(2, base + 100));
+
+        // Window resets after PING_WINDOW_MS
+        assert!(limiter.check_and_record(2, base + PING_WINDOW_MS));
+
+        // Explicit removal clears connection state
+        limiter.remove(2);
+        assert!(limiter.check_and_record(2, base + PING_WINDOW_MS));
     }
 }

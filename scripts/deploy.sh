@@ -1654,26 +1654,30 @@ apply_d1_migrations() {
   _applied_count="$(awk 'NF>0{c++} END{print c+0}' "$_applied_file")"
   if [ "$_pending_count" -eq 0 ]; then
     ok "D1 schema is up to date ($_applied_count migrations applied)"
-    return 0
+  else
+    info "Applying $_pending_count D1 migration(s)..."
+    _idx=0
+    while IFS= read -r _mname; do
+      [ -n "$_mname" ] || continue
+      _idx=$((_idx + 1))
+      _esc="$(printf '%s' "$_mname" | sed "s/'/''/g")"
+      _sql_tmp="$WORK_TMP/cur_mig.sql"
+      {
+        cat "$_bdir/migrations/$_mname"
+        printf '\nINSERT INTO "d1_migrations" (name) VALUES ('"'"'%s'"'"');\n' "$_esc"
+      } > "$_sql_tmp"
+      d1_query "$_db_id" "$_sql_tmp" >/dev/null
+      if [ "$_idx" -eq "$_pending_count" ] || [ $((_idx % 10)) -eq 0 ]; then
+        printf '    Applied %d/%d: %s\n' "$_idx" "$_pending_count" "$_mname"
+      fi
+    done < "$_pending_file"
+    ok "Applied $_pending_count migration(s)"
   fi
 
-  info "Applying $_pending_count D1 migration(s)..."
-  _idx=0
-  while IFS= read -r _mname; do
-    [ -n "$_mname" ] || continue
-    _idx=$((_idx + 1))
-    _esc="$(printf '%s' "$_mname" | sed "s/'/''/g")"
-    _sql_tmp="$WORK_TMP/cur_mig.sql"
-    {
-      cat "$_bdir/migrations/$_mname"
-      printf '\nINSERT INTO "d1_migrations" (name) VALUES ('"'"'%s'"'"');\n' "$_esc"
-    } > "$_sql_tmp"
-    d1_query "$_db_id" "$_sql_tmp" >/dev/null
-    if [ "$_idx" -eq "$_pending_count" ] || [ $((_idx % 10)) -eq 0 ]; then
-      printf '    Applied %d/%d: %s\n' "$_idx" "$_pending_count" "$_mname"
-    fi
-  done < "$_pending_file"
-  ok "Applied $_pending_count migration(s)"
+  if [ -s "$_bdir/d1-indexes.sql" ]; then
+    d1_query "$_db_id" "$_bdir/d1-indexes.sql" >/dev/null
+    ok "Ensured D1 secondary indexes"
+  fi
 }
 
 # --- Static Assets Upload ---

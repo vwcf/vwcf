@@ -66,9 +66,23 @@ impl RequestInfo {
         Some(res)
     }
 
+    /// Whether a GET response on this path is intended to be publicly edge-cacheable by
+    /// Cloudflare CDN when no `Origin` header is present (omitting `Vary: Origin`, which
+    /// otherwise disables edge caching).
+    fn is_public_cacheable_get(&self) -> bool {
+        self.method == Method::GET
+            && self.origin.is_none()
+            && (self.path.starts_with("/icons/")
+                || self.path == "/"
+                || self.path == "/app-id.json"
+                || self.path == "/.well-known/apple-app-site-association")
+    }
+
     /// Port of upstream's `Cors` and `AppHeaders` fairings.
     pub fn finalize(&self, res: &mut Response<Body>) {
-        res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
+        if !self.is_public_cacheable_get() {
+            res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
+        }
         if let Some(origin) = self.allowed_origin().and_then(|o| HeaderValue::from_str(o).ok()) {
             res.headers_mut().insert("Access-Control-Allow-Origin", origin);
         }
@@ -591,5 +605,29 @@ mod tests {
         assert!(!is_valid_email("alice @example.com"));
         assert!(!is_valid_email("alice@example.com\n"));
         assert!(!is_valid_email("alice@example.com:25"));
+    }
+
+    #[test]
+    fn public_cacheable_get_omits_vary_origin_only_when_safe() {
+        let make = |method: Method, path: &str, origin: Option<&str>| RequestInfo {
+            method,
+            path: path.to_owned(),
+            origin: origin.map(str::to_owned),
+            request_method: None,
+            request_headers: None,
+        };
+
+        assert!(make(Method::GET, "/icons/example.com/icon.png", None).is_public_cacheable_get());
+        assert!(make(Method::GET, "/", None).is_public_cacheable_get());
+        assert!(make(Method::GET, "/app-id.json", None).is_public_cacheable_get());
+        assert!(make(Method::GET, "/.well-known/apple-app-site-association", None).is_public_cacheable_get());
+
+        // Requests with an Origin header, non-GET methods, or API paths keep Vary: Origin
+        assert!(
+            !make(Method::GET, "/icons/example.com/icon.png", Some("https://vault.example.com"))
+                .is_public_cacheable_get()
+        );
+        assert!(!make(Method::POST, "/", None).is_public_cacheable_get());
+        assert!(!make(Method::GET, "/api/sync", None).is_public_cacheable_get());
     }
 }

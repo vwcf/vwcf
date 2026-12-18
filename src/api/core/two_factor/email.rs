@@ -9,7 +9,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crate::{
     CONFIG,
     api::{
-        ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData,
+        ApiResult, EmptyResult, Json, JsonResult, PasswordOrOtpData, RateLimitedLoginIp,
         core::{
             log_user_event,
             two_factor::{VerificationTokenData, generate_recover_code_query},
@@ -53,15 +53,17 @@ struct SendEmailLoginData {
 /// User is trying to login and wants to use email 2FA.
 /// Does not require Bearer token
 #[worker::send]
-async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: ClientHeaders, conn: DbConn) -> EmptyResult {
+async fn send_email_login(
+    _ip: RateLimitedLoginIp,
+    data: Json<SendEmailLoginData>,
+    client_headers: ClientHeaders,
+    conn: DbConn,
+) -> EmptyResult {
     let data: SendEmailLoginData = data.into_inner();
 
     if !CONFIG._enable_email_2fa() {
         err!("Email 2FA is disabled")
     }
-
-    // Ratelimit the login
-    crate::ratelimit::check_limit_login(&client_headers.ip.ip).await?;
 
     // Get the user
     let email = match &data.email {

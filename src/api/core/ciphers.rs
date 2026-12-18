@@ -13,7 +13,7 @@ use worker::send::SendFuture;
 use crate::{
     CONFIG,
     api::{
-        self, ApiResult, EmptyResult, Json, JsonResult, Multipart, Notify, PasswordOrOtpData, UpdateType,
+        self, ApiResult, EmptyResult, Json, JsonResult, LargeJson, Multipart, Notify, PasswordOrOtpData, UpdateType,
         core::{SIZE_525_MB, folders::FolderData, log_event},
     },
     auth::{ClientVersion, Headers},
@@ -601,10 +601,32 @@ struct RelationsData {
     value: usize,
 }
 
+const MAX_IMPORT_CIPHERS: usize = 5_000;
+const MAX_IMPORT_FOLDERS: usize = 1_000;
+const MAX_IMPORT_FOLDER_RELATIONSHIPS: usize = 5_000;
+
+fn validate_import_bounds(ciphers: usize, folders: usize, relationships: usize) -> EmptyResult {
+    if ciphers > MAX_IMPORT_CIPHERS || folders > MAX_IMPORT_FOLDERS || relationships > MAX_IMPORT_FOLDER_RELATIONSHIPS {
+        err!(
+            "Import exceeds maximum allowed size",
+            format!("ciphers={ciphers}, folders={folders}, relationships={relationships}")
+        );
+    }
+    Ok(())
+}
+
 #[worker::send]
-async fn post_ciphers_import(data: Json<ImportData>, mut headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn post_ciphers_import(
+    mut headers: Headers,
+    data: LargeJson<ImportData>,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
+    crate::ratelimit::check_limit_user_action("import", &headers.user.uuid).await?;
+
     // Personal ownership org policy is not ported yet.
     let data: ImportData = data.into_inner();
+    validate_import_bounds(data.ciphers.len(), data.folders.len(), data.folder_relationships.len())?;
 
     // Validate the import before continuing
     // Bitwarden does not process the import if there is one item invalid.
@@ -1252,6 +1274,7 @@ async fn post_attachment_v2_data(
     conn: DbConn,
     nt: Notify,
 ) -> EmptyResult {
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
     let bucket = storage::bucket()?;
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
@@ -1286,6 +1309,7 @@ async fn post_attachment(
     conn: DbConn,
     nt: Notify,
 ) -> JsonResult {
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
         err!("Cipher doesn't exist")
     };
@@ -1319,6 +1343,7 @@ async fn post_attachment_share(
     nt: Notify,
 ) -> JsonResult {
     storage::require_configured()?;
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
         err!("Cipher doesn't exist")
@@ -2025,5 +2050,21 @@ impl CipherSyncData {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_import_bounds_enforces_item_caps() {
+        assert!(validate_import_bounds(0, 0, 0).is_ok());
+        assert!(
+            validate_import_bounds(MAX_IMPORT_CIPHERS, MAX_IMPORT_FOLDERS, MAX_IMPORT_FOLDER_RELATIONSHIPS).is_ok()
+        );
+        assert!(validate_import_bounds(MAX_IMPORT_CIPHERS + 1, 0, 0).is_err());
+        assert!(validate_import_bounds(0, MAX_IMPORT_FOLDERS + 1, 0).is_err());
+        assert!(validate_import_bounds(0, 0, MAX_IMPORT_FOLDER_RELATIONSHIPS + 1).is_err());
     }
 }

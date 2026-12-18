@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, Json, JsonResult, Multipart, Notify, UpdateType},
+    api::{ApiResult, EmptyResult, Json, JsonResult, Multipart, Notify, RateLimitedClientIp, UpdateType},
     auth::{Headers, Host, SendHeaders},
     db::{
         DbConn,
@@ -263,6 +263,7 @@ async fn post_send_file_v2_data(
     nt: Notify,
 ) -> EmptyResult {
     enforce_disable_send_policy()?;
+    crate::ratelimit::check_limit_user_upload(&headers.user.uuid).await?;
 
     let bucket = storage::bucket()?;
 
@@ -370,7 +371,7 @@ async fn post_send_file_v2_data(
 }
 
 #[worker::send]
-async fn post_access(headers: SendHeaders, conn: DbConn, nt: Notify) -> JsonResult {
+async fn post_access(_ip: RateLimitedClientIp, headers: SendHeaders, conn: DbConn, nt: Notify) -> JsonResult {
     let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
@@ -389,6 +390,7 @@ async fn post_access(headers: SendHeaders, conn: DbConn, nt: Notify) -> JsonResu
 
 #[worker::send]
 async fn post_access_file(
+    _ip: RateLimitedClientIp,
     file_id: SendFileId,
     headers: SendHeaders,
     host: Host,
@@ -443,6 +445,7 @@ struct DownloadSendQuery {
 
 #[worker::send]
 async fn download_send(
+    _ip: RateLimitedClientIp,
     method: Method,
     send_id: SendId,
     file_id: SendFileId,

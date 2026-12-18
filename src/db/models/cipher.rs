@@ -858,12 +858,12 @@ impl Cipher {
                 .bind(&self.uuid)
                 .bind(user_uuid),
                 conn.query(
-                    "DELETE FROM favorites WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                    "DELETE FROM favorites WHERE user_uuid = ?2 AND cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
                 )
                 .bind(&self.uuid)
                 .bind(user_uuid),
                 conn.query(
-                    "DELETE FROM archives WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                    "DELETE FROM archives WHERE user_uuid = ?2 AND cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
                 )
                 .bind(&self.uuid)
                 .bind(user_uuid),
@@ -1038,13 +1038,6 @@ impl Cipher {
                 format!(
                     "DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
                 ),
-                format!(
-                    "DELETE FROM favorites WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
-                ),
-                format!(
-                    "DELETE FROM archives WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
-                ),
-                format!("DELETE FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph})"),
             ] {
                 let mut q = conn.query(sql).bind(user_uuid);
                 for uuid in chunk {
@@ -1052,6 +1045,26 @@ impl Cipher {
                 }
                 queries.push(q);
             }
+            for sql in [
+                format!(
+                    "DELETE FROM favorites WHERE user_uuid = ? AND cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!(
+                    "DELETE FROM archives WHERE user_uuid = ? AND cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+            ] {
+                let mut q = conn.query(sql).bind(user_uuid).bind(user_uuid);
+                for uuid in chunk {
+                    q = q.bind(uuid);
+                }
+                queries.push(q);
+            }
+            let mut del_ciphers =
+                conn.query(format!("DELETE FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph})")).bind(user_uuid);
+            for uuid in chunk {
+                del_ciphers = del_ciphers.bind(uuid);
+            }
+            queries.push(del_ciphers);
         }
         let results = conn.batch_results(queries).await.map_res("Error deleting ciphers")?;
         if capture_r2 {

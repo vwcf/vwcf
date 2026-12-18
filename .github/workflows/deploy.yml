@@ -151,6 +151,10 @@ jobs:
             rm -rf migrations
             cp -R "$extract/vwcf/migrations" ./migrations
           fi
+          if [ -f "$extract/vwcf/d1-indexes.sql" ]; then
+            mkdir -p resources
+            cp "$extract/vwcf/d1-indexes.sql" ./resources/d1-indexes.sql
+          fi
 
       - name: Install Rust toolchain
         if: steps.resolve.outputs.use_prebuilt != 'true'

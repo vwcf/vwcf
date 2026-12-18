@@ -123,6 +123,11 @@ pub(super) fn generate_recover_code_query<'a>(user: &User, conn: &'a DbConn) -> 
 }
 
 pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
+    // Cap outbound emails per hourly cron run so a burst never hits the Workers
+    // subrequest limit (50 external subrequests/invocation); any remaining rows
+    // drain on the next cron tick.
+    const MAX_NOTIFICATIONS_PER_RUN: i32 = 20;
+
     debug!("Sending notifications for incomplete 2FA logins");
 
     if CONFIG.incomplete_2fa_time_limit() == 0 || !CONFIG.mail_enabled() {
@@ -139,26 +144,23 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
         return;
     };
 
-    let incomplete_logins = match TwoFactorIncomplete::find_logins_before(&time_before, conn).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            error!("Error loading incomplete 2FA logins: {e:?}");
-            return;
-        }
-    };
-
-    for login in incomplete_logins {
-        let Some(user) = User::find_by_uuid(&login.user_uuid, conn).await else {
-            error!("User '{}', not found!", login.user_uuid);
-            drop(login.delete(conn).await);
-            continue;
+    let incomplete_logins =
+        match TwoFactorIncomplete::find_logins_before_with_email(&time_before, MAX_NOTIFICATIONS_PER_RUN, conn).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                error!("Error loading incomplete 2FA logins: {e:?}");
+                return;
+            }
         };
+
+    let mut delete_queries = Vec::new();
+    for login in incomplete_logins {
         info!(
             "User {} did not complete a 2FA login within the configured time limit. IP: {}",
-            user.email, login.ip_address
+            login.user_email, login.ip_address
         );
         match mail::send_incomplete_2fa_login(
-            &user.email,
+            &login.user_email,
             &login.ip_address,
             &login.login_time,
             &login.device_name,
@@ -167,14 +169,22 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
         .await
         {
             Ok(()) => {
-                if let Err(e) = login.delete(conn).await {
-                    error!("Error deleting incomplete 2FA record: {e:#?}");
-                }
+                delete_queries.push(TwoFactorIncomplete::delete_by_user_and_device_query(
+                    &login.user_uuid,
+                    &login.device_uuid,
+                    conn,
+                ));
             }
             Err(e) => {
                 error!("Error sending incomplete 2FA email: {e:#?}");
             }
         }
+    }
+
+    if !delete_queries.is_empty()
+        && let Err(e) = conn.batch(delete_queries).await
+    {
+        error!("Error deleting incomplete 2FA records: {e:#?}");
     }
 }
 

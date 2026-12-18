@@ -31,6 +31,7 @@ export function computeSourceHash() {
     'upstream.json',
     'wrangler.jsonc',
     'scripts/web-vault.mjs',
+    'resources/d1-indexes.sql',
     'migrations',
     'src',
   ];

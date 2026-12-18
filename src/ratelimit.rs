@@ -62,6 +62,45 @@ pub async fn check_limit_user_password(user_id: &UserId) -> Result<(), Error> {
     }
 }
 
+/// Per-IP rate limit for unauthenticated email-sending endpoints (password hint, delete-recover,
+/// registration verification email), tighter than the general unauthenticated bucket.
+pub async fn check_limit_email_ip(ip: &IpAddr) -> Result<(), Error> {
+    if is_allowed("LOGIN_RATELIMIT", format!("mail:ip:{}", normalize_ip_key(ip))).await {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
+/// Per-recipient rate limit for outbound emails so distributed IPs or authenticated accounts
+/// cannot bomb a single email address.
+pub async fn check_limit_email_recipient(email: &str) -> Result<(), Error> {
+    if is_allowed("LOGIN_RATELIMIT", format!("mail:to:{}", email.trim().to_lowercase())).await {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
+/// Per-account rate limit for heavy or outbound-calling authenticated endpoints (bulk vault
+/// imports, verification emails, 2FA provider activations).
+pub async fn check_limit_user_action(action: &str, user_id: &UserId) -> Result<(), Error> {
+    if is_allowed("LOGIN_RATELIMIT", format!("{action}:{user_id}")).await {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
+/// Per-account rate limit for R2 file upload endpoints to bound aborted multipart Class A ops.
+pub async fn check_limit_user_upload(user_id: &UserId) -> Result<(), Error> {
+    if is_allowed("UNAUTHENTICATED_RATELIMIT", format!("upload:{user_id}")).await {
+        Ok(())
+    } else {
+        err_code!("Too many requests", 429);
+    }
+}
+
 /// Per-IP and global rate limit for `/admin` login attempts.
 pub async fn check_limit_admin(ip: &IpAddr) -> Result<(), Error> {
     let ip_ok = is_allowed("LOGIN_RATELIMIT", format!("admin:{}", normalize_ip_key(ip))).await;

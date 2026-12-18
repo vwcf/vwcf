@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, Notify, PasswordOrOtpData, WorkerCtx,
+        AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, LargeJson, MAX_PUSH_UNREGISTER_PER_REQUEST, Notify,
+        PasswordOrOtpData, RateLimitedClientIp, RateLimitedEmailIp, WorkerCtx,
         core::{
             SendData,
             ciphers::{CipherData, apply_cipher_data},
@@ -846,7 +847,7 @@ fn validate_keydata(
 }
 
 #[worker::send]
-async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn post_rotatekey(headers: Headers, data: LargeJson<KeyData>, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: KeyData = data.into_inner();
 
     crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
@@ -867,9 +868,9 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         ])
         .await
         .map_res("Error loading account data for key rotation")?;
-    let mut existing_ciphers = rows::<Cipher>(&results[0])?;
-    let mut existing_folders = rows::<Folder>(&results[1])?;
-    let mut existing_sends = rows::<DbSend>(&results[2])?;
+    let existing_ciphers = rows::<Cipher>(&results[0])?;
+    let existing_folders = rows::<Folder>(&results[1])?;
+    let existing_sends = rows::<DbSend>(&results[2])?;
     let personal_cipher_ids: HashSet<CipherId> = existing_ciphers.iter().map(|c| c.uuid.clone()).collect();
     let existing_attachments_vec: Vec<Attachment> =
         rows::<Attachment>(&results[3])?.into_iter().filter(|a| personal_cipher_ids.contains(&a.cipher_uuid)).collect();
@@ -888,6 +889,12 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     )?;
 
     let valid_folder_ids: HashSet<FolderId> = existing_folders.iter().map(|f| f.uuid.clone()).collect();
+    let mut existing_folders_map: HashMap<FolderId, Folder> =
+        existing_folders.into_iter().map(|f| (f.uuid.clone(), f)).collect();
+    let mut existing_sends_map: HashMap<SendId, DbSend> =
+        existing_sends.into_iter().map(|s| (s.uuid.clone(), s)).collect();
+    let mut existing_ciphers_map: HashMap<CipherId, Cipher> =
+        existing_ciphers.into_iter().map(|c| (c.uuid.clone(), c)).collect();
 
     // Prepare all updates in memory first, then commit everything in one chunked atomic D1 batch.
     let mut updated_folders = Vec::with_capacity(data.account_data.folders.len());
@@ -895,10 +902,9 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
         // Skip `null` folder id entries.
         // See: https://github.com/bitwarden/clients/issues/8453
         if let Some(folder_id) = folder_data.id {
-            let Some(pos) = existing_folders.iter().position(|f| f.uuid == folder_id) else {
+            let Some(mut saved_folder) = existing_folders_map.remove(&folder_id) else {
                 err!("Folder doesn't exist")
             };
-            let mut saved_folder = existing_folders.swap_remove(pos);
             saved_folder.name = folder_data.name;
             updated_folders.push(saved_folder);
         }
@@ -906,10 +912,9 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     let mut updated_sends = Vec::with_capacity(data.account_data.sends.len());
     for send_data in data.account_data.sends {
-        let Some(pos) = send_data.id.as_ref().and_then(|id| existing_sends.iter().position(|s| &s.uuid == id)) else {
+        let Some(mut saved_send) = send_data.id.as_ref().and_then(|id| existing_sends_map.remove(id)) else {
             err!("Send doesn't exist")
         };
-        let mut saved_send = existing_sends.swap_remove(pos);
         // Like upstream, only the key changes on rotation
         saved_send.akey = send_data.key;
         updated_sends.push(saved_send);
@@ -919,11 +924,9 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     let mut updated_attachments = Vec::new();
     for cipher_data in data.account_data.ciphers {
         if cipher_data.organization_id.is_none() {
-            let Some(pos) = cipher_data.id.as_ref().and_then(|id| existing_ciphers.iter().position(|c| &c.uuid == id))
-            else {
+            let Some(mut saved_cipher) = cipher_data.id.as_ref().and_then(|id| existing_ciphers_map.remove(id)) else {
                 err!("Cipher doesn't exist")
             };
-            let mut saved_cipher = existing_ciphers.swap_remove(pos);
             let state = apply_cipher_data(&mut saved_cipher, cipher_data, user_id, false, Some(&valid_folder_ids))?;
             if let Some(attachments) = state.attachments2 {
                 for (id, att_data) in attachments {
@@ -1172,7 +1175,7 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     }
 
     if let Some(existing_user) = User::find_by_mail(&new_email, &conn).await {
-        if CONFIG.mail_enabled() {
+        if CONFIG.mail_enabled() && crate::ratelimit::check_limit_email_recipient(&new_email).await.is_ok() {
             // check if existing_user has already registered
             if existing_user.password_hash.is_empty() {
                 // inform an invited user about how to delete their temporary account if the
@@ -1350,11 +1353,20 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 }
 
 #[worker::send]
-async fn post_verify_email(headers: Headers) -> EmptyResult {
+async fn post_verify_email(headers: Headers, conn: DbConn) -> EmptyResult {
     let user = headers.user;
 
     if !CONFIG.mail_enabled() {
         err!("Cannot verify email address");
+    }
+
+    crate::ratelimit::check_limit_user_action("verify-email", &user.uuid).await?;
+    crate::ratelimit::check_limit_email_recipient(&user.email).await?;
+
+    let now = Utc::now().naive_utc();
+    let cutoff = now - TimeDelta::seconds(EMAIL_CHANGE_COOLDOWN_SECS);
+    if !User::claim_verify_email_cooldown(&user.uuid, now, cutoff, &conn).await? {
+        err!("Please wait before requesting another verification email");
     }
 
     mail::send_verify_email(&user.email, &user.uuid).await
@@ -1368,9 +1380,11 @@ struct VerifyEmailTokenData {
 }
 
 #[worker::send]
-async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, ip: ClientIp, conn: DbConn) -> EmptyResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
+async fn post_verify_email_token(
+    _ip: RateLimitedClientIp,
+    data: Json<VerifyEmailTokenData>,
+    conn: DbConn,
+) -> EmptyResult {
     let data: VerifyEmailTokenData = data.into_inner();
 
     let Ok(claims) = decode_verify_email(&data.token) else {
@@ -1399,12 +1413,16 @@ struct DeleteRecoverData {
 }
 
 #[worker::send]
-async fn post_delete_recover(data: Json<DeleteRecoverData>, ip: ClientIp, conn: DbConn, ctx: WorkerCtx) -> EmptyResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
+async fn post_delete_recover(
+    _ip: RateLimitedEmailIp,
+    data: Json<DeleteRecoverData>,
+    conn: DbConn,
+    ctx: WorkerCtx,
+) -> EmptyResult {
     let data: DeleteRecoverData = data.into_inner();
 
     if CONFIG.mail_enabled() {
+        crate::ratelimit::check_limit_email_recipient(&data.email).await?;
         if let Some(user) = User::find_by_mail(&data.email, &conn).await {
             // Dispatch asynchronously so known and unknown addresses take equivalent response paths.
             ctx.wait_until(async move {
@@ -1432,13 +1450,11 @@ struct DeleteRecoverTokenData {
 
 #[worker::send]
 async fn post_delete_recover_token(
+    _ip: RateLimitedClientIp,
     data: Json<DeleteRecoverTokenData>,
-    ip: ClientIp,
     conn: DbConn,
     nt: Notify,
 ) -> EmptyResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
     let data: DeleteRecoverTokenData = data.into_inner();
 
     let Ok(claims) = decode_delete(&data.token) else {
@@ -1519,10 +1535,13 @@ struct PasswordHintData {
 }
 
 #[worker::send]
-async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn, ctx: WorkerCtx) -> EmptyResult {
+async fn password_hint(
+    _ip: RateLimitedEmailIp,
+    data: Json<PasswordHintData>,
+    conn: DbConn,
+    ctx: WorkerCtx,
+) -> EmptyResult {
     const NO_HINT: &str = "Sorry, you have no password hint...";
-
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
     if !CONFIG.password_hints_allowed() || (!CONFIG.mail_enabled() && !CONFIG.show_password_hint()) {
         err!("This server is not configured to provide password hints.");
@@ -1530,6 +1549,9 @@ async fn password_hint(data: Json<PasswordHintData>, ip: ClientIp, conn: DbConn,
 
     let data: PasswordHintData = data.into_inner();
     let email = &data.email;
+    if CONFIG.mail_enabled() {
+        crate::ratelimit::check_limit_email_recipient(email).await?;
+    }
 
     match User::find_by_mail(email, &conn).await {
         None => {
@@ -1640,9 +1662,7 @@ fn unknown_email_kdf(email: &str) -> (i32, i32, Option<i32>, Option<i32>) {
     KDF_SETTINGS[crate::auth::prelogin_kdf_index(email, KDF_SETTINGS.len())]
 }
 
-pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
-    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-
+pub async fn prelogin(data: Json<PreloginData>, conn: DbConn) -> JsonResult {
     let data: PreloginData = data.into_inner();
     // Normalized once, so the lookup and the settings for an unknown email use the same value
     let email = data.email.trim().to_lowercase();
@@ -1858,7 +1878,13 @@ async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: Cli
     let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
-    for push_id in &push_ids {
+    if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+        warn!(
+            "Truncating push relay unregistrations from {} to {MAX_PUSH_UNREGISTER_PER_REQUEST} to stay within subrequest limits",
+            push_ids.len()
+        );
+    }
+    for push_id in push_ids.iter().take(MAX_PUSH_UNREGISTER_PER_REQUEST) {
         if let Err(e) = unregister_push_device(Some(push_id)).await
             && first_err.is_none()
         {
@@ -1900,13 +1926,12 @@ struct AuthRequestRequest {
 
 #[worker::send]
 async fn post_auth_request(
+    _ip: RateLimitedClientIp,
     data: Json<AuthRequestRequest>,
     client_headers: ClientHeaders,
     conn: DbConn,
     nt: Notify,
 ) -> JsonResult {
-    crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip).await?;
-
     let data = data.into_inner();
     if data.access_code.is_empty()
         || data.access_code.len() > MAX_AUTH_REQUEST_ACCESS_CODE_LEN

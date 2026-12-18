@@ -115,9 +115,11 @@ fn check_duo_fields_custom(data: &EnableDuoData) -> bool {
 }
 
 #[worker::send]
-async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn) -> JsonResult {
+async fn activate_duo(headers: Headers, data: Json<EnableDuoData>, conn: DbConn) -> JsonResult {
     let data: EnableDuoData = data.into_inner();
     let user = headers.user;
+
+    crate::ratelimit::check_limit_user_action("2fa-setup", &user.uuid).await?;
 
     two_factor::validate_duo(&data.user_verification_token, &user.uuid, None, false)?;
 
@@ -175,8 +177,8 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
 }
 
 #[worker::send]
-async fn activate_duo_put(data: Json<EnableDuoData>, headers: Headers, conn: DbConn) -> JsonResult {
-    activate_duo(data, headers, conn).await
+async fn activate_duo_put(headers: Headers, data: Json<EnableDuoData>, conn: DbConn) -> JsonResult {
+    activate_duo(headers, data, conn).await
 }
 
 #[worker::send]

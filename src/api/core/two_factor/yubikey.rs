@@ -154,12 +154,14 @@ async fn generate_yubikey(data: Json<PasswordOrOtpData>, headers: Headers, conn:
 }
 
 #[worker::send]
-async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn: DbConn) -> JsonResult {
+async fn activate_yubikey(headers: Headers, data: Json<EnableYubikeyData>, conn: DbConn) -> JsonResult {
     get_yubico_credentials()?;
 
     let data: EnableYubikeyData = data.into_inner();
     let yubikeys = parse_yubikeys(&data);
     let user = headers.user;
+
+    crate::ratelimit::check_limit_user_action("2fa-setup", &user.uuid).await?;
 
     if yubikeys.is_empty() {
         // Return an error to prevent saving empty keys which would cause users not being able to login anymore.
@@ -243,8 +245,8 @@ async fn activate_yubikey(data: Json<EnableYubikeyData>, headers: Headers, conn:
 }
 
 #[worker::send]
-async fn activate_yubikey_put(data: Json<EnableYubikeyData>, headers: Headers, conn: DbConn) -> JsonResult {
-    activate_yubikey(data, headers, conn).await
+async fn activate_yubikey_put(headers: Headers, data: Json<EnableYubikeyData>, conn: DbConn) -> JsonResult {
+    activate_yubikey(headers, data, conn).await
 }
 
 #[worker::send]

@@ -5,11 +5,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CACHE, readPin, run, wrangler } from './lib.mjs';
+import { CACHE, ROOT, readPin, run, wrangler } from './lib.mjs';
 
 const SCHEMA_QUERY = "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name";
 // Tables D1 and wrangler add for their own use
 const INTERNAL = /^(_cf_|d1_migrations|sqlite_)/;
+const INDEXES_FILE = join(ROOT, 'resources', 'd1-indexes.sql');
 
 const { vaultwarden } = readPin();
 const checkout = join(CACHE, 'vaultwarden');
@@ -50,6 +51,23 @@ try {
     process.exitCode = 1;
   } else {
     console.log(`The D1 schema matches Vaultwarden ${vaultwarden.tag}'s SQLite schema (${want.length} objects)`);
+
+    // Verify vwcf's idempotent secondary indexes apply cleanly on top of the upstream schema
+    // (catches column renames/drops on upstream sync) and only create `idx_vwcf_*` indexes.
+    local('d1', 'execute', 'DB', '--file', INDEXES_FILE);
+    const afterIdx = JSON.parse(local('d1', 'execute', 'DB', '--json', '--command', SCHEMA_QUERY));
+    const afterRows = afterIdx[0].results.filter((row) => !INTERNAL.test(row.name));
+    const added = afterRows.filter((row) => !got.includes(`${row.type} ${row.name}: ${row.sql.replace(/\s+/g, ' ').trim()}`));
+    const invalid = added.filter((row) => row.type !== 'index' || !row.name.startsWith('idx_vwcf_'));
+    if (added.length === 0 || invalid.length > 0) {
+      for (const row of invalid) console.error(`! unexpected object from d1-indexes.sql: ${row.type} ${row.name}`);
+      console.error('resources/d1-indexes.sql must only create idx_vwcf_* indexes');
+      process.exitCode = 1;
+    } else {
+      // Confirm idempotency by applying a second time.
+      local('d1', 'execute', 'DB', '--file', INDEXES_FILE);
+      console.log(`Applied ${added.length} vwcf D1 secondary indexes cleanly`);
+    }
   }
 } finally {
   rmSync(state, { recursive: true, force: true });

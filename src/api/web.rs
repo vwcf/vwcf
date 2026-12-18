@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{ApiResult, Json, core::now},
+    api::{ApiResult, Json, RateLimitedClientIp, core::now},
     auth::decode_file_download,
     db::{
         DbConn,
@@ -97,6 +97,7 @@ struct AttachmentTokenQuery {
 
 #[worker::send]
 async fn attachments(
+    _ip: RateLimitedClientIp,
     method: Method,
     cipher_id: CipherId,
     attachment_id: AttachmentId,

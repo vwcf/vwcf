@@ -473,6 +473,10 @@ pub async fn push_logout(user: &User, acting_device: Option<&Device>, conn: &DbC
     .await;
 }
 
+/// Maximum sequential push-relay unregister calls performed in a single invocation so a user
+/// with many devices cannot exceed Workers' 50 external subrequests/invocation limit.
+pub(crate) const MAX_PUSH_UNREGISTER_PER_REQUEST: usize = 25;
+
 /// Sends a logout notification while devices are still registered at the relay, then best-effort
 /// unregisters each device so revoked/deleted accounts do not leave stale relay registrations.
 pub async fn push_logout_and_unregister(
@@ -484,7 +488,13 @@ pub async fn push_logout_and_unregister(
     let payload = logout_payload(user, acting_device);
     let task = async move {
         send_to_push_relay(payload).await;
-        for push_id in push_ids {
+        if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+            warn!(
+                "Truncating push relay unregistrations from {} to {MAX_PUSH_UNREGISTER_PER_REQUEST} to stay within subrequest limits",
+                push_ids.len()
+            );
+        }
+        for push_id in push_ids.into_iter().take(MAX_PUSH_UNREGISTER_PER_REQUEST) {
             if let Err(e) = unregister_push_device(Some(&push_id)).await {
                 error!("Unable to unregister device from push relay: {e:?}");
             }

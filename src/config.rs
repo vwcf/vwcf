@@ -851,8 +851,8 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         }
     }
 
-    if cfg.password_iterations < 100_000 {
-        err!("PASSWORD_ITERATIONS should be at least 100000 or higher. The default is 100000!");
+    if !(100_000..=MAX_PASSWORD_ITERATIONS).contains(&cfg.password_iterations) {
+        err!("PASSWORD_ITERATIONS must be between 100000 and 2000000. The default is 100000!");
     }
 
     if !(1..=90).contains(&cfg.two_factor_remember_days) {
@@ -1270,6 +1270,10 @@ fn to_json<'reg, 'rc>(
     out.write(&safe_json)?;
     Ok(())
 }
+
+/// Upper bound on server-side PBKDF2 iterations so a misconfigured value cannot exhaust
+/// Workers CPU time on every login (still allows Vaultwarden's 600,000+ on Workers Paid).
+const MAX_PASSWORD_ITERATIONS: i32 = 2_000_000;
 
 /// Maximum Argon2 PHC parameters accepted for `ADMIN_TOKEN` on Cloudflare Workers (128 MiB isolate
 /// cap; `66_000` KiB accommodates Vaultwarden's documented `-k 65540` example with headroom).
@@ -1810,5 +1814,20 @@ mod tests {
             "https://push.example.com/path"
         );
         assert_eq!(sanitize_support_url("bitwarden"), "bitwarden");
+    }
+
+    #[test]
+    fn validate_config_bounds_password_iterations() {
+        let mut paid = default_items();
+        paid.password_iterations = 600_000;
+        assert!(validate_config(&paid).is_ok());
+
+        let mut at_max = default_items();
+        at_max.password_iterations = 2_000_000;
+        assert!(validate_config(&at_max).is_ok());
+
+        let mut too_high = default_items();
+        too_high.password_iterations = 2_000_001;
+        assert!(validate_config(&too_high).is_err());
     }
 }
