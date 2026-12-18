@@ -45,14 +45,18 @@ pub fn routes() -> Router {
 }
 
 #[worker::send]
-async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbConn) -> JsonResult {
+async fn login(
+    _ip: RateLimitedClientIp,
+    data: Form<ConnectData>,
+    client_header: ClientHeaders,
+    conn: DbConn,
+) -> JsonResult {
     let data: ConnectData = data.into_inner();
 
     let mut user_id: Option<UserId> = None;
 
     let login_result = match data.grant_type.as_ref() {
         "refresh_token" => {
-            crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip).await?;
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }
@@ -71,7 +75,6 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
         }
         "authorization_code" => err!("SSO sign-in is not available"),
         "send_access" => {
-            crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip).await?;
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.send_id.as_ref(), "send_id cannot be blank")?;
 

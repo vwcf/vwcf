@@ -609,6 +609,8 @@ mod tests {
 
     #[test]
     fn public_cacheable_get_omits_vary_origin_only_when_safe() {
+        crate::config::init_defaults_for_test();
+
         let make = |method: Method, path: &str, origin: Option<&str>| RequestInfo {
             method,
             path: path.to_owned(),
@@ -617,17 +619,21 @@ mod tests {
             request_headers: None,
         };
 
-        assert!(make(Method::GET, "/icons/example.com/icon.png", None).is_public_cacheable_get());
-        assert!(make(Method::GET, "/", None).is_public_cacheable_get());
-        assert!(make(Method::GET, "/app-id.json", None).is_public_cacheable_get());
-        assert!(make(Method::GET, "/.well-known/apple-app-site-association", None).is_public_cacheable_get());
+        for path in ["/icons/example.com/icon.png", "/", "/app-id.json", "/.well-known/apple-app-site-association"] {
+            let mut res = Response::new(Body::empty());
+            make(Method::GET, path, None).finalize(&mut res);
+            assert!(res.headers().get(header::VARY).is_none(), "expected no Vary header on GET {path}");
+        }
 
         // Requests with an Origin header, non-GET methods, or API paths keep Vary: Origin
-        assert!(
-            !make(Method::GET, "/icons/example.com/icon.png", Some("https://vault.example.com"))
-                .is_public_cacheable_get()
-        );
-        assert!(!make(Method::POST, "/", None).is_public_cacheable_get());
-        assert!(!make(Method::GET, "/api/sync", None).is_public_cacheable_get());
+        for (method, path, origin) in [
+            (Method::GET, "/icons/example.com/icon.png", Some("https://vault.example.com")),
+            (Method::POST, "/", None),
+            (Method::GET, "/api/sync", None),
+        ] {
+            let mut res = Response::new(Body::empty());
+            make(method, path, origin).finalize(&mut res);
+            assert_eq!(res.headers().get(header::VARY).and_then(|v| v.to_str().ok()), Some("Origin"));
+        }
     }
 }

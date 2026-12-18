@@ -354,6 +354,34 @@ impl<S: Send + Sync> FromRequestParts<S> for RateLimitedLoginIp {
     }
 }
 
+/// Extracts authenticated `Headers` and enforces the per-account `import` rate limit before
+/// `LargeJson<T>` buffers or parses a 20 MiB request body.
+pub struct RateLimitedImportHeaders(pub crate::auth::Headers);
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedImportHeaders {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let headers = crate::auth::Headers::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_user_action("import", &headers.user.uuid).await?;
+        Ok(Self(headers))
+    }
+}
+
+/// Extracts authenticated `Headers` and enforces the per-account password-verification rate limit
+/// before `LargeJson<T>` buffers or parses a 20 MiB request body.
+pub struct RateLimitedPasswordHeaders(pub crate::auth::Headers);
+
+impl<S: Send + Sync> FromRequestParts<S> for RateLimitedPasswordHeaders {
+    type Rejection = crate::Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let headers = crate::auth::Headers::from_request_parts(parts, state).await?;
+        crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
+        Ok(Self(headers))
+    }
+}
+
 /// A JSON request body or response, like Rocket's `Json` (capped at 1 MiB for incoming bodies).
 pub struct Json<T>(pub T);
 

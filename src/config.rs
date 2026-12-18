@@ -39,6 +39,13 @@ fn auto_detect_domain(uri: &Uri) -> String {
     format!("{scheme}://{authority}")
 }
 
+#[cfg(test)]
+pub(crate) fn init_defaults_for_test() {
+    let mut items = tests::default_items();
+    items.domain = "https://vault.example.com".to_owned();
+    CONFIG.items.set(items).ok();
+}
+
 /// Loads the configuration on the first request. Without `DOMAIN`, the origin of that
 /// request is used, which is the URL the Worker is reached at.
 pub fn init(uri: &Uri) -> Result<(), Error> {
@@ -1273,7 +1280,7 @@ fn to_json<'reg, 'rc>(
 
 /// Upper bound on server-side PBKDF2 iterations so a misconfigured value cannot exhaust
 /// Workers CPU time on every login (still allows Vaultwarden's 600,000+ on Workers Paid).
-const MAX_PASSWORD_ITERATIONS: i32 = 2_000_000;
+pub const MAX_PASSWORD_ITERATIONS: i32 = 2_000_000;
 
 /// Maximum Argon2 PHC parameters accepted for `ADMIN_TOKEN` on Cloudflare Workers (128 MiB isolate
 /// cap; `66_000` KiB accommodates Vaultwarden's documented `-k 65540` example with headroom).
@@ -1383,7 +1390,7 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
 mod tests {
     use super::*;
 
-    fn default_items() -> ConfigItems {
+    pub(super) fn default_items() -> ConfigItems {
         ConfigItems {
             domain: "https://vault.example.com".to_owned(),
             ..ConfigItems::default()

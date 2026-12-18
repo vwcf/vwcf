@@ -94,7 +94,7 @@ pub async fn check_limit_user_action(action: &str, user_id: &UserId) -> Result<(
 
 /// Per-account rate limit for R2 file upload endpoints to bound aborted multipart Class A ops.
 pub async fn check_limit_user_upload(user_id: &UserId) -> Result<(), Error> {
-    if is_allowed("UNAUTHENTICATED_RATELIMIT", format!("upload:{user_id}")).await {
+    if is_allowed("LOGIN_RATELIMIT", format!("upload:{user_id}")).await {
         Ok(())
     } else {
         err_code!("Too many requests", 429);

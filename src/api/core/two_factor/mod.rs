@@ -153,14 +153,48 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
             }
         };
 
-    let mut delete_queries = Vec::new();
-    for login in incomplete_logins {
+    if incomplete_logins.is_empty() {
+        return;
+    }
+
+    // Atomically claim & delete exact (user_uuid, device_uuid, login_time) rows before sending
+    // emails so: (1) orphaned rows without a user are cleaned up, (2) a concurrently inserted
+    // newer attempt for the same device is preserved, (3) a permanently failing recipient cannot
+    // head-of-line block newer rows on subsequent ticks, and (4) a D1 failure never causes
+    // duplicate alerts.
+    let claim_queries = incomplete_logins
+        .iter()
+        .map(|login| {
+            TwoFactorIncomplete::claim_by_user_device_and_time_query(
+                &login.user_uuid,
+                &login.device_uuid,
+                login.login_time,
+                conn,
+            )
+        })
+        .collect();
+    let claim_results = match conn.batch_results(claim_queries).await {
+        Ok(results) => results,
+        Err(e) => {
+            error!("Error claiming incomplete 2FA records: {e:#?}");
+            return;
+        }
+    };
+
+    for (login, result) in incomplete_logins.into_iter().zip(claim_results.iter()) {
+        if !TwoFactorIncomplete::was_claimed(result).unwrap_or(false) {
+            continue;
+        }
+        let Some(user_email) = login.user_email else {
+            error!("User '{}', not found!", login.user_uuid);
+            continue;
+        };
         info!(
             "User {} did not complete a 2FA login within the configured time limit. IP: {}",
-            login.user_email, login.ip_address
+            user_email, login.ip_address
         );
-        match mail::send_incomplete_2fa_login(
-            &login.user_email,
+        if let Err(e) = mail::send_incomplete_2fa_login(
+            &user_email,
             &login.ip_address,
             &login.login_time,
             &login.device_name,
@@ -168,23 +202,8 @@ pub async fn send_incomplete_2fa_notifications(conn: &DbConn) {
         )
         .await
         {
-            Ok(()) => {
-                delete_queries.push(TwoFactorIncomplete::delete_by_user_and_device_query(
-                    &login.user_uuid,
-                    &login.device_uuid,
-                    conn,
-                ));
-            }
-            Err(e) => {
-                error!("Error sending incomplete 2FA email: {e:#?}");
-            }
+            error!("Error sending incomplete 2FA email: {e:#?}");
         }
-    }
-
-    if !delete_queries.is_empty()
-        && let Err(e) = conn.batch(delete_queries).await
-    {
-        error!("Error deleting incomplete 2FA records: {e:#?}");
     }
 }
 

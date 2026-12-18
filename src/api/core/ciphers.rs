@@ -13,7 +13,8 @@ use worker::send::SendFuture;
 use crate::{
     CONFIG,
     api::{
-        self, ApiResult, EmptyResult, Json, JsonResult, LargeJson, Multipart, Notify, PasswordOrOtpData, UpdateType,
+        self, ApiResult, EmptyResult, Json, JsonResult, LargeJson, Multipart, Notify, PasswordOrOtpData,
+        RateLimitedImportHeaders, UpdateType,
         core::{SIZE_525_MB, folders::FolderData, log_event},
     },
     auth::{ClientVersion, Headers},
@@ -617,13 +618,11 @@ fn validate_import_bounds(ciphers: usize, folders: usize, relationships: usize) 
 
 #[worker::send]
 async fn post_ciphers_import(
-    mut headers: Headers,
+    RateLimitedImportHeaders(mut headers): RateLimitedImportHeaders,
     data: LargeJson<ImportData>,
     conn: DbConn,
     nt: Notify,
 ) -> EmptyResult {
-    crate::ratelimit::check_limit_user_action("import", &headers.user.uuid).await?;
-
     // Personal ownership org policy is not ported yet.
     let data: ImportData = data.into_inner();
     validate_import_bounds(data.ciphers.len(), data.folders.len(), data.folder_relationships.len())?;

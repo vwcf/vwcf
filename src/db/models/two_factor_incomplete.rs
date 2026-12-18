@@ -41,7 +41,7 @@ pub struct IncompleteTwoFactorWithEmail {
     #[serde(deserialize_with = "sqlite::datetime")]
     pub login_time: NaiveDateTime,
     pub ip_address: String,
-    pub user_email: String,
+    pub user_email: Option<String>,
 }
 
 impl TwoFactorIncomplete {
@@ -119,7 +119,7 @@ impl TwoFactorIncomplete {
             "SELECT t.user_uuid, t.device_uuid, t.device_name, t.device_type, t.login_time, t.ip_address,
                     u.email AS user_email
              FROM twofactor_incomplete t
-             INNER JOIN users u ON u.uuid = t.user_uuid
+             LEFT JOIN users u ON u.uuid = t.user_uuid
              WHERE t.login_time < ?1
              ORDER BY t.login_time ASC
              LIMIT ?2",
@@ -131,18 +131,38 @@ impl TwoFactorIncomplete {
         .map_res("Error loading twofactor_incomplete")
     }
 
-    pub fn delete_by_user_and_device_query<'a>(
+    /// Atomically claims and deletes an exact `(user_uuid, device_uuid, login_time)` record so a
+    /// concurrently replaced attempt for the same device is never deleted and a claimed row cannot
+    /// be emailed twice on subsequent cron runs.
+    pub fn claim_by_user_device_and_time_query<'a>(
         user_uuid: &UserId,
         device_uuid: &DeviceId,
+        login_time: NaiveDateTime,
         conn: &'a DbConn,
     ) -> crate::db::Query<'a> {
-        conn.query("DELETE FROM twofactor_incomplete WHERE user_uuid = ?1 AND device_uuid = ?2")
-            .bind(user_uuid)
-            .bind(device_uuid)
+        conn.query(
+            "DELETE FROM twofactor_incomplete
+             WHERE user_uuid = ?1 AND device_uuid = ?2 AND login_time = ?3
+             RETURNING user_uuid",
+        )
+        .bind(user_uuid)
+        .bind(device_uuid)
+        .bind(login_time)
+    }
+
+    pub fn was_claimed(result: &worker::D1Result) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            user_uuid: UserId,
+        }
+        Ok(crate::db::first_row::<IdRow>(result).map_res("Error parsing twofactor_incomplete claim")?.is_some())
     }
 
     pub async fn delete_by_user_and_device(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
-        Self::delete_by_user_and_device_query(user_uuid, device_uuid, conn)
+        conn.query("DELETE FROM twofactor_incomplete WHERE user_uuid = ?1 AND device_uuid = ?2")
+            .bind(user_uuid)
+            .bind(device_uuid)
             .execute()
             .await
             .map_res("Error in twofactor_incomplete::delete_by_user_and_device()")

@@ -220,6 +220,7 @@ pub async fn send_token(user_id: &UserId, conn: &DbConn) -> EmptyResult {
     }
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
+    crate::ratelimit::check_limit_email_recipient(&twofactor_data.email).await?;
     twofactor_data.set_token(generated_token);
     let updated_data = twofactor_data.to_json();
 
@@ -300,6 +301,7 @@ async fn send_email(data: Json<SendEmailData>, headers: Headers, conn: DbConn) -
     if !is_valid_email(&target_email) {
         err!("Invalid email address")
     }
+    crate::ratelimit::check_limit_email_recipient(&target_email).await?;
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
     let twofactor_data = EmailTokenData::new(target_email, Some(generated_token));

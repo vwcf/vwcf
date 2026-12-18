@@ -13,7 +13,7 @@ use crate::{
     CONFIG,
     api::{
         AnonymousNotify, ApiResult, EmptyResult, Json, JsonResult, LargeJson, MAX_PUSH_UNREGISTER_PER_REQUEST, Notify,
-        PasswordOrOtpData, RateLimitedClientIp, RateLimitedEmailIp, WorkerCtx,
+        PasswordOrOtpData, RateLimitedClientIp, RateLimitedEmailIp, RateLimitedPasswordHeaders, WorkerCtx,
         core::{
             SendData,
             ciphers::{CipherData, apply_cipher_data},
@@ -847,10 +847,13 @@ fn validate_keydata(
 }
 
 #[worker::send]
-async fn post_rotatekey(headers: Headers, data: LargeJson<KeyData>, conn: DbConn, nt: Notify) -> EmptyResult {
+async fn post_rotatekey(
+    RateLimitedPasswordHeaders(headers): RateLimitedPasswordHeaders,
+    data: LargeJson<KeyData>,
+    conn: DbConn,
+    nt: Notify,
+) -> EmptyResult {
     let data: KeyData = data.into_inner();
-
-    crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
 
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash).await {
         err!("Invalid password")
@@ -1174,8 +1177,12 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
         }
     }
 
+    if CONFIG.mail_enabled() {
+        crate::ratelimit::check_limit_email_recipient(&new_email).await?;
+    }
+
     if let Some(existing_user) = User::find_by_mail(&new_email, &conn).await {
-        if CONFIG.mail_enabled() && crate::ratelimit::check_limit_email_recipient(&new_email).await.is_ok() {
+        if CONFIG.mail_enabled() {
             // check if existing_user has already registered
             if existing_user.password_hash.is_empty() {
                 // inform an invited user about how to delete their temporary account if the
@@ -1369,7 +1376,12 @@ async fn post_verify_email(headers: Headers, conn: DbConn) -> EmptyResult {
         err!("Please wait before requesting another verification email");
     }
 
-    mail::send_verify_email(&user.email, &user.uuid).await
+    if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
+        drop(User::release_verify_email_cooldown(&user.uuid, now, user.last_verifying_at, &conn).await);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1879,10 +1891,7 @@ async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: Cli
 
     let mut first_err = None;
     if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
-        warn!(
-            "Truncating push relay unregistrations from {} to {MAX_PUSH_UNREGISTER_PER_REQUEST} to stay within subrequest limits",
-            push_ids.len()
-        );
+        warn!("Push relay unregistration batch truncated to stay within Workers subrequest limits");
     }
     for push_id in push_ids.iter().take(MAX_PUSH_UNREGISTER_PER_REQUEST) {
         if let Err(e) = unregister_push_device(Some(push_id)).await

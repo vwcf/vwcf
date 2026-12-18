@@ -3750,6 +3750,17 @@ async function accountManagement(initialPasswordHash, publicKey) {
   await api(`/api/devices/identifier/${deviceIdentifier}/clear-token`, { method: 'PUT' });
 
   step('bulk import and vault purge');
+  const oversizedImport = await apiRaw('/api/ciphers/import', {
+    token,
+    json: {
+      folders: Array.from({ length: 1001 }, (_, i) => ({ name: `2.f-${i}` })),
+      ciphers: [],
+      folderRelationships: [],
+    },
+  });
+  assert.equal(oversizedImport.status, 400);
+  assert.match(oversizedImport.text, /Import exceeds maximum allowed size/i);
+
   await api('/api/ciphers/import', {
     token,
     json: {

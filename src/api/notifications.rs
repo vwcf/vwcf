@@ -513,7 +513,11 @@ mod hub {
                     for ws in sockets {
                         ws.close(Some(1000), Some("Auth request closed")).ok();
                     }
-                    if had_sockets || self.alarm_ms.get().is_some() {
+                    // Delete any persisted alarm (including on a cold hub whose in-memory alarm
+                    // cache was reset after hibernation), while skipping the storage write when we
+                    // confirm no alarm exists.
+                    let has_alarm = had_sockets || self.cached_alarm_ms().await.is_some();
+                    if has_alarm {
                         if self.state.storage().delete_alarm().await.is_ok() {
                             self.alarm_known.set(true);
                             self.alarm_ms.set(None);
@@ -599,6 +603,16 @@ mod hub {
                     if !state.handshaked || data != PING {
                         ws.close(Some(1002), Some("Unexpected message")).ok();
                         return Ok(());
+                    }
+                    // Upgrade pre-deploy hibernated attachments that lack a `conn_id` once so
+                    // legacy sockets never share a single rate-limit bucket (`0`).
+                    if state.conn_id == 0 {
+                        state.conn_id = u32::from_le_bytes(crate::crypto::get_random_bytes::<4>()).max(1);
+                        if let Err(e) = ws.serialize_attachment(&state) {
+                            warn!("Error upgrading legacy WS state, closing socket: {e}");
+                            ws.close(None, None::<&str>).ok();
+                            return Ok(());
+                        }
                     }
                     if !self.ping_limiter.borrow_mut().check_and_record(state.conn_id, Utc::now().timestamp_millis()) {
                         self.ping_limiter.borrow_mut().remove(state.conn_id);

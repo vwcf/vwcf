@@ -207,7 +207,10 @@ impl User {
     }
 
     pub async fn check_valid_password(&self, password: &str) -> bool {
-        if self.password_iterations <= 0 || self.password_hash.is_empty() || self.salt.is_empty() {
+        if !(1..=crate::config::MAX_PASSWORD_ITERATIONS).contains(&self.password_iterations)
+            || self.password_hash.is_empty()
+            || self.salt.is_empty()
+        {
             return false;
         }
         crypto::verify_password_hash(
@@ -921,6 +924,8 @@ impl User {
 
     /// Atomically claims the `POST /api/accounts/verify-email` cooldown slot so a user cannot
     /// hammer verification emails faster than the cooldown interval (including concurrently).
+    /// Intentionally leaves `updated_at` untouched so legacy email-change tokens that fall back
+    /// to `updated_at` do not have their expiry window extended.
     pub async fn claim_verify_email_cooldown(
         uuid: &UserId,
         now: NaiveDateTime,
@@ -936,7 +941,7 @@ impl User {
         let updated: Option<IdRow> = conn
             .query(
                 "UPDATE users
-                 SET last_verifying_at = ?1, updated_at = ?1
+                 SET last_verifying_at = ?1
                  WHERE uuid = ?2
                    AND (last_verifying_at IS NULL OR last_verifying_at <= ?3)
                  RETURNING uuid",
@@ -948,6 +953,27 @@ impl User {
             .await
             .map_res("Error updating verification email cooldown")?;
         Ok(updated.is_some())
+    }
+
+    /// Restores the previous `last_verifying_at` timestamp if sending the verification email
+    /// fails, only while the row still holds our claimed `claimed_at` value.
+    pub async fn release_verify_email_cooldown(
+        uuid: &UserId,
+        claimed_at: NaiveDateTime,
+        previous: Option<NaiveDateTime>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.query(
+            "UPDATE users
+             SET last_verifying_at = ?1
+             WHERE uuid = ?2 AND last_verifying_at = ?3",
+        )
+        .bind(previous)
+        .bind(uuid)
+        .bind(claimed_at)
+        .execute()
+        .await
+        .map_res("Error releasing verification email cooldown")
     }
 
     /// Stores a pending email-change request without overwriting unrelated columns.
@@ -1248,6 +1274,10 @@ mod tests {
         assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.password_iterations = -5;
+        assert!(!pollster::block_on(user.check_valid_password(&probe)));
+
+        user.salt = vec![4, 5, 6];
+        user.password_iterations = crate::config::MAX_PASSWORD_ITERATIONS + 1;
         assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.totp_recover = Some(String::new());
