@@ -1,13 +1,14 @@
 //
 // Web Headers and caching
 //
-use std::{collections::HashMap, fmt, str::FromStr};
+use std::{collections::HashMap, fmt, pin::Pin, str::FromStr};
 
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, Method, Response, StatusCode, Uri, header},
 };
 use chrono::{DateTime, NaiveDateTime};
+use futures_util::Stream;
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
@@ -67,6 +68,7 @@ impl RequestInfo {
 
     /// Port of upstream's `Cors` and `AppHeaders` fairings.
     pub fn finalize(&self, res: &mut Response<Body>) {
+        res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
         if let Some(origin) = self.allowed_origin().and_then(|o| HeaderValue::from_str(o).ok()) {
             res.headers_mut().insert("Access-Control-Allow-Origin", origin);
         }
@@ -110,34 +112,13 @@ impl RequestInfo {
             let allowed_iframe_ancestors = CONFIG.allowed_iframe_ancestors();
             let allowed_connect_src = CONFIG.allowed_connect_src();
             let icon_service_csp = CONFIG._icon_service_csp();
-            [
-                "default-src 'none'",
-                "font-src 'self'",
-                "manifest-src 'self'",
-                "base-uri 'self'",
-                "form-action 'self'",
-                "media-src 'self'",
-                "object-src 'self' blob:",
-                "script-src 'self' 'wasm-unsafe-eval'",
-                "style-src 'self' 'unsafe-inline'",
-                "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
-                "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
-                &format!(
-                    "frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* {allowed_iframe_ancestors}"
-                ),
-                &format!("img-src 'self' data: https://haveibeenpwned.com {icon_service_csp}"),
-                &format!(
-                    "connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net {allowed_connect_src}"
-                ),
-            ]
-            .into_iter()
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("; ")
+            build_app_csp(&allowed_iframe_ancestors, &allowed_connect_src, &icon_service_csp)
         };
-        if let Ok(csp) = HeaderValue::from_str(&csp) {
-            headers.insert("Content-Security-Policy", csp);
-        }
+        let csp_header = HeaderValue::from_str(&csp).unwrap_or_else(|e| {
+            error!("Invalid Content-Security-Policy header value ({e}); falling back to default CSP");
+            HeaderValue::from_str(&build_app_csp("", "", "")).expect("base CSP is valid")
+        });
+        headers.insert("Content-Security-Policy", csp_header);
         set(headers, "X-Frame-Options", "SAMEORIGIN");
 
         // Disable cache unless otherwise specified
@@ -145,6 +126,33 @@ impl RequestInfo {
             set(headers, "Cache-Control", "no-cache, no-store, max-age=0");
         }
     }
+}
+
+fn build_app_csp(allowed_iframe_ancestors: &str, allowed_connect_src: &str, icon_service_csp: &str) -> String {
+    [
+        "default-src 'none'",
+        "font-src 'self'",
+        "manifest-src 'self'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "media-src 'self'",
+        "object-src 'self' blob:",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "style-src 'self' 'unsafe-inline'",
+        "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+        "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+        &format!(
+            "frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* {allowed_iframe_ancestors}"
+        ),
+        &format!("img-src 'self' data: https://haveibeenpwned.com {icon_service_csp}"),
+        &format!(
+            "connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net {allowed_connect_src}"
+        ),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .collect::<Vec<_>>()
+    .join("; ")
 }
 
 fn set(headers: &mut HeaderMap, name: &'static str, value: &'static str) {
@@ -322,18 +330,59 @@ pub fn validate_and_format_date(dt: &str) -> String {
     }
 }
 
+/// Reads an outbound `worker::Response` body up to `max_bytes`, failing closed if either the
+/// `Content-Length` header or streamed payload exceeds the cap.
+pub async fn read_worker_response_bounded(
+    resp: &mut worker::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, worker::Error> {
+    if let Ok(Some(len_hdr)) = resp.headers().get("content-length")
+        && let Ok(len) = len_hdr.trim().parse::<usize>()
+    {
+        if len > max_bytes {
+            return Err(worker::Error::RustError("Response body exceeds size limit".to_owned()));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+    }
+
+    let mut stream = resp.stream()?;
+    let mut buf = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+        let chunk = chunk?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(worker::Error::RustError("Response body exceeds size limit".to_owned()));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Returns true or false if an email address is valid or not
 ///
-/// Some extra checks instead of only using email_address
-/// This prevents from weird email formats still excepted but in the end invalid
+/// Rejects RFC 5322 display text, domain literals, whitespace, control
+/// characters, and envelope-breaking punctuation so addresses are safe to use
+/// verbatim in SMTP commands and MIME headers.
 pub fn is_valid_email(email: &str) -> bool {
-    let Ok(email) = email_address::EmailAddress::from_str(email) else {
+    if email.is_empty()
+        || email.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\\'))
+    {
+        return false;
+    }
+    let options = email_address::Options::default().without_display_text().without_domain_literal();
+    let Ok(email) = email_address::EmailAddress::parse_with_options(email, options) else {
         return false;
     };
     let Ok(email_url) = url::Url::parse(&format!("https://{}", email.domain())) else {
         return false;
     };
-    email_url.domain().is_some() && email_url.path() == "/" && email_url.query().is_none()
+    email_url.domain().is_some()
+        && email_url.path() == "/"
+        && email_url.query().is_none()
+        && email_url.fragment().is_none()
+        && email_url.port().is_none()
+        && email_url.username().is_empty()
 }
 
 //
@@ -529,5 +578,18 @@ mod tests {
         assert_eq!(query_param_ci(&lower, "token").as_deref(), Some("xyz-789"));
         let empty: Uri = "/anonymous-hub?Token=".parse().unwrap();
         assert_eq!(query_param_ci(&empty, "token"), None);
+    }
+
+    #[test]
+    fn is_valid_email_rejects_display_text_and_smtp_injection() {
+        assert!(is_valid_email("alice@example.com"));
+        assert!(is_valid_email("alice+tag@sub.example.com"));
+        assert!(!is_valid_email("Alice <alice@example.com>"));
+        assert!(!is_valid_email("attacker@example.com>\r\nRCPT TO:<victim@example.com>"));
+        assert!(!is_valid_email("\"evil\\r\\n\"@example.com"));
+        assert!(!is_valid_email("alice@[127.0.0.1]"));
+        assert!(!is_valid_email("alice @example.com"));
+        assert!(!is_valid_email("alice@example.com\n"));
+        assert!(!is_valid_email("alice@example.com:25"));
     }
 }

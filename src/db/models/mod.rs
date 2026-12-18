@@ -22,8 +22,8 @@ pub use self::auth_request::{
 pub use self::cipher::{ArchiveUpdate, Cipher, CipherId, RepromptType};
 pub use self::collection::CollectionId;
 pub use self::device::{
-    AuthRequestGuard, Device, DeviceId, DeviceType, DeviceWithAuthRequest, PushId, RememberTokenGuard,
-    TwoFactorSnapshot,
+    AuthRequestGuard, Device, DeviceId, DeviceTouchResult, DeviceType, DeviceWithAuthRequest, PushId,
+    RememberTokenGuard, TwoFactorSnapshot,
 };
 pub use self::event::EventType;
 pub use self::favorite::{Favorite, FavoriteCipherRow};

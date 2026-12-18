@@ -110,6 +110,10 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             if config_ready {
                 api::core::two_factor::send_incomplete_2fa_notifications(&conn).await;
             }
+            if let Some(purge_ttl_secs) = config::incomplete_2fa_purge_ttl_secs_for_scheduled() {
+                let stale_cutoff = chrono::Utc::now().naive_utc() - chrono::TimeDelta::seconds(purge_ttl_secs);
+                db::models::TwoFactorIncomplete::purge_older_than(&stale_cutoff, &conn).await;
+            }
         }
         Err(e) => error!("Error getting DB for scheduled purge: {e:?}"),
     }

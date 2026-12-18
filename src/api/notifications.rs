@@ -40,6 +40,10 @@ const INITIAL_RESPONSE: &[u8] = &[0x7b, 0x7d, RECORD_SEPARATOR]; // {, }, <RS>
 const PING: &[u8] = &[0x02, 0x91, 0x06];
 /// Maximum concurrent anonymous WebSocket connections allowed per pending auth request.
 const MAX_ANONYMOUS_SOCKETS_PER_REQUEST: usize = 10;
+/// Maximum concurrent authenticated WebSocket connections allowed per user hub.
+const MAX_AUTHENTICATED_SOCKETS_PER_USER: usize = 50;
+/// Maximum allowed incoming client WebSocket frame size (handshake or SignalR ping).
+const MAX_WS_INCOMING_BYTES: usize = 256;
 
 #[derive(Deserialize, Copy, Clone, Eq, PartialEq)]
 struct InitialMessage<'a> {
@@ -73,6 +77,8 @@ async fn websockets_hub(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
 
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+
     let Some(token) = data.access_token.filter(|t| !t.is_empty()).or(header_token.access_token) else {
         err_code!("Invalid claim", 401)
     };
@@ -96,6 +102,9 @@ async fn websockets_hub(
     let Ok(Some(user)) = first_row::<User>(&results[1]) else {
         err_code!("Device has no user associated", 401)
     };
+    if !user.enabled {
+        err_code!("User is disabled", 401)
+    }
     if user.security_stamp != claims.sstamp {
         err_code!("Invalid security stamp", 401)
     }
@@ -117,7 +126,10 @@ async fn websockets_hub(
     req.headers_mut()
         .and_then(|h| {
             h.set("Upgrade", "websocket")?;
-            h.set("X-Token-Exp", &claims.exp.to_string())
+            h.set("X-Hub-Kind", "user")?;
+            h.set("X-Token-Exp", &claims.exp.to_string())?;
+            h.set("X-Max-Sockets", &MAX_AUTHENTICATED_SOCKETS_PER_USER.to_string())?;
+            h.set("X-Device-Id", claims.device.as_ref())
         })
         .map_err(|e| Error::new("Error setting hub request headers", e.to_string()))?;
 
@@ -162,6 +174,7 @@ async fn anonymous_websockets_hub(uri: Uri, headers: HeaderMap, ip: ClientIp, co
         err_code!("Invalid token", 401)
     };
     if auth_request.is_expired()
+        || auth_request.approved == Some(false)
         || auth_request.authentication_date.is_some()
         || auth_request.request_ip != ip.ip.to_string()
     {
@@ -197,6 +210,7 @@ async fn anonymous_websockets_hub(uri: Uri, headers: HeaderMap, ip: ClientIp, co
     req.headers_mut()
         .and_then(|h| {
             h.set("Upgrade", "websocket")?;
+            h.set("X-Hub-Kind", "anon")?;
             h.set("X-Token-Exp", &auth_request.expiry_timestamp().to_string())?;
             h.set("X-Max-Sockets", &MAX_ANONYMOUS_SOCKETS_PER_REQUEST.to_string())?;
             if let Some(ref payload) = immediate_payload {
@@ -224,12 +238,14 @@ mod hub {
     use data_encoding::BASE64;
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
-    use super::{INITIAL_RESPONSE, PING, is_initial_message, valid_close_code};
+    use super::{INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PING, is_initial_message, valid_close_code};
 
     #[derive(Serialize, Deserialize)]
     struct SocketState {
         exp: i64,
         handshaked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending_message: Option<Vec<u8>>,
     }
@@ -262,7 +278,8 @@ mod hub {
                         return worker::Response::error("Missing token expiry", 400);
                     };
                     let max_sockets = req.headers().get("X-Max-Sockets")?.and_then(|v| v.parse::<usize>().ok());
-                    let is_anon = max_sockets.is_some();
+                    let is_anon = req.headers().get("X-Hub-Kind")?.as_deref() == Some("anon");
+                    let device_id = req.headers().get("X-Device-Id")?.filter(|v| !v.is_empty());
                     if is_anon && self.closed.get() {
                         return worker::Response::error("Auth request closed", 401);
                     }
@@ -274,29 +291,29 @@ mod hub {
                     if let Some((_, Some(cached_exp))) = &cached_anon {
                         exp = exp.max(*cached_exp);
                     }
-                    if let Some(max_sockets) = max_sockets {
-                        let now = Utc::now().timestamp();
-                        let mut active = 0usize;
-                        for ws in self.state.get_websockets() {
-                            if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
-                                && now > state.exp
-                            {
-                                ws.close(Some(1000), Some("Token expired")).ok();
-                            } else {
-                                active += 1;
-                            }
+                    let now = Utc::now().timestamp();
+                    let mut active = 0usize;
+                    for ws in self.state.get_websockets() {
+                        if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
+                            && now > state.exp
+                        {
+                            ws.close(Some(1000), Some("Token expired")).ok();
+                        } else {
+                            active += 1;
                         }
-                        if active >= max_sockets {
-                            return worker::Response::error("Too many connections", 429);
-                        }
-                        if let Some(alarm_at) = DateTime::from_timestamp(exp.saturating_add(1), 0) {
-                            let alarm_ms = alarm_at.timestamp_millis();
-                            let existing = self.state.storage().get_alarm().await.ok().flatten();
-                            if existing.is_none_or(|a| alarm_ms < a)
-                                && let Err(e) = self.state.storage().set_alarm(alarm_at).await
-                            {
-                                warn!("Error setting anonymous hub expiry alarm: {e}");
-                            }
+                    }
+                    if let Some(max_sockets) = max_sockets
+                        && active >= max_sockets
+                    {
+                        return worker::Response::error("Too many connections", 429);
+                    }
+                    if let Some(alarm_at) = DateTime::from_timestamp(exp.saturating_add(1), 0) {
+                        let alarm_ms = alarm_at.timestamp_millis();
+                        let existing = self.state.storage().get_alarm().await.ok().flatten();
+                        if existing.is_none_or(|a| alarm_ms < a)
+                            && let Err(e) = self.state.storage().set_alarm(alarm_at).await
+                        {
+                            warn!("Error setting hub expiry alarm: {e}");
                         }
                     }
                     let pending_message = req
@@ -310,6 +327,7 @@ mod hub {
                     if let Err(e) = pair.server.serialize_attachment(SocketState {
                         exp,
                         handshaked: false,
+                        device_id,
                         pending_message,
                     }) {
                         warn!("Error initializing WS state: {e}");
@@ -317,6 +335,31 @@ mod hub {
                         return worker::Response::error("Failed to initialize WebSocket", 500);
                     }
                     worker::Response::from_websocket(pair.client)
+                }
+                (Method::Post, "/logout") => {
+                    let exclude_device = req.headers().get("X-Exclude-Device-Id")?.filter(|v| !v.is_empty());
+                    let data = req.bytes().await?;
+                    let now = Utc::now().timestamp();
+                    for ws in self.state.get_websockets() {
+                        let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>() else {
+                            ws.close(Some(1000), Some("Logged out")).ok();
+                            continue;
+                        };
+                        if now > state.exp {
+                            ws.close(Some(1000), Some("Token expired")).ok();
+                            continue;
+                        }
+                        if state.handshaked {
+                            ws.send_with_bytes(&data).ok();
+                        }
+                        let is_excluded = exclude_device
+                            .as_deref()
+                            .is_some_and(|excluded| state.device_id.as_deref() == Some(excluded));
+                        if !is_excluded {
+                            ws.close(Some(1000), Some("Logged out")).ok();
+                        }
+                    }
+                    worker::Response::empty()
                 }
                 (Method::Post, "/broadcast") => {
                     let data = req.bytes().await?;
@@ -446,31 +489,43 @@ mod hub {
 
             match message {
                 WebSocketIncomingMessage::String(text) => {
-                    if is_initial_message(&text) {
-                        let pending = state.pending_message.take();
-                        state.handshaked = true;
-                        if let Err(e) = ws.serialize_attachment(&state) {
-                            warn!("Error marking WS handshake complete, closing socket: {e}");
-                            ws.close(None, None::<&str>).ok();
-                            return Ok(());
-                        }
-                        if let Err(e) = ws.send_with_bytes(INITIAL_RESPONSE) {
-                            warn!("Error sending WS handshake response: {e}");
-                            ws.close(None, None::<&str>).ok();
-                            return Ok(());
-                        }
-                        if let Some(payload) = pending
-                            && let Err(e) = ws.send_with_bytes(&payload)
-                        {
-                            warn!("Error sending initial WS update: {e}");
-                            ws.close(None, None::<&str>).ok();
-                        }
+                    if text.len() > MAX_WS_INCOMING_BYTES {
+                        ws.close(Some(1009), Some("Message too big")).ok();
+                        return Ok(());
+                    }
+                    if state.handshaked || !is_initial_message(&text) {
+                        ws.close(Some(1002), Some("Unexpected message")).ok();
+                        return Ok(());
+                    }
+                    let pending = state.pending_message.take();
+                    state.handshaked = true;
+                    if let Err(e) = ws.serialize_attachment(&state) {
+                        warn!("Error marking WS handshake complete, closing socket: {e}");
+                        ws.close(None, None::<&str>).ok();
+                        return Ok(());
+                    }
+                    if let Err(e) = ws.send_with_bytes(INITIAL_RESPONSE) {
+                        warn!("Error sending WS handshake response: {e}");
+                        ws.close(None, None::<&str>).ok();
+                        return Ok(());
+                    }
+                    if let Some(payload) = pending
+                        && let Err(e) = ws.send_with_bytes(&payload)
+                    {
+                        warn!("Error sending initial WS update: {e}");
+                        ws.close(None, None::<&str>).ok();
                     }
                 }
                 WebSocketIncomingMessage::Binary(data) => {
-                    if data == PING
-                        && let Err(e) = ws.send_with_bytes(PING)
-                    {
+                    if data.len() > MAX_WS_INCOMING_BYTES {
+                        ws.close(Some(1009), Some("Message too big")).ok();
+                        return Ok(());
+                    }
+                    if !state.handshaked || data != PING {
+                        ws.close(Some(1002), Some("Unexpected message")).ok();
+                        return Ok(());
+                    }
+                    if let Err(e) = ws.send_with_bytes(PING) {
                         warn!("Error sending WS ping response: {e}");
                         ws.close(None, None::<&str>).ok();
                     }
@@ -620,10 +675,17 @@ fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id
     serialize(&value)
 }
 
-async fn post_to_hub(hub_name: String, path: &'static str, data: Option<Vec<u8>>, token_exp: Option<i64>) {
+async fn post_to_hub(
+    hub_name: String,
+    path: &'static str,
+    data: Option<Vec<u8>>,
+    token_exp: Option<i64>,
+    exclude_device_id: Option<&DeviceId>,
+) {
     if !CONFIG.enable_websocket() {
         return;
     }
+    let exclude_device_id = exclude_device_id.map(ToString::to_string);
     SendFuture::new(async move {
         let Ok(ns) = crate::env().durable_object("NOTIFICATIONS") else {
             error!("NOTIFICATIONS Durable Object binding is not available");
@@ -647,6 +709,12 @@ async fn post_to_hub(hub_name: String, path: &'static str, data: Option<Vec<u8>>
             && let Err(e) = req.headers_mut().and_then(|h| h.set("X-Token-Exp", &exp.to_string()))
         {
             error!("Error setting hub request header: {e}");
+            return;
+        }
+        if let Some(device_id) = exclude_device_id
+            && let Err(e) = req.headers_mut().and_then(|h| h.set("X-Exclude-Device-Id", &device_id))
+        {
+            error!("Error setting hub exclude-device header: {e}");
             return;
         }
         match stub.fetch_with_request(req).await {
@@ -694,11 +762,12 @@ impl AnonymousNotify {
             UpdateType::AuthRequestResponse,
             user_id,
         );
-        post_to_hub(format!("anon:{auth_request_id}"), "/broadcast-anon", Some(data), Some(expiry_timestamp)).await;
+        post_to_hub(format!("anon:{auth_request_id}"), "/broadcast-anon", Some(data), Some(expiry_timestamp), None)
+            .await;
     }
 
     pub async fn close_auth_request(auth_request_id: &AuthRequestId) {
-        post_to_hub(format!("anon:{auth_request_id}"), "/close", None, None).await;
+        post_to_hub(format!("anon:{auth_request_id}"), "/close", None, None, None).await;
     }
 }
 
@@ -708,7 +777,11 @@ impl Notify {
     }
 
     async fn send_update(&self, user_id: &UserId, data: &[u8]) {
-        post_to_hub(user_id.to_string(), "/broadcast", Some(data.to_vec()), None).await;
+        post_to_hub(user_id.to_string(), "/broadcast", Some(data.to_vec()), None, None).await;
+    }
+
+    async fn send_logout_ws(&self, user_id: &UserId, data: &[u8], acting_device_id: Option<&DeviceId>) {
+        post_to_hub(user_id.to_string(), "/logout", Some(data.to_vec()), None, acting_device_id).await;
     }
 
     // NOTE: The last modified date needs to be updated before calling these methods
@@ -739,15 +812,16 @@ impl Notify {
                 UpdateType::LogOut,
                 acting_device.map(|d| &d.uuid),
             );
-            self.send_update(&user.uuid, &data).await;
+            self.send_logout_ws(&user.uuid, &data, acting_device.map(|d| &d.uuid)).await;
         }
         if CONFIG.push_enabled() {
             push_logout(user, acting_device, conn, self.ctx()).await;
         }
     }
 
-    /// Sends a logout over WebSockets and, when `push_ids` is non-empty, sends a LogOut push and
-    /// unregisters each device from the push relay (for callers that just deleted the user or all devices).
+    /// Sends a logout over WebSockets (closing revoked connections) and, when `push_ids` is
+    /// non-empty, sends a LogOut push and unregisters each device from the push relay (for callers
+    /// that just deleted the user or all devices).
     pub async fn send_logout_and_unregister(&self, user: &User, acting_device: Option<&Device>, push_ids: Vec<PushId>) {
         if CONFIG.enable_websocket() {
             let data = create_update(
@@ -755,7 +829,7 @@ impl Notify {
                 UpdateType::LogOut,
                 acting_device.map(|d| &d.uuid),
             );
-            self.send_update(&user.uuid, &data).await;
+            self.send_logout_ws(&user.uuid, &data, acting_device.map(|d| &d.uuid)).await;
         }
         if CONFIG.push_enabled() && !push_ids.is_empty() {
             push_logout_and_unregister(user, acting_device, push_ids, self.ctx()).await;

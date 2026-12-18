@@ -107,15 +107,24 @@ async fn post_settings_domains(data: Json<EquivDomainData>, headers: Headers, co
 
     let data: EquivDomainData = data.into_inner();
 
+    const MAX_EQUIV_DOMAINS_JSON_BYTES: usize = 512 * 1024;
+    const MAX_EXCLUDED_GLOBALS_JSON_BYTES: usize = 64 * 1024;
+
     let excluded_globals = data.excluded_global_equivalent_domains.unwrap_or_default();
     let equivalent_domains = data.equivalent_domains.unwrap_or_default();
 
+    let excluded_json = to_string(&excluded_globals).unwrap_or_else(|_| "[]".to_owned());
+    let equivalent_json = to_string(&equivalent_domains).unwrap_or_else(|_| "[]".to_owned());
+    if excluded_json.len() > MAX_EXCLUDED_GLOBALS_JSON_BYTES || equivalent_json.len() > MAX_EQUIV_DOMAINS_JSON_BYTES {
+        err!("Equivalent domains payload exceeds maximum allowed size");
+    }
+
     let mut user = headers.user;
 
-    user.excluded_globals = to_string(&excluded_globals).unwrap_or_else(|_| "[]".to_owned());
-    user.equivalent_domains = to_string(&equivalent_domains).unwrap_or_else(|_| "[]".to_owned());
+    user.excluded_globals = excluded_json;
+    user.equivalent_domains = equivalent_json;
 
-    user.save(&conn).await?;
+    user.update_equivalent_domains(&conn).await?;
 
     nt.send_user_update(UpdateType::SyncSettings, &user, headers.device.push_uuid.as_ref(), &conn).await;
 

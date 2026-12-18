@@ -326,7 +326,7 @@ async fn post_ciphers_create(data: Json<ShareCipherData>, headers: Headers, conn
 
     let mut cipher = Cipher::new(data.cipher.r#type, data.cipher.name.clone());
     cipher.user_uuid = Some(headers.user.uuid.clone());
-    cipher.save(&conn).await?;
+    cipher.insert(&conn).await?;
 
     // When cloning a cipher, the Bitwarden clients seem to set this field
     // based on the cipher being cloned (when creating a new cipher, it's set
@@ -366,7 +366,7 @@ async fn post_ciphers(data: Json<CipherData>, headers: Headers, conn: DbConn, nt
     data.last_known_revision_date = None;
 
     let mut cipher = Cipher::new(data.r#type, data.name.clone());
-    update_cipher_from_data(&mut cipher, data, &headers, None, &conn, &nt, UpdateType::SyncCipherCreate).await?;
+    update_cipher_from_data(&mut cipher, data, true, &headers, None, &conn, &nt, UpdateType::SyncCipherCreate).await?;
 
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
@@ -495,9 +495,11 @@ pub(crate) fn apply_cipher_data(
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "Extends upstream signature with explicit insert/update flag")]
 pub async fn update_cipher_from_data(
     cipher: &mut Cipher,
     data: CipherData,
+    is_new: bool,
     headers: &Headers,
     shared_to_collections: Option<Vec<CollectionId>>,
     conn: &DbConn,
@@ -537,20 +539,32 @@ pub async fn update_cipher_from_data(
 
     if updated_attachments.is_empty() {
         cipher
-            .save_with_user_state(&headers.user.uuid, state.folder_id.as_ref(), state.favorite, state.archive, conn)
+            .save_with_user_state(
+                is_new,
+                &headers.user.uuid,
+                state.folder_id.as_ref(),
+                state.favorite,
+                state.archive,
+                conn,
+            )
             .await?;
     } else {
         let mut queries = Vec::with_capacity(6 + updated_attachments.len());
         queries.push(User::update_revision_query(&headers.user.uuid, conn));
-        queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, conn));
+        queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &headers.user.uuid, conn));
+        let cipher_idx = queries.len();
         queries.extend(cipher.save_with_user_state_queries(
+            is_new,
             &headers.user.uuid,
             state.folder_id.as_ref(),
             state.favorite,
             state.archive,
             conn,
         ));
-        conn.batch(queries).await.map_res("Error saving cipher")?;
+        let results = conn.batch_results(queries).await.map_res("Error saving cipher")?;
+        if !is_new && !Cipher::was_updated(&results[cipher_idx])? {
+            err!("Cipher doesn't exist")
+        }
     }
 
     if ut != UpdateType::None {
@@ -720,7 +734,7 @@ async fn put_cipher(
         err!("Organization mismatch. Please resync the client before updating the cipher")
     }
 
-    update_cipher_from_data(&mut cipher, data, &headers, None, &conn, &nt, UpdateType::SyncCipherUpdate).await?;
+    update_cipher_from_data(&mut cipher, data, false, &headers, None, &conn, &nt, UpdateType::SyncCipherUpdate).await?;
 
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?))
 }
@@ -815,7 +829,8 @@ async fn share_cipher_by_uuid(
         UpdateType::SyncCipherCreate
     };
 
-    update_cipher_from_data(&mut cipher, data.cipher, headers, Some(shared_to_collections), conn, nt, ut).await?;
+    update_cipher_from_data(&mut cipher, data.cipher, false, headers, Some(shared_to_collections), conn, nt, ut)
+        .await?;
 
     Ok(Json(cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await?))
 }
@@ -1156,14 +1171,26 @@ async fn save_attachment_data(
                 }
             }
             Ok(false) => {
-                storage::delete_key(&key).await.ok();
+                // Only remove the R2 object when the attachment row is confirmed absent or never
+                // confirmed to this size; never delete on a transient D1 error.
+                match Attachment::find_by_id_checked(&att.id, conn).await {
+                    Ok(None) => {
+                        storage::delete_key(&key).await.ok();
+                    }
+                    Ok(Some(current)) if size_changed && max_bytes.is_some() && current.file_size != size => {
+                        storage::delete_key(&key).await.ok();
+                    }
+                    Ok(Some(_)) | Err(_) => {}
+                }
                 if size_changed && max_bytes.is_some() {
                     err!("Attachment storage limit exceeded with this file");
                 }
                 err!("Attachment doesn't exist");
             }
             Err(e) => {
-                storage::delete_key(&key).await.ok();
+                if matches!(Attachment::find_by_id_checked(&att.id, conn).await, Ok(None)) {
+                    storage::delete_key(&key).await.ok();
+                }
                 return Err(e);
             }
         }
@@ -1597,7 +1624,9 @@ async fn delete_cipher_by_uuid(
 
     if *delete_options == CipherDeleteOptions::SoftSingle || *delete_options == CipherDeleteOptions::SoftMulti {
         cipher.deleted_at = Some(Utc::now().naive_utc());
-        cipher.save(conn).await?;
+        if !cipher.update(conn).await? {
+            err!("Cipher doesn't exist")
+        }
         if *delete_options == CipherDeleteOptions::SoftSingle {
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
@@ -1717,7 +1746,9 @@ async fn restore_cipher_by_uuid(
     }
 
     cipher.deleted_at = None;
-    cipher.save(conn).await?;
+    if !cipher.update(conn).await? {
+        err!("Cipher doesn't exist")
+    }
 
     if !multi_restore {
         nt.send_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &cipher.user_uuids(), &headers.device, None, conn)

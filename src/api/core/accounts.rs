@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Router,
     extract::FromRequestParts,
-    http::{StatusCode, Uri, request::Parts},
+    http::{HeaderMap, StatusCode, Uri, request::Parts},
     routing::{delete, get, post, put},
 };
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 
 use crate::{
@@ -228,7 +228,10 @@ fn enforce_password_hint_setting(password_hint: Option<&String>) -> EmptyResult 
 // Registration through organization invites and emergency access is not ported yet.
 pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     let data: RegisterData = data.into_inner();
-    let email = data.email.to_lowercase();
+    let email = data.email.trim().to_lowercase();
+    if !is_valid_email(&email) {
+        err!("Invalid email address")
+    }
 
     let name;
 
@@ -243,7 +246,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         // Normal user registration, when email verification is required
         (Some(email_verification_token), None, None) => {
             let claims = crate::auth::decode_register_verify(email_verification_token)?;
-            if claims.sub != data.email {
+            if !claims.sub.eq_ignore_ascii_case(&email) {
                 err!("Email verification token does not match email");
             }
 
@@ -259,7 +262,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             }
             let claims = decode_invite(org_invite_token)?;
 
-            if !claims.email.eq_ignore_ascii_case(&data.email) {
+            if !claims.email.eq_ignore_ascii_case(&email) {
                 err!("Claim email does not match email");
             }
 
@@ -367,8 +370,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
             if let Err(e) = mail::send_welcome_must_verify(&user.email, &user.uuid).await {
                 error!("Error sending welcome email: {e:#?}");
             }
-            user.last_verifying_at = Some(user.created_at);
-            if let Err(e) = user.save(&conn).await {
+            if let Err(e) = User::update_last_verifying_at(&user.uuid, user.created_at, &conn).await {
                 error!("Error updating last_verifying_at: {e:#?}");
             }
         } else if let Err(e) = mail::send_welcome(&user.email).await {
@@ -411,7 +413,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
     let mut user = headers.user;
     user.name = data.name;
 
-    user.save(&conn).await?;
+    user.update_name(&conn).await?;
     Ok(Json(user.to_json(&conn).await?))
 }
 
@@ -437,7 +439,7 @@ async fn put_avatar(data: Json<AvatarData>, headers: Headers, conn: DbConn) -> J
     let mut user = headers.user;
     user.avatar_color = data.avatar_color;
 
-    user.save(&conn).await?;
+    user.update_avatar_color(&conn).await?;
     Ok(Json(user.to_json(&conn).await?))
 }
 
@@ -487,7 +489,9 @@ async fn post_keys(data: Json<KeysData>, headers: Headers, conn: DbConn) -> Json
     user.private_key = Some(data.encrypted_private_key);
     user.public_key = Some(data.public_key);
 
-    user.save(&conn).await?;
+    if !user.set_keypair_if_missing(&conn).await? {
+        err!("User has existing keypair")
+    }
 
     Ok(Json(json!({
         "privateKey": user.private_key,
@@ -513,6 +517,8 @@ struct ChangePassData {
 async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: ChangePassData = data.into_inner();
     let user = headers.user;
+
+    crate::ratelimit::check_limit_user_password(&user.uuid).await?;
 
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
@@ -556,10 +562,17 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     )
     .await?;
 
-    let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
-    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
-    queries.push(user.save_query(&conn)?);
-    conn.batch(queries).await.map_res("Error saving password change")?;
+    let results = conn
+        .batch_results(vec![
+            Device::rotate_refresh_tokens_query(&user.uuid, &conn),
+            AuthRequest::delete_all_by_user_query(&user.uuid, &conn),
+            user.update_password_and_kdf_query(&conn),
+        ])
+        .await
+        .map_res("Error saving password change")?;
+    if !User::was_updated(&results[2])? {
+        err!("Error saving password change")
+    }
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
@@ -614,6 +627,8 @@ struct ChangeKdfData {
 async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: ChangeKdfData = data.into_inner();
 
+    crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
+
     if !headers.user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
     }
@@ -632,10 +647,17 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
     )
     .await?;
 
-    let mut queries = Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?;
-    queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
-    queries.push(user.save_query(&conn)?);
-    conn.batch(queries).await.map_res("Error saving KDF change")?;
+    let results = conn
+        .batch_results(vec![
+            Device::rotate_refresh_tokens_query(&user.uuid, &conn),
+            AuthRequest::delete_all_by_user_query(&user.uuid, &conn),
+            user.update_password_and_kdf_query(&conn),
+        ])
+        .await
+        .map_res("Error saving KDF change")?;
+    if !User::was_updated(&results[2])? {
+        err!("Error saving KDF change")
+    }
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
 
@@ -827,6 +849,8 @@ fn validate_keydata(
 async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: KeyData = data.into_inner();
 
+    crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
+
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash).await {
         err!("Invalid password")
     }
@@ -940,6 +964,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     // Update user data and rotate device refresh tokens in the same atomic batch.
     let mut user = headers.user;
+    let old_security_stamp = user.security_stamp.clone();
+    let old_password_hash = user.password_hash.clone();
     user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
     // The old id names a key that no longer exists, so it is replaced even when the new key has none.
     user.key_id = data.new_user_key_id;
@@ -955,15 +981,19 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     .await?;
 
     let mut queries = Vec::new();
-    queries.extend(Folder::upsert_many_queries(&mut updated_folders, &conn));
-    queries.extend(DbSend::rotate_keys_queries(&mut updated_sends, &conn));
-    queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &conn));
-    queries.extend(Cipher::upsert_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
-    queries.extend(Device::rotate_refresh_tokens_queries(&user.uuid, &conn).await?);
+    queries.extend(Folder::update_many_queries(&mut updated_folders, &user.uuid, &conn));
+    queries.extend(DbSend::rotate_keys_queries(&mut updated_sends, &user.uuid, &conn));
+    queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &user.uuid, &conn));
+    queries.extend(Cipher::update_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
+    queries.push(Device::rotate_refresh_tokens_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
-    queries.push(user.save_query(&conn)?);
+    let user_idx = queries.len();
+    queries.push(user.update_rotated_keys_query(&old_security_stamp, &old_password_hash, &conn));
 
-    conn.batch(queries).await.map_res("Error rotating account encryption key")?;
+    let results = conn.batch_results(queries).await.map_res("Error rotating account encryption key")?;
+    if !User::was_updated(&results[user_idx])? {
+        err!("Error rotating account encryption key")
+    }
 
     nt.send_logout(&user, Some(&headers.device), &conn).await;
     Ok(())
@@ -1019,7 +1049,10 @@ async fn post_user_key(data: Json<KeyIdData>, headers: Headers, conn: DbConn) ->
     }
 
     user.key_id = Some(data.into_inner().user_key_id);
-    user.save(&conn).await
+    if !user.set_key_id_if_missing(&conn).await? {
+        err_code!("Unexpected data", StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+    Ok(())
 }
 
 #[worker::send]
@@ -1037,11 +1070,15 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     if CONFIG.push_enabled() {
         queries.push(Device::find_push_uuids_by_user_query(&user.uuid, &conn));
     }
-    queries.push(user.save_query(&conn)?);
+    let user_idx = queries.len();
+    queries.push(User::update_security_stamp_query(&user.uuid, &user.security_stamp, &conn));
     queries.push(Device::delete_all_by_user_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
 
     let results = conn.batch_results(queries).await.map_res("Error deauthorizing sessions")?;
+    if !User::was_updated(&results[user_idx])? {
+        err!("Error deauthorizing sessions")
+    }
     let push_ids = if CONFIG.push_enabled() {
         Device::push_uuids_from_result(&results[0])?
     } else {
@@ -1051,6 +1088,53 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     nt.send_logout_and_unregister(&user, None, push_ids).await;
 
     Ok(())
+}
+
+const EMAIL_CHANGE_COOLDOWN_SECS: i64 = 30;
+const MAX_EMAIL_CHANGE_CAS_RETRIES: usize = 8;
+
+/// Metadata stored as JSON in `users.email_new_token` so email-change OTPs have server-enforced
+/// expiration, attempt limits, and resend cooldown without changing the upstream D1 schema.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct EmailChangeTokenData {
+    token: String,
+    sent: i64,
+    attempts: u64,
+}
+
+impl EmailChangeTokenData {
+    fn new(token: String) -> Self {
+        Self {
+            token,
+            sent: Utc::now().timestamp(),
+            attempts: 0,
+        }
+    }
+
+    fn from_stored(raw: &str, fallback_sent: i64) -> Self {
+        serde_json::from_str(raw).unwrap_or_else(|_| Self {
+            token: raw.to_owned(),
+            sent: fallback_sent,
+            attempts: 0,
+        })
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap()
+    }
+
+    fn is_expired(&self, max_time_secs: i64, now: chrono::NaiveDateTime) -> bool {
+        let Some(dt) = DateTime::from_timestamp(self.sent, 0) else {
+            return true;
+        };
+        let Some(delta) = TimeDelta::try_seconds(max_time_secs) else {
+            return true;
+        };
+        let Some(expires_at) = dt.naive_utc().checked_add_signed(delta) else {
+            return true;
+        };
+        expires_at < now
+    }
 }
 
 #[derive(Deserialize)]
@@ -1074,8 +1158,17 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
 
     let user = headers.user;
 
+    crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
+
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
+    }
+
+    if let Some(existing_raw) = user.email_new_token.as_deref() {
+        let existing = EmailChangeTokenData::from_stored(existing_raw, user.updated_at.and_utc().timestamp());
+        if Utc::now().timestamp() - existing.sent < EMAIL_CHANGE_COOLDOWN_SECS {
+            err!("Please wait before requesting another email change token");
+        }
     }
 
     if let Some(existing_user) = User::find_by_mail(&new_email, &conn).await {
@@ -1102,12 +1195,24 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     }
 
     let token = crypto::generate_email_token(6);
+    let stored_token = EmailChangeTokenData::new(token.clone()).to_json();
 
-    if CONFIG.mail_enabled() {
-        mail::send_change_email(&new_email, &token).await?;
+    // Atomically claim the new token slot before sending mail so concurrent requests cannot both
+    // pass cooldown and email conflicting codes.
+    if !User::claim_email_change_pending(&user.uuid, user.email_new_token.as_deref(), &new_email, &stored_token, &conn)
+        .await?
+    {
+        err!("Please wait before requesting another email change token");
     }
 
-    User::set_email_change_pending(&user.uuid, &new_email, &token, &conn).await
+    if CONFIG.mail_enabled()
+        && let Err(e) = mail::send_change_email(&new_email, &token).await
+    {
+        drop(User::clear_email_change_if_matches(&user.uuid, &new_email, &stored_token, &conn).await);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1132,8 +1237,13 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
     if !is_valid_email(&new_email) {
         err!("Invalid email address");
     }
+    if !CONFIG.is_email_domain_allowed(&new_email) {
+        err!("Email domain not allowed");
+    }
 
     let mut user = headers.user;
+
+    crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
 
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
@@ -1143,27 +1253,68 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
         err!("Email already in use");
     }
 
-    let Some(expected_email_new) = user.email_new.clone() else {
-        err!("No email change pending")
-    };
-    if !expected_email_new.eq_ignore_ascii_case(&new_email) {
-        err!("Email change mismatch");
-    }
-    let expected_email_new_token = user.email_new_token.clone();
+    let submitted_token = data.token.into_string();
+    let attempts_limit = u64::from(CONFIG.email_attempts_limit());
+    let max_time = i64::from(CONFIG.email_expiration_time());
 
-    if CONFIG.mail_enabled() {
-        // Only check the token if we sent out an email...
-        if let Some(ref val) = expected_email_new_token {
-            if !crypto::ct_eq(val, data.token.into_string()) {
-                err!("Token mismatch");
+    let (expected_email_new, expected_email_new_token) = if CONFIG.mail_enabled() {
+        let mut verified = None;
+        for attempt in 0..MAX_EMAIL_CHANGE_CAS_RETRIES {
+            if attempt > 0 {
+                let Some(reloaded) = User::find_by_uuid(&user.uuid, &conn).await else {
+                    err!("No email change pending")
+                };
+                user = reloaded;
             }
-        } else {
-            err!("No email change pending")
+            let Some(pending_email) = user.email_new.clone() else {
+                err!("No email change pending")
+            };
+            if !pending_email.eq_ignore_ascii_case(&new_email) {
+                err!("Email change mismatch");
+            }
+            let Some(raw_token) = user.email_new_token.clone() else {
+                err!("No email change pending")
+            };
+
+            let mut token_data = EmailChangeTokenData::from_stored(&raw_token, user.updated_at.and_utc().timestamp());
+            if token_data.attempts >= attempts_limit || token_data.is_expired(max_time, Utc::now().naive_utc()) {
+                drop(User::clear_email_change_if_matches(&user.uuid, &pending_email, &raw_token, &conn).await);
+                err!("Token has expired");
+            }
+
+            if !crypto::ct_eq(&token_data.token, &submitted_token) {
+                token_data.attempts = token_data.attempts.saturating_add(1);
+                let recorded = if token_data.attempts >= attempts_limit {
+                    User::clear_email_change_if_matches(&user.uuid, &pending_email, &raw_token, &conn).await?
+                } else {
+                    let updated = token_data.to_json();
+                    User::compare_and_swap_email_new_token(&user.uuid, &pending_email, &raw_token, &updated, &conn)
+                        .await?
+                };
+                if recorded {
+                    err!("Token mismatch");
+                }
+                continue;
+            }
+
+            verified = Some((pending_email, Some(raw_token)));
+            break;
         }
+        let Some(matched) = verified else {
+            err!("Token mismatch")
+        };
         user.verified_at = Some(Utc::now().naive_utc());
+        matched
     } else {
+        let Some(pending_email) = user.email_new.clone() else {
+            err!("No email change pending")
+        };
+        if !pending_email.eq_ignore_ascii_case(&new_email) {
+            err!("Email change mismatch");
+        }
         user.verified_at = None;
-    }
+        (pending_email, user.email_new_token.clone())
+    };
 
     user.email = new_email;
     user.email_new = None;
@@ -1173,23 +1324,23 @@ async fn post_email(data: Json<ChangeEmailData>, headers: Headers, conn: DbConn,
 
     // Guard device rotation, auth-request cleanup, and user update on the pending token still
     // matching so concurrent email-change submissions cannot both succeed.
-    let mut queries = Device::rotate_refresh_tokens_if_email_change_matches_queries(
-        &user.uuid,
-        &expected_email_new,
-        expected_email_new_token.as_deref(),
-        &conn,
-    )
-    .await?;
-    queries.push(AuthRequest::delete_all_by_user_if_email_change_matches_query(
-        &user.uuid,
-        &expected_email_new,
-        expected_email_new_token.as_deref(),
-        &conn,
-    ));
-    let user_update_idx = queries.len();
-    queries.push(user.apply_email_change_query(&expected_email_new, expected_email_new_token.as_deref(), &conn)?);
+    let queries = vec![
+        Device::rotate_refresh_tokens_if_email_change_matches_query(
+            &user.uuid,
+            &expected_email_new,
+            expected_email_new_token.as_deref(),
+            &conn,
+        ),
+        AuthRequest::delete_all_by_user_if_email_change_matches_query(
+            &user.uuid,
+            &expected_email_new,
+            expected_email_new_token.as_deref(),
+            &conn,
+        ),
+        user.apply_email_change_query(&expected_email_new, expected_email_new_token.as_deref(), &conn)?,
+    ];
     let results = conn.batch_results(queries).await.map_res("Error saving email change")?;
-    if !User::was_row_updated(&results[user_update_idx], "Error saving email change")? {
+    if !User::was_row_updated(&results[2], "Error saving email change")? {
         err!("No email change pending")
     }
 
@@ -1222,17 +1373,23 @@ async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, ip: ClientIp,
 
     let data: VerifyEmailTokenData = data.into_inner();
 
-    let Some(user) = User::find_by_uuid(&data.user_id, &conn).await else {
-        err!("User doesn't exist")
-    };
-
     let Ok(claims) = decode_verify_email(&data.token) else {
         err!("Invalid claim")
     };
-    if claims.sub != *user.uuid {
+    if claims.sub != *data.user_id {
         err!("Invalid claim");
     }
-    User::mark_email_verified(&user.uuid, Utc::now().naive_utc(), &conn).await
+
+    let Some(user) = User::find_by_uuid(&data.user_id, &conn).await else {
+        err!("Invalid claim")
+    };
+    if !claims.email.eq_ignore_ascii_case(&user.email) {
+        err!("Invalid claim");
+    }
+    if !User::mark_email_verified(&user.uuid, &claims.email, Utc::now().naive_utc(), &conn).await? {
+        err!("Invalid claim");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1415,6 +1572,8 @@ async fn verify_password(data: Json<SecretVerificationRequest>, headers: Headers
     let data: SecretVerificationRequest = data.into_inner();
     let mut user = headers.user;
 
+    crate::ratelimit::check_limit_user_password(&user.uuid).await?;
+
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
     }
@@ -1432,7 +1591,7 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
 
     if rotate || user.api_key.is_none() {
         user.api_key = Some(crypto::generate_api_key());
-        user.save(&conn).await?;
+        user.update_api_key(&conn).await?;
     }
 
     Ok(Json(json!({
@@ -1511,10 +1670,12 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
 // Change the KDF Iterations if necessary
 pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiResult<()> {
     if user.password_iterations < CONFIG.password_iterations() {
+        let old_password_hash = user.password_hash.clone();
+        let old_salt = user.salt.clone();
         user.password_iterations = CONFIG.password_iterations();
-        user.set_password(pwd_hash, None, false, None, conn).await?;
+        user.apply_password_change(pwd_hash, None, false, None).await?;
 
-        if let Err(e) = user.save(conn).await {
+        if let Err(e) = user.update_server_password_hash(&old_password_hash, &old_salt, conn).await {
             error!("Error updating user: {e:#?}");
         }
     }
@@ -1522,8 +1683,11 @@ pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiR
 }
 
 #[worker::send]
-async fn get_known_device(device: KnownDevice, conn: DbConn) -> JsonResult {
-    let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
+async fn get_known_device(device: KnownDevice, ip: ClientIp, conn: DbConn) -> JsonResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
+    let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await
+        && user.enabled
+    {
         Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
     } else {
         false
@@ -1605,7 +1769,11 @@ async fn post_device_token(device_id: DeviceId, data: Json<PushToken>, headers: 
 
 #[worker::send]
 async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: Headers, conn: DbConn) -> EmptyResult {
+    const MAX_PUSH_TOKEN_LEN: usize = 4096;
     let token = data.into_inner().push_token;
+    if token.is_empty() || token.len() > MAX_PUSH_TOKEN_LEN || token.bytes().any(|b| b.is_ascii_control()) {
+        err!("Invalid push token");
+    }
 
     let mut device = if device_id == headers.device.uuid {
         headers.device
@@ -1650,22 +1818,43 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
 }
 
 #[worker::send]
-async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
+async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: ClientIp, conn: DbConn) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
+    // Bitwarden mobile clients may call clear-token unauthenticated on logout, but when a Bearer
+    // token is supplied we validate it and scope the clear strictly to the authenticated user.
+    let auth_user_id = if let Some(auth_hdr) = header_str(&headers, "Authorization") {
+        let Some(token) = auth_hdr.strip_prefix("Bearer ").or_else(|| auth_hdr.strip_prefix("bearer ")) else {
+            err_code!("Invalid authorization header", StatusCode::UNAUTHORIZED.as_u16());
+        };
+        let Ok(claims) = crate::auth::decode_login(token.trim()) else {
+            err_code!("Invalid token", StatusCode::UNAUTHORIZED.as_u16());
+        };
+        Some(claims.sub)
+    } else {
+        None
+    };
+
     if !CONFIG.push_enabled() {
-        return Device::clear_push_token_by_uuid(&device_id, &conn).await;
+        return match &auth_user_id {
+            Some(uid) => Device::clear_push_token_by_uuid_and_user(&device_id, uid, &conn).await,
+            None => Device::clear_push_token_by_uuid(&device_id, &conn).await,
+        };
     }
 
     // Atomically read active mobile push UUIDs and clear stored push tokens/UUIDs in one D1 batch
     // so relay outages never leave tokens in D1 and there is no race window between read and clear.
-    let results = conn
-        .batch_results(vec![
+    let queries = match &auth_user_id {
+        Some(uid) => vec![
+            Device::find_push_uuids_by_uuid_and_user_query(&device_id, uid, &conn),
+            Device::clear_push_token_by_uuid_and_user_query(&device_id, uid, &conn),
+        ],
+        None => vec![
             Device::find_push_uuids_by_uuid_query(&device_id, &conn),
             Device::clear_push_token_by_uuid_query(&device_id, &conn),
-        ])
-        .await
-        .map_res("Error clearing device push token")?;
+        ],
+    };
+    let results = conn.batch_results(queries).await.map_res("Error clearing device push token")?;
     let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
@@ -1685,8 +1874,8 @@ async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn)
 }
 
 #[worker::send]
-async fn post_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
-    put_clear_device_token(device_id, ip, conn).await
+async fn post_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    put_clear_device_token(device_id, headers, ip, conn).await
 }
 
 #[worker::send]
@@ -1914,4 +2103,30 @@ async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult
         "continuationToken": null,
         "object": "list"
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_change_token_parses_json_and_legacy_and_enforces_expiry() {
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        let data = EmailChangeTokenData {
+            token: "123456".to_owned(),
+            sent: 1_700_000_000,
+            attempts: 1,
+        };
+        let encoded = data.to_json();
+        let decoded = EmailChangeTokenData::from_stored(&encoded, 0);
+        assert_eq!(decoded, data);
+        assert!(!decoded.is_expired(600, now + TimeDelta::seconds(300)));
+        assert!(decoded.is_expired(600, now + TimeDelta::seconds(601)));
+
+        let legacy = EmailChangeTokenData::from_stored("654321", 1_700_000_000);
+        assert_eq!(legacy.token, "654321");
+        assert_eq!(legacy.sent, 1_700_000_000);
+        assert_eq!(legacy.attempts, 0);
+        assert!(legacy.is_expired(600, now + TimeDelta::seconds(601)));
+    }
 }

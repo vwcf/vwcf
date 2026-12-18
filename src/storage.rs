@@ -62,15 +62,44 @@ pub async fn exists(bucket: &Bucket, key: &str) -> ApiResult<bool> {
         .map_res("Error checking stored file")
 }
 
+fn is_safe_key_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_storage_prefix(prefix: &str) -> bool {
+    let rest = prefix.strip_prefix("sends/").or_else(|| prefix.strip_prefix("attachments/"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix('/') else {
+        return false;
+    };
+    is_safe_key_segment(id)
+}
+
+fn is_valid_storage_key(key: &str) -> bool {
+    let rest = key.strip_prefix("sends/").or_else(|| key.strip_prefix("attachments/"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let Some((owner_id, file_id)) = rest.split_once('/') else {
+        return false;
+    };
+    is_safe_key_segment(owner_id) && is_safe_key_segment(file_id)
+}
+
 pub fn attachment_key(cipher_id: &CipherId, file_id: &AttachmentId) -> String {
+    debug_assert!(is_safe_key_segment(cipher_id.as_ref()) && is_safe_key_segment(file_id.as_ref()));
     format!("attachments/{cipher_id}/{file_id}")
 }
 
 pub fn send_key(send_id: &SendId, file_id: &SendFileId) -> String {
+    debug_assert!(is_safe_key_segment(send_id.as_ref()) && is_safe_key_segment(file_id.as_ref()));
     format!("sends/{send_id}/{file_id}")
 }
 
 pub fn send_prefix(send_id: &SendId) -> String {
+    debug_assert!(is_safe_key_segment(send_id.as_ref()));
     format!("sends/{send_id}/")
 }
 
@@ -285,6 +314,10 @@ pub async fn stream_multipart_field(
 
 /// Fetches an object (or metadata for `HEAD`) from R2 and builds a zero-copy streaming HTTP response.
 pub async fn get_download_response(key: &str, head_only: bool) -> Option<Response> {
+    if !is_valid_storage_key(key) {
+        warn!("Refusing to download invalid R2 storage key '{}'", key.escape_debug());
+        return None;
+    }
     let bucket = crate::env().bucket(STORAGE_BINDING).ok()?;
     let key_owned = key.to_owned();
 
@@ -334,6 +367,9 @@ pub async fn get_download_response(key: &str, head_only: bool) -> Option<Respons
 
 /// Deletes a single R2 object. No-op when `STORAGE` is not configured or the key does not exist.
 pub async fn delete_key(key: &str) -> EmptyResult {
+    if !is_valid_storage_key(key) {
+        err!("Invalid storage key");
+    }
     let Ok(bucket) = crate::env().bucket(STORAGE_BINDING) else {
         return Ok(());
     };
@@ -345,6 +381,9 @@ pub async fn delete_key(key: &str) -> EmptyResult {
 pub async fn delete_keys(keys: &[String]) -> EmptyResult {
     if keys.is_empty() {
         return Ok(());
+    }
+    if keys.iter().any(|k| !is_valid_storage_key(k)) {
+        err!("Invalid storage key");
     }
     let Ok(bucket) = crate::env().bucket(STORAGE_BINDING) else {
         return Ok(());
@@ -361,6 +400,9 @@ pub async fn delete_keys(keys: &[String]) -> EmptyResult {
 
 /// Deletes all R2 objects under a key prefix (e.g. `sends/{send_id}/`).
 pub async fn delete_prefix(prefix: &str) -> EmptyResult {
+    if !is_valid_storage_prefix(prefix) {
+        err!("Invalid storage prefix");
+    }
     let Ok(bucket) = crate::env().bucket(STORAGE_BINDING) else {
         return Ok(());
     };
@@ -412,6 +454,15 @@ mod tests {
             "sends/send-1/file-1"
         );
         assert_eq!(send_prefix(&SendId::from("send-1".to_owned())), "sends/send-1/");
+        assert!(is_valid_storage_key("attachments/cipher-1/att_1"));
+        assert!(is_valid_storage_key("sends/send-1/file_1"));
+        assert!(!is_valid_storage_key("sends/../other/file"));
+        assert!(!is_valid_storage_key("sends/send-1/"));
+        assert!(!is_valid_storage_key("other/a/b"));
+        assert!(is_valid_storage_prefix("sends/send-1/"));
+        assert!(!is_valid_storage_prefix("sends/"));
+        assert!(!is_valid_storage_prefix(""));
+        assert!(!is_valid_storage_prefix("sends/../"));
     }
 
     #[test]

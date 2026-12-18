@@ -158,6 +158,14 @@ struct PushUuidRow {
     push_uuid: PushId,
 }
 
+#[derive(Debug)]
+pub enum DeviceTouchResult {
+    Updated {
+        remember: Option<String>,
+    },
+    Missing,
+}
+
 #[derive(Deserialize)]
 struct RememberRow {
     twofactor_remember: Option<String>,
@@ -189,13 +197,16 @@ pub struct AuthRequestGuard<'a> {
 
 /// Database methods
 impl Device {
-    /// Inserts this device row only if `(uuid, user_uuid)` does not already exist, never clobbering
-    /// a concurrent login's `push_token`, `refresh_token`, or `twofactor_remember`.
-    pub fn insert_if_missing_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
+    /// Inserts this device row only if `(uuid, user_uuid)` does not already exist AND the user is
+    /// still enabled with the expected `security_stamp`, never writing `twofactor_remember`
+    /// directly (so [`Device::touch_with_remember_query`] remains the sole guarded writer) and
+    /// never clobbering a concurrent login's `push_token`, `refresh_token`, or `twofactor_remember`.
+    pub fn insert_if_missing_query<'a>(&self, expected_security_stamp: &str, conn: &'a DbConn) -> Query<'a> {
         conn.query(
             "INSERT OR IGNORE INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid,
                 push_token, refresh_token, twofactor_remember)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+            WHERE EXISTS (SELECT 1 FROM users WHERE uuid = ?4 AND enabled = 1 AND security_stamp = ?10)",
         )
         .bind(&self.uuid)
         .bind(self.created_at)
@@ -206,7 +217,7 @@ impl Device {
         .bind(&self.push_uuid)
         .bind(&self.push_token)
         .bind(&self.refresh_token)
-        .bind(&self.twofactor_remember)
+        .bind(expected_security_stamp)
     }
 
     pub fn find_by_uuid_and_user_query<'a>(uuid: &DeviceId, user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -236,10 +247,6 @@ impl Device {
 
     pub fn find_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query("SELECT * FROM devices WHERE user_uuid = ?").bind(user_uuid)
-    }
-
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
-        Self::find_by_user_query(user_uuid, conn).all().await.map_res("Error loading devices")
     }
 
     /// Loads all user devices together with each device's most recent unexpired pending auth
@@ -280,6 +287,7 @@ impl Device {
     /// changes (or resurrecting a deleted device).
     pub fn touch_with_remember_query<'a>(
         &mut self,
+        expected_security_stamp: &str,
         remember: Option<&RememberTokenGuard>,
         auth_req: Option<AuthRequestGuard<'_>>,
         conn: &'a DbConn,
@@ -297,7 +305,10 @@ impl Device {
                       WHERE uuid = ? AND user_uuid = ? AND atype = ? AND enabled = ? AND data = ?)",
                 );
             }
-            sql.push_str(" THEN ? ELSE twofactor_remember END WHERE uuid = ? AND user_uuid = ?");
+            sql.push_str(
+                " THEN ? ELSE twofactor_remember END WHERE uuid = ? AND user_uuid = ? \
+                 AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND enabled = 1 AND security_stamp = ?)",
+            );
             if auth_req.is_some() {
                 sql.push_str(
                     " AND EXISTS (SELECT 1 FROM auth_requests \
@@ -322,7 +333,12 @@ impl Device {
                     .bind(factor.enabled)
                     .bind(&factor.data);
             }
-            q = q.bind(&guard.new_token).bind(&self.uuid).bind(&self.user_uuid);
+            q = q
+                .bind(&guard.new_token)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+                .bind(&self.user_uuid)
+                .bind(expected_security_stamp);
             if let Some(auth_req) = auth_req {
                 q = q
                     .bind(auth_req.auth_request_id)
@@ -332,7 +348,10 @@ impl Device {
             }
             q
         } else {
-            let mut sql = String::from("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?");
+            let mut sql = String::from(
+                "UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ? \
+                 AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND enabled = 1 AND security_stamp = ?)",
+            );
             if auth_req.is_some() {
                 sql.push_str(
                     " AND EXISTS (SELECT 1 FROM auth_requests \
@@ -343,7 +362,13 @@ impl Device {
             }
             sql.push_str(" RETURNING twofactor_remember");
 
-            let mut q = conn.query(sql).bind(self.updated_at).bind(&self.uuid).bind(&self.user_uuid);
+            let mut q = conn
+                .query(sql)
+                .bind(self.updated_at)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+                .bind(&self.user_uuid)
+                .bind(expected_security_stamp);
             if let Some(auth_req) = auth_req {
                 q = q
                     .bind(auth_req.auth_request_id)
@@ -355,33 +380,67 @@ impl Device {
         }
     }
 
-    pub fn touch_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
-        self.touch_with_remember_query(None, None, conn)
+    pub fn touch_if_refresh_token_matches_query<'a>(
+        &mut self,
+        expected_refresh_token: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        self.updated_at = self.next_updated_at();
+        conn.query(
+            "UPDATE devices SET updated_at = ?1
+             WHERE uuid = ?2 AND user_uuid = ?3 AND refresh_token = ?4
+               AND EXISTS (SELECT 1 FROM users WHERE uuid = ?3 AND enabled = 1)
+             RETURNING uuid",
+        )
+        .bind(self.updated_at)
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(expected_refresh_token)
     }
 
-    pub fn persisted_remember_token(result: &worker::D1Result) -> ApiResult<Option<String>> {
-        Ok(first_row::<RememberRow>(result)
-            .map_res("Error reading updated device remember token")?
-            .and_then(|row| row.twofactor_remember))
+    pub fn was_updated(result: &worker::D1Result) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: DeviceId,
+        }
+        Ok(first_row::<IdRow>(result).map_res("Error checking device update")?.is_some())
     }
 
-    /// Updates `updated_at` and conditionally persists `remember`, returning `Some(new_token)` only
-    /// if the new remember token actually committed in D1.
+    /// Returns `DeviceTouchResult::Updated` if `UPDATE devices ... RETURNING twofactor_remember`
+    /// matched an existing device row, or `DeviceTouchResult::Missing` if 0 rows were updated.
+    pub fn persisted_remember_row(result: &worker::D1Result) -> ApiResult<DeviceTouchResult> {
+        Ok(match first_row::<RememberRow>(result).map_res("Error reading updated device remember token")? {
+            Some(row) => DeviceTouchResult::Updated {
+                remember: row.twofactor_remember,
+            },
+            None => DeviceTouchResult::Missing,
+        })
+    }
+
+    /// Updates `updated_at` and conditionally persists `remember`, only while the user remains
+    /// enabled with `expected_security_stamp`.
     pub async fn touch_with_remember(
         &mut self,
+        expected_security_stamp: &str,
         remember: Option<&RememberTokenGuard>,
         conn: &DbConn,
-    ) -> ApiResult<Option<String>> {
+    ) -> ApiResult<DeviceTouchResult> {
         let row: Option<RememberRow> = self
-            .touch_with_remember_query(remember, None, conn)
+            .touch_with_remember_query(expected_security_stamp, remember, None, conn)
             .first()
             .await
             .map_res("Error updating device timestamp")?;
-        let persisted = row.and_then(|r| r.twofactor_remember);
+        let Some(row) = row else {
+            return Ok(DeviceTouchResult::Missing);
+        };
+        let persisted = row.twofactor_remember;
         self.twofactor_remember.clone_from(&persisted);
-        Ok(remember
-            .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
-            .map(|guard| guard.new_token.clone()))
+        Ok(DeviceTouchResult::Updated {
+            remember: remember
+                .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
+                .map(|guard| guard.new_token.clone()),
+        })
     }
 
     /// Clears `twofactor_remember` on this device only if it still matches `expected_token`, so an
@@ -544,6 +603,21 @@ impl Device {
         .bind(DeviceType::Ios as i32)
     }
 
+    pub fn find_push_uuids_by_uuid_and_user_query<'a>(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE uuid = ?1 AND user_uuid = ?2 AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?3, ?4)",
+        )
+        .bind(uuid)
+        .bind(user_uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+    }
+
     pub fn find_push_uuids_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query(
             "SELECT push_uuid FROM devices \
@@ -611,78 +685,59 @@ impl Device {
             .bind(uuid)
     }
 
+    pub fn clear_push_token_by_uuid_and_user_query<'a>(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE devices SET push_token = NULL, push_uuid = NULL WHERE uuid = ?1 AND user_uuid = ?2 AND push_token IS NOT NULL",
+        )
+        .bind(uuid)
+        .bind(user_uuid)
+    }
+
     pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
         Self::clear_push_token_by_uuid_query(uuid, conn).execute().await.map_res("Error removing push token")
     }
 
-    /// Generates chunked multi-row refresh-token updates (3 params/device -> 30 devices/query <= 100 D1 limit).
-    pub async fn rotate_refresh_tokens_queries<'a>(user_uuid: &UserId, conn: &'a DbConn) -> ApiResult<Vec<Query<'a>>> {
-        let mut devices = Self::find_by_user(user_uuid, conn).await?;
-        let mut queries = Vec::new();
-        for chunk in devices.chunks_mut(30) {
-            let mut sql = String::from("UPDATE devices SET refresh_token = CASE uuid ");
-            for _ in chunk.iter() {
-                sql.push_str("WHEN ? THEN ? ");
-            }
-            sql.push_str("END, twofactor_remember = NULL WHERE user_uuid = ? AND uuid IN (");
-            sql.push_str(&crate::db::placeholders(chunk.len()));
-            sql.push(')');
-
-            let mut q = conn.query(sql);
-            for device in chunk.iter_mut() {
-                device.refresh_token = Device::generate_refresh_token();
-                device.twofactor_remember = None;
-                q = q.bind(&device.uuid).bind(&device.refresh_token);
-            }
-            q = q.bind(user_uuid);
-            for device in chunk.iter() {
-                q = q.bind(&device.uuid);
-            }
-            queries.push(q);
-        }
-        Ok(queries)
+    pub async fn clear_push_token_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        Self::clear_push_token_by_uuid_and_user_query(uuid, user_uuid, conn)
+            .execute()
+            .await
+            .map_res("Error removing push token")
     }
 
-    pub async fn rotate_refresh_tokens_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        let queries = Self::rotate_refresh_tokens_queries(user_uuid, conn).await?;
-        conn.batch(queries).await.map_res("Error rotating device refresh tokens")
+    /// Atomically rotates `refresh_token` (using SQLite's CSPRNG `randomblob`) and clears
+    /// `twofactor_remember` for every device owned by `user_uuid` in a single statement, avoiding
+    /// any TOCTOU window where concurrently added devices survive revocation.
+    pub fn rotate_refresh_tokens_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
+        conn.query(
+            "UPDATE devices
+             SET refresh_token = lower(hex(randomblob(48))), twofactor_remember = NULL
+             WHERE user_uuid = ?1",
+        )
+        .bind(user_uuid)
     }
 
-    /// Chunked refresh-token rotation guarded on the user's pending email-change token still
-    /// matching, for atomic batching with [`User::apply_email_change_query`].
-    pub async fn rotate_refresh_tokens_if_email_change_matches_queries<'a>(
+    /// Atomically rotates `refresh_token` and clears `twofactor_remember` for all devices of
+    /// `user_uuid` only while the user's pending email-change token still matches, for atomic
+    /// batching with [`User::apply_email_change_query`].
+    pub fn rotate_refresh_tokens_if_email_change_matches_query<'a>(
         user_uuid: &UserId,
         expected_email_new: &str,
         expected_email_new_token: Option<&str>,
         conn: &'a DbConn,
-    ) -> ApiResult<Vec<Query<'a>>> {
-        let mut devices = Self::find_by_user(user_uuid, conn).await?;
-        let mut queries = Vec::new();
-        for chunk in devices.chunks_mut(28) {
-            let mut sql = String::from("UPDATE devices SET refresh_token = CASE uuid ");
-            for _ in chunk.iter() {
-                sql.push_str("WHEN ? THEN ? ");
-            }
-            sql.push_str("END, twofactor_remember = NULL WHERE user_uuid = ? AND uuid IN (");
-            sql.push_str(&crate::db::placeholders(chunk.len()));
-            sql.push_str(
-                ") AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND email_new = ? AND email_new_token IS ?)",
-            );
-
-            let mut q = conn.query(sql);
-            for device in chunk.iter_mut() {
-                device.refresh_token = Device::generate_refresh_token();
-                device.twofactor_remember = None;
-                q = q.bind(&device.uuid).bind(&device.refresh_token);
-            }
-            q = q.bind(user_uuid);
-            for device in chunk.iter() {
-                q = q.bind(&device.uuid);
-            }
-            q = q.bind(user_uuid).bind(expected_email_new).bind(expected_email_new_token);
-            queries.push(q);
-        }
-        Ok(queries)
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE devices
+             SET refresh_token = lower(hex(randomblob(48))), twofactor_remember = NULL
+             WHERE user_uuid = ?1
+               AND EXISTS (SELECT 1 FROM users WHERE uuid = ?1 AND email_new = ?2 AND email_new_token IS ?3)",
+        )
+        .bind(user_uuid)
+        .bind(expected_email_new)
+        .bind(expected_email_new_token)
     }
 }
 

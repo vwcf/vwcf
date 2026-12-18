@@ -39,6 +39,7 @@ const JWT_SIGNATURE_ALG: Algorithm = Algorithm::HS512;
 const STATE_LENGTH: usize = 64;
 
 const DUO_REQUEST_TIMEOUT_MS: u32 = 10_000;
+const MAX_DUO_RESPONSE_BYTES: usize = 256 * 1024;
 
 // client_assertion payload for health checks and obtaining MFA results.
 #[derive(Debug, Serialize, Deserialize)]
@@ -85,11 +86,18 @@ struct IdTokenResponse {
     id_token: String, // IdTokenClaims
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct DuoAuthResult {
+    status: String,
+    result: String,
+}
+
 // Inner structure of IdTokenResponse.id_token
 #[derive(Debug, Serialize, Deserialize)]
 struct IdTokenClaims {
     preferred_username: String,
     nonce: String,
+    auth_result: DuoAuthResult,
 }
 
 fn sha512_256_hex(input: &str) -> String {
@@ -118,7 +126,7 @@ async fn duo_post_form(url: &str, params: &[(&str, &str)]) -> Result<(u16, Vec<u
         let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(DUO_REQUEST_TIMEOUT_MS));
         let mut resp = Fetch::Request(req).send_with_signal(&signal).await?;
         let status = resp.status_code();
-        let bytes = resp.bytes().await?;
+        let bytes = crate::util::read_worker_response_bounded(&mut resp, MAX_DUO_RESPONSE_BYTES).await?;
         Ok::<_, worker::Error>((status, bytes))
     })
     .await
@@ -280,6 +288,7 @@ impl DuoClient {
     fn validate_id_token(&self, id_token: &str, token_url: &str, duo_username: &str, nonce: &str) -> Result<(), Error> {
         let mut validation = Validation::new(DUO_RESP_SIGNATURE_ALG);
         validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+        validation.validate_nbf = true;
         validation.set_audience(&[&self.client_id]);
         validation.set_issuer(&[token_url]);
 
@@ -292,9 +301,11 @@ impl DuoClient {
 
         let matching_nonces = crypto::ct_eq(nonce, &token_data.claims.nonce);
         let matching_usernames = crypto::ct_eq(duo_username, &token_data.claims.preferred_username);
+        let auth_allowed = token_data.claims.auth_result.result.eq_ignore_ascii_case("ALLOW")
+            && token_data.claims.auth_result.status.eq_ignore_ascii_case("allow");
 
-        if !(matching_nonces && matching_usernames) {
-            err!("Error validating Duo authorization, nonce or username mismatch.")
+        if !(matching_nonces && matching_usernames && auth_allowed) {
+            err!("Error validating Duo authorization, nonce, username, or auth_result mismatch.")
         }
 
         Ok(())
@@ -477,8 +488,11 @@ mod tests {
             iss: &'a str,
             aud: &'a str,
             exp: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nbf: Option<i64>,
             preferred_username: &'a str,
             nonce: &'a str,
+            auth_result: DuoAuthResult,
         }
         let now = Utc::now().timestamp();
         let jwt = client
@@ -486,12 +500,51 @@ mod tests {
                 iss: token_url,
                 aud: "DI1234567890",
                 exp: now + 300,
+                nbf: Some(now - 5),
                 preferred_username: "alice@example.com",
                 nonce: "nonce-hash",
+                auth_result: DuoAuthResult {
+                    status: "allow".to_owned(),
+                    result: "ALLOW".to_owned(),
+                },
             })
             .unwrap();
         assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", "nonce-hash").is_ok());
         assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", "wrong-nonce").is_err());
         assert!(client.validate_id_token(&jwt, token_url, "bob@example.com", "nonce-hash").is_err());
+
+        let test_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+
+        let denied_jwt = client
+            .encode_duo_jwt(&TestIdToken {
+                iss: token_url,
+                aud: "DI1234567890",
+                exp: now + 300,
+                nbf: None,
+                preferred_username: "alice@example.com",
+                nonce: &test_nonce,
+                auth_result: DuoAuthResult {
+                    status: "deny".to_owned(),
+                    result: "DENY".to_owned(),
+                },
+            })
+            .unwrap();
+        assert!(client.validate_id_token(&denied_jwt, token_url, "alice@example.com", &test_nonce).is_err());
+
+        let future_nbf_jwt = client
+            .encode_duo_jwt(&TestIdToken {
+                iss: token_url,
+                aud: "DI1234567890",
+                exp: now + 600,
+                nbf: Some(now + 300),
+                preferred_username: "alice@example.com",
+                nonce: &test_nonce,
+                auth_result: DuoAuthResult {
+                    status: "allow".to_owned(),
+                    result: "ALLOW".to_owned(),
+                },
+            })
+            .unwrap();
+        assert!(client.validate_id_token(&future_nbf_jwt, token_url, "alice@example.com", &test_nonce).is_err());
     }
 }

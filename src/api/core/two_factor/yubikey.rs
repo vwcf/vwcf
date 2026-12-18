@@ -25,6 +25,7 @@ use crate::{
 };
 
 const YUBICO_REQUEST_TIMEOUT_MS: u32 = 10_000;
+const MAX_YUBICO_RESPONSE_BYTES: usize = 256 * 1024;
 
 pub fn routes() -> Router {
     Router::new()
@@ -50,7 +51,10 @@ impl AsyncTransport for WorkerYubicoTransport {
             let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(YUBICO_REQUEST_TIMEOUT_MS));
             let mut resp = Fetch::Request(req).send_with_signal(&signal).await.map_err(YubicoError::transport)?;
             let status = resp.status_code();
-            let body = resp.text().await.map_err(YubicoError::transport)?;
+            let bytes = crate::util::read_worker_response_bounded(&mut resp, MAX_YUBICO_RESPONSE_BYTES)
+                .await
+                .map_err(YubicoError::transport)?;
+            let body = String::from_utf8(bytes).map_err(YubicoError::transport)?;
             Ok(Response {
                 status,
                 body,
@@ -289,7 +293,7 @@ pub async fn validate_yubikey_login(response: &str, twofactor_data: &str) -> Emp
         );
     };
 
-    if !yubikey_metadata.keys.iter().any(|k| k == response_id) {
+    if !yubikey_metadata.keys.iter().any(|k| crate::crypto::ct_eq(k, response_id)) {
         err!(
             "Given Yubikey is not registered",
             ErrorEvent {

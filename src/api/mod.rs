@@ -439,6 +439,7 @@ pub struct PasswordOrOtpData {
 
 impl PasswordOrOtpData {
     pub async fn validate(&self, user: &User, delete_if_valid: bool, conn: &DbConn) -> EmptyResult {
+        crate::ratelimit::check_limit_user_password(&user.uuid).await?;
         match (self.master_password_hash.as_deref(), self.otp.as_deref()) {
             (Some(pw_hash), None) => {
                 if !user.check_valid_password(pw_hash).await {

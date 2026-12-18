@@ -17,9 +17,14 @@ impl Favorite {
         conn: &'a DbConn,
     ) -> Query<'a> {
         if favorite {
-            conn.query("INSERT INTO favorites (user_uuid, cipher_uuid) VALUES (?, ?) ON CONFLICT DO NOTHING")
-                .bind(user_uuid)
-                .bind(cipher_uuid)
+            conn.query(
+                "INSERT INTO favorites (user_uuid, cipher_uuid)
+                 SELECT ?1, ?2
+                 WHERE EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?2 AND user_uuid = ?1)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(user_uuid)
+            .bind(cipher_uuid)
         } else {
             conn.query("DELETE FROM favorites WHERE user_uuid = ? AND cipher_uuid = ?")
                 .bind(user_uuid)

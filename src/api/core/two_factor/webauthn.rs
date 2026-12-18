@@ -50,6 +50,24 @@ use crate::{
 /// Server-side validity window for pending WebAuthn registration and login challenges.
 pub const WEBAUTHN_CHALLENGE_TTL_SECS: i64 = 300;
 const MAX_WEBAUTHN_CAS_ATTEMPTS: usize = 3;
+const MAX_WEBAUTHN_KEYS: usize = 5;
+const MAX_WEBAUTHN_NAME_LEN: usize = 200;
+
+/// Enforces W3C WebAuthn §7.2 step 21 sign-count monotonicity against the stored credential so a
+/// non-zero counter that regresses or fails to advance (e.g. from a cloned authenticator or
+/// concurrent replay race) is rejected.
+fn check_sign_counter(cred: &Passkey, auth_counter: u32) -> Result<(), Error> {
+    let stored_counter = Credential::from(cred.clone()).counter;
+    if (auth_counter > 0 || stored_counter > 0) && auth_counter <= stored_counter {
+        err!(
+            "WebAuthn authenticator sign count did not advance",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn2fa
+            }
+        );
+    }
+    Ok(())
+}
 
 struct WebauthnState {
     rp_id: String,
@@ -557,6 +575,14 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let initial_keys: Vec<i32> = initial_registrations.iter().map(|r| r.id).collect();
     two_factor::validate_webauthn(&data.user_verification_token, &user.uuid, &initial_keys, !initial_keys.is_empty())?;
 
+    let name = data.name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > MAX_WEBAUTHN_NAME_LEN {
+        err!("Invalid WebAuthn key name");
+    }
+
+    if initial_registrations.len() >= MAX_WEBAUTHN_KEYS {
+        err!("Maximum number of WebAuthn keys reached");
+    }
     if initial_registrations.iter().any(|r| r.id == data.id) {
         err!("WebAuthn key ID is already in use");
     }
@@ -577,7 +603,7 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
     let credential = verify_passkey_registration(&wa.rp_id, &wa.allowed_origins, &reg, &state)?;
     let new_reg = WebauthnRegistration {
         id: data.id,
-        name: data.name,
+        name,
         migrated: false,
         credential,
     };
@@ -596,6 +622,9 @@ async fn activate_webauthn(data: Json<EnableWebauthnData>, headers: Headers, con
         let current_keys: Vec<i32> = registrations.iter().map(|r| r.id).collect();
         if current_keys != initial_keys {
             err!("WebAuthn keys changed concurrently, please try again");
+        }
+        if registrations.len() >= MAX_WEBAUTHN_KEYS {
+            err!("Maximum number of WebAuthn keys reached");
         }
         if registrations.iter().any(|r| r.id == new_reg.id) {
             err!("WebAuthn key ID is already in use");
@@ -912,6 +941,7 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     for reg in &mut registrations {
         if ct_eq(reg.credential.cred_id(), authentication_result.cred_id()) {
             matched = true;
+            check_sign_counter(&reg.credential, authentication_result.counter())?;
             // If the cred id matches and the credential is updated, Some(true) is returned
             // In those cases, update the record, else leave it alone
             let credential_updated = reg.credential.update_credential(&authentication_result) == Some(true);
@@ -950,6 +980,7 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
             for reg in &mut registrations {
                 if ct_eq(reg.credential.cred_id(), authentication_result.cred_id()) {
                     found = true;
+                    check_sign_counter(&reg.credential, authentication_result.counter())?;
                     if let Some((true, backup_state)) = backup_flags {
                         changed |= reg.set_backup_eligible(true, backup_state);
                     }
@@ -1271,6 +1302,11 @@ mod tests {
         regs[0].credential.update_credential(&auth_res);
         let after_update_json = serde_json::to_string(&regs).unwrap();
         assert!(same_registration_keys(&before_json, &after_update_json));
+
+        // Sign-counter regression / equality is rejected for non-zero counters, while 0 -> 0 is allowed.
+        assert!(check_sign_counter(&regs[0].credential, 2).is_ok());
+        assert!(check_sign_counter(&regs[0].credential, 1).is_err());
+        assert!(check_sign_counter(&regs[0].credential, 0).is_err());
 
         let mut two_keys = regs.clone();
         two_keys.push(WebauthnRegistration {

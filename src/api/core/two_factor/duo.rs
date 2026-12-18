@@ -16,12 +16,13 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{Device, EventType, TwoFactor, TwoFactorType, User, UserId},
+        models::{Device, EventType, TwoFactor, TwoFactorDuoContext, TwoFactorType, User, UserId},
     },
     error::MapResult,
 };
 
 const DUO_REQUEST_TIMEOUT_MS: u32 = 10_000;
+const MAX_DUO_RESPONSE_BYTES: usize = 256 * 1024;
 
 pub fn routes() -> Router {
     Router::new()
@@ -142,10 +143,11 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
     };
 
     // Never overwrite an active Duo configuration with a stale `enabled: false` token; only insert
-    // fresh or replace an already-disabled stale row via CAS, batched with recovery code generation.
+    // fresh or replace an already-disabled stale row via CAS (re-enabling `enabled = 1`), batched
+    // with recovery code generation.
     let results = if let Some(existing_tf) = existing {
         conn.batch_results(vec![
-            existing_tf.compare_and_swap_data_query(&existing_tf.data, &data_str, &conn),
+            existing_tf.compare_and_swap_data_and_enable_query(&existing_tf.data, &data_str, &conn),
             generate_recover_code_query(&user, &conn),
         ])
         .await
@@ -200,6 +202,7 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
                     &conn,
                 ),
                 twofactor.delete_if_data_matches_query(&twofactor.data, &conn),
+                TwoFactorDuoContext::delete_all_by_user_email_query(&user.email, &conn),
             ])
             .await
             .map_res("Error deleting Duo twofactor")?;
@@ -212,6 +215,11 @@ async fn disable_duo(data: Json<VerificationTokenData>, headers: Headers, conn: 
     }
 
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct DuoCheckResponse {
+    stat: String,
 }
 
 async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData) -> EmptyResult {
@@ -231,7 +239,7 @@ async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData)
         _ => Method::Get,
     };
 
-    let status = SendFuture::new(async move {
+    let (status, body) = SendFuture::new(async move {
         let headers = WorkerHeaders::new();
         headers.set("Authorization", &auth_header)?;
         headers.set("User-Agent", "vwcf:Duo/1.0 (Rust)")?;
@@ -244,14 +252,20 @@ async fn duo_api_request(method: &str, path: &str, params: &str, data: &DuoData)
         let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(DUO_REQUEST_TIMEOUT_MS));
         let mut resp = Fetch::Request(req).send_with_signal(&signal).await?;
         let status = resp.status_code();
-        drop(resp.bytes().await);
-        Ok::<_, worker::Error>(status)
+        let bytes = crate::util::read_worker_response_bounded(&mut resp, MAX_DUO_RESPONSE_BYTES).await?;
+        Ok::<_, worker::Error>((status, bytes))
     })
     .await
     .map_err(|e| crate::Error::new("Failed to reach Duo API", e.to_string()))?;
 
     if !(200..300).contains(&status) {
         err!(format!("Duo API returned HTTP {status}"));
+    }
+
+    let parsed: DuoCheckResponse =
+        serde_json::from_slice(&body).map_err(|e| crate::Error::new("Invalid Duo API response", e.to_string()))?;
+    if parsed.stat != "OK" {
+        err!(format!("Duo API returned stat '{}'", parsed.stat));
     }
 
     Ok(())

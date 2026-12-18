@@ -68,7 +68,7 @@ static RELEASE_CACHE: LazyLock<std::sync::Mutex<Option<CachedReleaseInfo>>> =
 pub fn routes() -> Router {
     Router::new()
         .route("/", get(admin_page).post(post_admin_login))
-        .route("/logout", get(logout))
+        .route("/logout", post(logout))
         .route("/invite", post(invite_user))
         .route("/test/smtp", post(test_smtp))
         .route("/users", get(get_users_json))
@@ -166,7 +166,23 @@ fn wants_json(headers: &HeaderMap, path: &str) -> bool {
     !matches!(admin_subpath(path), "" | "/" | "/users/overview" | "/organizations/overview" | "/diagnostics")
 }
 
+fn require_same_origin(headers: &HeaderMap) -> EmptyResult {
+    if let Some(origin) = header_str(headers, header::ORIGIN.as_str()) {
+        let expected = CONFIG.domain_origin();
+        if expected.is_empty() || origin != expected {
+            err_code!("Cross-origin request rejected", StatusCode::FORBIDDEN.as_u16());
+        }
+    }
+    if let Some(fetch_site) = header_str(headers, "Sec-Fetch-Site")
+        && !(fetch_site.eq_ignore_ascii_case("same-origin") || fetch_site.eq_ignore_ascii_case("none"))
+    {
+        err_code!("Cross-site request rejected", StatusCode::FORBIDDEN.as_u16());
+    }
+    Ok(())
+}
+
 fn require_json_content_type(headers: &HeaderMap) -> EmptyResult {
+    require_same_origin(headers)?;
     let is_json = header_str(headers, header::CONTENT_TYPE.as_str())
         .is_some_and(|ct| ct.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")));
     if !is_json {
@@ -270,7 +286,17 @@ fn validate_token_against(configured: Option<&str>, candidate: &str) -> bool {
                 }
             }
         }
-        Some(t) => !t.trim().is_empty() && crate::crypto::ct_eq(t.trim(), candidate.trim()),
+        Some(t) => {
+            use sha2::{Digest as _, Sha256};
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            // Compare fixed-length SHA-256 digests so token length is never leaked by comparison.
+            let expected = Sha256::digest(trimmed.as_bytes());
+            let provided = Sha256::digest(candidate.trim().as_bytes());
+            crate::crypto::ct_eq(expected.as_slice(), provided.as_slice())
+        }
     }
 }
 
@@ -377,6 +403,9 @@ async fn post_admin_login(headers: HeaderMap, ip: ClientIp, data: Form<LoginForm
     if !CONFIG.is_admin_enabled() {
         return render_404();
     }
+    if let Err(e) = require_same_origin(&headers) {
+        return e.into_response();
+    }
 
     let data = data.into_inner();
     let safe_redirect = sanitize_admin_redirect(data.redirect.as_deref());
@@ -414,9 +443,9 @@ async fn post_admin_login(headers: HeaderMap, ip: ClientIp, data: Form<LoginForm
 }
 
 #[worker::send]
-async fn logout(headers: HeaderMap) -> Response {
-    if !CONFIG.is_admin_enabled() {
-        return render_404();
+async fn logout(headers: HeaderMap, _token: AdminToken) -> Response {
+    if let Err(e) = require_same_origin(&headers) {
+        return e.into_response();
     }
     let mut resp = Redirect::to(&admin_path()).into_response();
     resp.headers_mut().append(header::SET_COOKIE, build_admin_cookie("", 0, is_https_request(&headers)));

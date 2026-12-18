@@ -33,6 +33,8 @@ if (interFont) {
 }
 copyFileSync(join(TARGET, 'images', 'icon-dark.png'), join(TARGET, 'vw_static', 'vaultwarden-icon.png'));
 copyFileSync(join(TARGET, 'images', 'icons', 'favicon-32x32.png'), join(TARGET, 'vw_static', 'vaultwarden-favicon.png'));
+// Ensure static assets never shadow the Worker's dynamic /app-id.json route.
+rmSync(join(TARGET, 'app-id.json'), { force: true });
 writeFileSync(join(TARGET, '_headers'), securityHeaders());
 console.log(`Web vault ${version} ready in ${relative(ROOT, TARGET)}/`);
 
@@ -58,12 +60,14 @@ async function install() {
     writeFileSync(archive, data);
   }
 
-  // The archive contains a single `web-vault` folder. Extract with relative paths,
-  // which both GNU tar and bsdtar (Windows) handle.
+  // The archive contains a single `web-vault` folder. Validate entries before extracting
+  // to reject symlinks, hardlinks, device nodes, absolute paths, and `..` traversal.
   rmSync(STAMP, { force: true });
   const extract = mkdtempSync(join(CACHE, 'web-vault-extract-'));
   try {
-    run('tar', ['-xzf', join('..', name)], { cwd: extract });
+    const relArchive = join('..', name);
+    validateTarArchive(relArchive, extract, 'web-vault');
+    run('tar', ['-xzf', relArchive], { cwd: extract });
     const extracted = join(extract, 'web-vault');
     for (const file of walk(extracted)) {
       // Source maps are not needed, and some are larger than an asset may be
@@ -77,6 +81,34 @@ async function install() {
     rmSync(extract, { recursive: true, force: true });
   }
   writeFileSync(STAMP, JSON.stringify({ version, sha256: webVault.sha256 }));
+}
+
+function validateTarArchive(archivePath, cwd, expectedPrefix) {
+  const verbose = run('tar', ['-tvzf', archivePath], { cwd });
+  for (const rawLine of verbose.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const typeChar = line[0];
+    if (typeChar !== '-' && typeChar !== 'd') {
+      throw new Error(`Refusing archive with unsupported entry type (${typeChar}): ${line}`);
+    }
+  }
+  const listing = run('tar', ['-tzf', archivePath], { cwd });
+  for (const rawEntry of listing.split(/\r?\n/)) {
+    const entry = rawEntry.replace(/\r$/, '');
+    if (!entry) continue;
+    if (entry.startsWith('/') || entry.includes('\\') || /^[A-Za-z]:/.test(entry)) {
+      throw new Error(`Refusing archive with unsafe path: ${entry}`);
+    }
+    const clean = entry.replace(/^\.\//, '');
+    const parts = clean.split('/');
+    if (parts.includes('..')) {
+      throw new Error(`Refusing archive with path traversal entry: ${entry}`);
+    }
+    if (expectedPrefix && clean !== expectedPrefix && !clean.startsWith(`${expectedPrefix}/`)) {
+      throw new Error(`Refusing archive entry outside ${expectedPrefix}/: ${entry}`);
+    }
+  }
 }
 
 function* walk(dir) {
@@ -146,19 +178,39 @@ a[routerlink="/create-organization"] {
   return sass.compileString(scss + vwcfOverrides, { style: 'compressed' }).css;
 }
 
+function validateHeaderToken(name, value, { allowWhitespace = true } = {}) {
+  if (/[\x00-\x1f\x7f;]/.test(value) || (!allowWhitespace && /\s/.test(value))) {
+    throw new Error(`Invalid ${name}: contains disallowed control, newline, or delimiter characters`);
+  }
+  return value.trim();
+}
+
 // Port of upstream's `AppHeaders` fairing (src/util.rs) for the static files.
 function securityHeaders() {
-  const iconService = String(process.env.ICON_SERVICE ?? vars.ICON_SERVICE ?? 'bitwarden');
-  const iconServiceUrl =
-    {
-      bitwarden: 'https://icons.bitwarden.net/{}/icon.png',
-      duckduckgo: 'https://icons.duckduckgo.com/ip3/{}.ico',
-      google: 'https://www.google.com/s2/favicons?domain={}&sz=32',
-    }[iconService] ?? iconService;
+  const iconService = String(process.env.ICON_SERVICE ?? vars.ICON_SERVICE ?? 'bitwarden').trim();
+  const knownIconServices = {
+    bitwarden: 'https://icons.bitwarden.net/{}/icon.png',
+    duckduckgo: 'https://icons.duckduckgo.com/ip3/{}.ico',
+    google: 'https://www.google.com/s2/favicons?domain={}&sz=32',
+  };
+  let iconServiceUrl = knownIconServices[iconService];
+  if (!iconServiceUrl) {
+    validateHeaderToken('ICON_SERVICE', iconService, { allowWhitespace: false });
+    if (!/^https?:\/\//i.test(iconService)) {
+      throw new Error('Invalid ICON_SERVICE: custom service must use http:// or https://');
+    }
+    iconServiceUrl = iconService;
+  }
   let iconServiceCsp = iconServiceUrl.split('{')[0];
   if (iconService === 'google') iconServiceCsp += ' https://*.gstatic.com/favicon';
-  const allowedIframeAncestors = process.env.ALLOWED_IFRAME_ANCESTORS ?? vars.ALLOWED_IFRAME_ANCESTORS ?? '';
-  const allowedConnectSrc = process.env.ALLOWED_CONNECT_SRC ?? vars.ALLOWED_CONNECT_SRC ?? '';
+  const allowedIframeAncestors = validateHeaderToken(
+    'ALLOWED_IFRAME_ANCESTORS',
+    String(process.env.ALLOWED_IFRAME_ANCESTORS ?? vars.ALLOWED_IFRAME_ANCESTORS ?? ''),
+  );
+  const allowedConnectSrc = validateHeaderToken(
+    'ALLOWED_CONNECT_SRC',
+    String(process.env.ALLOWED_CONNECT_SRC ?? vars.ALLOWED_CONNECT_SRC ?? ''),
+  );
 
   const csp = [
     "default-src 'none'",
@@ -208,6 +260,20 @@ function securityHeaders() {
     .map((feature) => `${feature}=()`)
     .join(', ');
 
+  const connectors = [
+    'duo-redirect-connector',
+    'proxy-cookie-redirect-connector',
+    'redirect-connector',
+    'sso-connector',
+    'webauthn-connector',
+    'webauthn-fallback-connector',
+    'webauthn-mobile-connector',
+  ];
+  const connectorBlocks = connectors
+    .flatMap((name) => [`/${name}`, `/${name}.html`])
+    .map((path) => `${path}\n  ! Content-Security-Policy\n  ! X-Frame-Options`)
+    .join('\n\n');
+
   return `/*
   Permissions-Policy: ${permissions}
   Referrer-Policy: same-origin
@@ -218,12 +284,9 @@ function securityHeaders() {
   Content-Security-Policy: ${csp}
   X-Frame-Options: SAMEORIGIN
 
-/*connector.html
-  ! Content-Security-Policy
-  ! X-Frame-Options
+/*.svg
+  Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'none'; frame-src 'none'; object-src 'none'
 
-/*connector
-  ! Content-Security-Policy
-  ! X-Frame-Options
+${connectorBlocks}
 `;
 }

@@ -52,11 +52,21 @@ function* walk(dir) {
   }
 }
 
+const WORKER_BUILD_VERSION = '0.9.0';
+
 function buildWorker() {
+  let installed = false;
   try {
-    run('worker-build', ['--version'], { stdio: 'ignore' });
+    const out = run('worker-build', ['--version']).trim();
+    installed = new RegExp(`^worker-build\\s+${WORKER_BUILD_VERSION.replaceAll('.', '\\.')}(?:\\s|$)`).test(out);
   } catch {
-    run('cargo', ['install', '-q', 'worker-build@^0.9'], { cwd: ROOT, stdio: 'inherit' });
+    installed = false;
+  }
+  if (!installed) {
+    run('cargo', ['install', '-q', '--locked', '--force', `worker-build@=${WORKER_BUILD_VERSION}`], {
+      cwd: ROOT,
+      stdio: 'inherit',
+    });
   }
   run('worker-build', ['--release'], { cwd: ROOT, stdio: 'inherit' });
 }

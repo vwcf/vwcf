@@ -7,7 +7,7 @@
 //   pnpm upstream:sync --report out.md    also write the report to a file
 
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { CACHE, PIN_FILE, ROOT, download, run } from './lib.mjs';
 
@@ -21,8 +21,17 @@ const VENDORED_DIRS = ['src/static/images', 'src/static/templates/email', 'src/s
 
 const args = process.argv.slice(2);
 const reportIndex = args.indexOf('--report');
-const reportFile = reportIndex === -1 ? null : args.splice(reportIndex, 2)[1];
+let reportFile = null;
+if (reportIndex !== -1) {
+  if (reportIndex + 1 >= args.length || !args[reportIndex + 1] || args[reportIndex + 1].startsWith('-')) {
+    throw new Error('--report requires an output file path');
+  }
+  reportFile = args.splice(reportIndex, 2)[1];
+}
 const tag = args[0] ?? (await latestRelease());
+if (!/^[0-9A-Za-z._-]+$/.test(tag) || tag.includes('..')) {
+  throw new Error(`Invalid Vaultwarden release tag: ${tag}`);
+}
 
 const git = (...a) => run('git', ['-C', CHECKOUT, ...a]).trim();
 const previous = existsSync(PIN_FILE) ? JSON.parse(readFileSync(PIN_FILE, 'utf8')) : null;
@@ -90,14 +99,22 @@ function copyVendored() {
     for (const name of readdirSync(join(CHECKOUT, dir))) files.push(`${dir}/${name}`);
   }
   for (const file of files) {
+    const src = join(CHECKOUT, file);
+    if (lstatSync(src).isSymbolicLink()) {
+      throw new Error(`Refusing to copy symlink from upstream checkout: ${file}`);
+    }
     mkdirSync(dirname(join(ROOT, file)), { recursive: true });
-    copyFileSync(join(CHECKOUT, file), join(ROOT, file));
+    copyFileSync(src, join(ROOT, file));
   }
 }
 
 // Build with the same Rust toolchain as upstream.
 function syncToolchain() {
-  const channel = readFileSync(join(CHECKOUT, 'rust-toolchain.toml'), 'utf8').match(/^channel\s*=\s*"([^"]+)"/m)[1];
+  const match = readFileSync(join(CHECKOUT, 'rust-toolchain.toml'), 'utf8').match(/^channel\s*=\s*"([^"]+)"/m);
+  const channel = match?.[1];
+  if (!channel || !/^[0-9A-Za-z._-]+$/.test(channel)) {
+    throw new Error(`Invalid upstream Rust toolchain channel: ${channel}`);
+  }
   const file = join(ROOT, 'rust-toolchain.toml');
   writeFileSync(file, readFileSync(file, 'utf8').replace(/^channel\s*=\s*"[^"]+"/m, `channel = "${channel}"`));
   return channel;
@@ -106,7 +123,11 @@ function syncToolchain() {
 // Upstream pins its web vault version in docker/DockerSettings.yaml; vwcf builds it in vwcf/vwcf_web_builds.
 async function pinWebVault(current) {
   const settings = readFileSync(join(CHECKOUT, 'docker', 'DockerSettings.yaml'), 'utf8');
-  const version = settings.match(/^vault_version:\s*"([^"]+)"/m)[1];
+  const match = settings.match(/^vault_version:\s*"([^"]+)"/m);
+  const version = match?.[1];
+  if (!version || !/^v?[0-9A-Za-z._+-]+$/.test(version) || version.includes('..')) {
+    throw new Error(`Invalid upstream web vault version: ${version}`);
+  }
 
   const base = `https://github.com/${WEB_VAULT_REPO}/releases/download/${version}`;
   const archive = `vwcf_web_${version}.tar.gz`;

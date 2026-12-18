@@ -38,7 +38,12 @@ jobs:
           else
             pnpm upstream:sync --report "$RUNNER_TEMP/report.md"
           fi
-          echo "tag=$(jq -r .vaultwarden.tag upstream.json)" >> "$GITHUB_OUTPUT"
+          tag="$(jq -r .vaultwarden.tag upstream.json)"
+          if [[ ! "$tag" =~ ^[0-9A-Za-z._-]+$ ]] || [[ "$tag" == *..* ]]; then
+            echo "::error::Invalid Vaultwarden release tag: $tag"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.tag }}

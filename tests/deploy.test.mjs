@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import { blake3Hex } from '../scripts/blake3.mjs';
 import { ROOT, computeSourceHash, extractWorkerPrefixed, parseJsonLoose, readCargoVersion } from '../scripts/lib.mjs';
 
@@ -688,6 +689,26 @@ function spawnAsync(cmd, args, options = {}) {
   });
 }
 
+function createMaliciousTarGz(filePath, entryName, { typeflag = '0', linkname = '' } = {}) {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(entryName, 0, Math.min(100, entryName.length), 'utf8');
+  hdr.write('0000644\0', 100, 8, 'ascii');
+  hdr.write('0000000\0', 108, 8, 'ascii');
+  hdr.write('0000000\0', 116, 8, 'ascii');
+  hdr.write('00000000000\0', 124, 12, 'ascii');
+  hdr.write('00000000000\0', 136, 12, 'ascii');
+  hdr.fill(0x20, 148, 156);
+  hdr.write(typeflag, 156, 1, 'ascii');
+  if (linkname) hdr.write(linkname, 157, Math.min(100, linkname.length), 'utf8');
+  hdr.write('ustar\0', 257, 6, 'ascii');
+  hdr.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  hdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  const tarBuf = Buffer.concat([hdr, Buffer.alloc(1024, 0)]);
+  writeFileSync(filePath, gzipSync(tarBuf));
+}
+
 // --- Shared Lifecycle Runner for both vwcf.ps1 and vwcf.sh ---
 
 async function runCliLifecycleTest(label, runCli, fixture) {
@@ -809,6 +830,21 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(dom.hostname, 'vault.example.com');
     assert.equal(dom.zone_id, 'zone_example');
     assert.ok(mock.state.workers.get('vwcf').bindings.some((b) => b.name === 'DOMAIN' && b.text === 'https://vault.example.com'));
+    assert.equal(
+      mock.state.workers.get('vwcf').subdomainEnabled,
+      false,
+      'workers.dev subdomain must be disabled when a non-workers.dev custom domain is attached',
+    );
+
+    // Re-deploy while custom domain is attached must keep workers.dev disabled (even if re-enabled externally)
+    mock.state.workers.get('vwcf').subdomainEnabled = true;
+    r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], env);
+    assert.equal(r.status, 0, `${label} update with custom domain failed:\n${r.stdout}\n${r.stderr}`);
+    assert.equal(
+      mock.state.workers.get('vwcf').subdomainEnabled,
+      false,
+      'update must disable workers.dev subdomain when a non-workers.dev custom domain is attached',
+    );
 
     r = await runCli(['domain', 'list'], env);
     assert.equal(r.status, 0);
@@ -818,6 +854,8 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     r = await runCli(['status'], env);
     assert.equal(r.status, 0, `${label} status failed:\n${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /vault\.example\.com/);
+    assert.match(r.stdout, /workers\.dev:\s+disabled/);
+    assert.doesNotMatch(r.stdout, /https:\/\/vwcf\.[^.\s]+\.workers\.dev/);
     assert.match(r.stdout, /2 applied/);
 
     r = await runCli(['domain', 'remove', 'vault.example.com'], env);
@@ -827,6 +865,11 @@ async function runCliLifecycleTest(label, runCli, fixture) {
       mock.state.workers.get('vwcf').bindings.some((b) => b.name === 'DOMAIN'),
       false,
       'DOMAIN binding should be cleared when matching custom domain is removed',
+    );
+    assert.equal(
+      mock.state.workers.get('vwcf').subdomainEnabled,
+      true,
+      'workers.dev subdomain must be re-enabled when last non-workers.dev custom domain is removed',
     );
 
     // 7. Backup (D1 export polling)
@@ -884,6 +927,23 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     r = await runCli(['status'], { ...env, CLOUDFLARE_ACCOUNT_ID: '../other/account' });
     assert.notEqual(r.status, 0, `${label} must reject path-traversal account ID`);
     assert.match(r.stdout + r.stderr, /invalid cloudflare account id/i);
+
+    // 14. Reject invalid --version and malicious tar archives (path traversal & symlinks)
+    r = await runCli(['deploy', '--version', '../evil', '--yes'], env);
+    assert.notEqual(r.status, 0, `${label} must reject path-traversal --version`);
+    assert.match(r.stdout + r.stderr, /invalid release version/i);
+
+    const traversalArchive = join(cfgHome, 'traversal.tar.gz');
+    createMaliciousTarGz(traversalArchive, 'vwcf/../escaped.txt');
+    r = await runCli(['deploy', '--bundle', traversalArchive, '--yes'], env);
+    assert.notEqual(r.status, 0, `${label} must reject tar archive with .. path traversal`);
+    assert.match(r.stdout + r.stderr, /path traversal|unsafe|outside/i);
+
+    const symlinkArchive = join(cfgHome, 'symlink.tar.gz');
+    createMaliciousTarGz(symlinkArchive, 'vwcf/evil-link', { typeflag: '2', linkname: '/etc/passwd' });
+    r = await runCli(['deploy', '--bundle', symlinkArchive, '--yes'], env);
+    assert.notEqual(r.status, 0, `${label} must reject tar archive containing symlinks`);
+    assert.match(r.stdout + r.stderr, /unsupported entry type/i);
   } finally {
     await mock.close();
   }

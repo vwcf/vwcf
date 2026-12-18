@@ -28,9 +28,11 @@ const LOGO_GRAY_PNG: &[u8] = include_bytes!("static/images/logo-gray.png");
 const MAIL_GITHUB_PNG: &[u8] = include_bytes!("static/images/mail-github.png");
 
 #[cfg(any(target_arch = "wasm32", test))]
-const MAX_SMTP_LINE_BYTES: usize = 64 * 1024;
+const MAX_SMTP_LINE_BYTES: usize = 8 * 1024;
 #[cfg(any(target_arch = "wasm32", test))]
 const MAX_SMTP_RESPONSE_LINES: usize = 128;
+#[cfg(any(target_arch = "wasm32", test))]
+const MAX_SMTP_SUMMARY_BYTES: usize = 512;
 
 // Strip HTML tags matching `<[^>]+>` to prevent XSS and HTML injection, matching upstream's `sanitize_data`.
 fn strip_html_tags(input: &str) -> String {
@@ -145,7 +147,7 @@ pub async fn send_delete_account(address: &str, user_id: &UserId) -> EmptyResult
 }
 
 pub async fn send_verify_email(address: &str, user_id: &UserId) -> EmptyResult {
-    let claims = generate_verify_email_claims(user_id)?;
+    let claims = generate_verify_email_claims(user_id, address)?;
     let verify_email_token = encode_jwt(&claims).await;
 
     let (subject, body_html, body_text) = get_text(
@@ -195,7 +197,7 @@ pub async fn send_welcome(address: &str) -> EmptyResult {
 }
 
 pub async fn send_welcome_must_verify(address: &str, user_id: &UserId) -> EmptyResult {
-    let claims = generate_verify_email_claims(user_id)?;
+    let claims = generate_verify_email_claims(user_id, address)?;
     let verify_email_token = encode_jwt(&claims).await;
 
     let (subject, body_html, body_text) = get_text(
@@ -343,7 +345,7 @@ pub async fn send_test(address: &str) -> EmptyResult {
         }),
     )?;
 
-    send_email(address, &subject, body_html, body_text).await
+    send_email_inner(address, &subject, body_html, body_text, true).await
 }
 
 pub async fn send_invite(
@@ -401,51 +403,82 @@ pub async fn send_invite(
     send_email(&user.email, &subject, body_html, body_text).await
 }
 
+fn is_safe_smtp_addr(addr: &str) -> bool {
+    !addr.is_empty()
+        && !addr.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\\'))
+        && is_valid_email(addr)
+}
+
 async fn send_email(address: &str, subject: &str, body_html: String, body_text: String) -> EmptyResult {
+    send_email_inner(address, subject, body_html, body_text, false).await
+}
+
+async fn send_email_inner(
+    address: &str,
+    subject: &str,
+    body_html: String,
+    body_text: String,
+    expose_error: bool,
+) -> EmptyResult {
     if !CONFIG.mail_enabled() {
         err!("Email is not configured on this server")
     }
 
     let to = address.trim();
-    if !is_valid_email(to) {
+    if !is_safe_smtp_addr(to) {
         err!("Recipient email address is invalid")
     }
 
     let from = CONFIG.smtp_from();
-    if !is_valid_email(&from) {
-        err!(format!("SMTP_FROM '{from}' is not a valid email address"))
+    let from = from.trim();
+    if !is_safe_smtp_addr(from) {
+        error!("SMTP_FROM '{from}' is not a valid email address");
+        if expose_error {
+            err!(format!("SMTP_FROM '{from}' is not a valid email address"));
+        }
+        err!("Email service is misconfigured")
     }
 
     let subject = sanitize_header_value(subject);
     let from_name = sanitize_header_value(&CONFIG.smtp_from_name());
     let embed_images = CONFIG.smtp_embed_images();
 
-    if let Some(host) = CONFIG.smtp_host() {
+    let res = if let Some(host) = CONFIG.smtp_host() {
         let message = build_mime_message(&MimeMessage {
             from_name: &from_name,
-            from_address: &from,
+            from_address: from,
             to_address: to,
             subject: &subject,
             body_text: &body_text,
             body_html: &body_html,
             embed_images,
         });
+        let security = SmtpSecurity::parse(&CONFIG.smtp_security())?;
         let smtp_cfg = SmtpConfig {
             host,
             port: CONFIG.smtp_port(),
-            security: SmtpSecurity::parse(&CONFIG.smtp_security())?,
+            security,
             helo_name: resolve_helo_name(CONFIG.helo_name().as_deref(), &CONFIG.domain()),
             username: CONFIG.smtp_username(),
             password: CONFIG.smtp_password(),
             auth_mechanisms: parse_auth_mechanisms(CONFIG.smtp_auth_mechanism().as_deref()),
             timeout_secs: CONFIG.smtp_timeout(),
         };
-        send_via_smtp(&smtp_cfg, &from, to, &message).await
+        send_via_smtp(&smtp_cfg, from, to, &message).await
     } else if CONFIG.email_binding_available() {
-        send_via_binding(&from_name, &from, to, &subject, &body_text, &body_html, embed_images).await
+        send_via_binding(&from_name, from, to, &subject, &body_text, &body_html, embed_images).await
     } else {
         err!("No mail transport is configured")
+    };
+
+    if let Err(e) = res {
+        error!("Failed to send email: {e}");
+        if expose_error {
+            return Err(e);
+        }
+        err!("Error sending email")
     }
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -460,6 +493,10 @@ async fn send_via_binding(
 ) -> EmptyResult {
     use js_sys::Uint8Array;
     use worker::email::{EmailAddress, EmailAttachment, SendEmailBuilder};
+
+    if !is_safe_smtp_addr(from_address) || !is_safe_smtp_addr(to_address) {
+        err!("Invalid email envelope address");
+    }
 
     let binding = crate::env().send_email("EMAIL")?;
     let builder = if from_name.is_empty() {
@@ -693,7 +730,9 @@ fn parse_auth_mechanisms(raw: Option<&str>) -> Vec<SmtpAuthMechanism> {
 }
 
 fn resolve_helo_name(helo_override: Option<&str>, domain: &str) -> String {
-    if let Some(helo) = helo_override.filter(|h| !h.is_empty()) {
+    if let Some(helo) = helo_override.map(str::trim).filter(|h| {
+        !h.is_empty() && h.is_ascii() && !h.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    }) {
         return helo.to_owned();
     }
     Url::parse(domain).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_else(|| "localhost".to_owned())
@@ -776,7 +815,16 @@ struct SmtpResponse {
 #[cfg(any(target_arch = "wasm32", test))]
 impl SmtpResponse {
     fn summary(&self) -> String {
-        self.lines.join(" | ")
+        let joined = self.lines.join(" | ");
+        if joined.len() <= MAX_SMTP_SUMMARY_BYTES {
+            joined
+        } else {
+            let mut end = MAX_SMTP_SUMMARY_BYTES;
+            while end > 0 && !joined.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}...", &joined[..end])
+        }
     }
 
     fn into_error(self) -> Error {
@@ -954,14 +1002,36 @@ fn parse_ehlo_capabilities(lines: &[String]) -> EhloCapabilities {
 #[cfg(any(target_arch = "wasm32", test))]
 fn dot_stuff_smtp_data(message: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(message.len() + 64);
-    for raw_line in message.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.starts_with('.') {
-            out.push(b'.');
+    let bytes = message.as_bytes();
+    let mut line_start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            let line = &bytes[line_start..i];
+            if line.starts_with(b".") {
+                out.push(b'.');
+            }
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_start = i;
+        } else {
+            i += 1;
         }
-        out.extend_from_slice(line.as_bytes());
-        out.extend_from_slice(b"\r\n");
     }
+
+    let tail = &bytes[line_start..];
+    if tail.starts_with(b".") {
+        out.push(b'.');
+    }
+    out.extend_from_slice(tail);
+    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(b".\r\n");
     out
 }
@@ -1033,6 +1103,10 @@ async fn send_smtp_over_stream<S: SmtpIo>(
     to: &str,
     message: &str,
 ) -> EmptyResult {
+    if !is_safe_smtp_addr(from) || !is_safe_smtp_addr(to) {
+        err!("SMTP client error: invalid envelope address");
+    }
+
     let mut conn = SmtpConn::new(stream);
 
     // 1. Server greeting
@@ -1240,6 +1314,34 @@ mod tests {
     fn dot_stuffing_escapes_leading_dots() {
         let stuffed = dot_stuff_smtp_data("line1\r\n.dotline\r\n..twodots\nnormal");
         assert_eq!(String::from_utf8(stuffed).unwrap(), "line1\r\n..dotline\r\n...twodots\r\nnormal\r\n.\r\n");
+
+        // Bare CR is normalized to CRLF and dot-stuffed to prevent SMTP smuggling.
+        let bare_cr = dot_stuff_smtp_data("hello\r.\rRCPT TO:<evil@example.com>");
+        assert_eq!(String::from_utf8(bare_cr).unwrap(), "hello\r\n..\r\nRCPT TO:<evil@example.com>\r\n.\r\n");
+    }
+
+    #[test]
+    fn smtp_rejects_unsafe_envelope_addresses() {
+        let (stream, _state) = mock_stream(&["220 mail.example.com ESMTP\r\n"]);
+        let cfg = SmtpConfig {
+            host: "mail.example.com".to_owned(),
+            port: 587,
+            security: SmtpSecurity::Off,
+            helo_name: "vault.example.com".to_owned(),
+            username: None,
+            password: None,
+            auth_mechanisms: vec![SmtpAuthMechanism::Plain],
+            timeout_secs: 15,
+        };
+        let err = pollster::block_on(send_smtp_over_stream(
+            stream,
+            &cfg,
+            "vault@example.com",
+            "Alice <alice@example.com>",
+            "Subject: Hi\r\n\r\nBody",
+        ))
+        .unwrap_err();
+        assert!(err.message().contains("invalid envelope address"));
     }
 
     #[test]

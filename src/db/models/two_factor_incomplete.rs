@@ -1,4 +1,4 @@
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 
 use crate::{
     CONFIG,
@@ -58,22 +58,34 @@ impl TwoFactorIncomplete {
         .map_res("Error adding twofactor_incomplete record")
     }
 
-    pub async fn mark_complete(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
-        if CONFIG.incomplete_2fa_time_limit() == 0 || !CONFIG.mail_enabled() {
-            return Ok(());
-        }
+    /// Cutoff timestamp for considering a `twofactor_incomplete` row active during login.
+    pub fn active_cutoff() -> NaiveDateTime {
+        let ttl_secs = i64::from(CONFIG.incomplete_2fa_time_limit())
+            .saturating_mul(60)
+            .max(i64::from(CONFIG.email_expiration_time()))
+            .max(180);
+        Utc::now().naive_utc() - TimeDelta::seconds(ttl_secs)
+    }
 
+    pub async fn mark_complete(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
         Self::delete_by_user_and_device(user_uuid, device_uuid, conn).await
     }
 
     pub async fn find_by_user_and_device(user_uuid: &UserId, device_uuid: &DeviceId, conn: &DbConn) -> Option<Self> {
-        conn.query("SELECT * FROM twofactor_incomplete WHERE user_uuid = ?1 AND device_uuid = ?2")
+        conn.query("SELECT * FROM twofactor_incomplete WHERE user_uuid = ?1 AND device_uuid = ?2 AND login_time >= ?3")
             .bind(user_uuid)
             .bind(device_uuid)
+            .bind(Self::active_cutoff())
             .first()
             .await
             .ok()
             .flatten()
+    }
+
+    pub async fn purge_older_than(dt: &NaiveDateTime, conn: &DbConn) {
+        if let Err(e) = conn.query("DELETE FROM twofactor_incomplete WHERE login_time < ?1").bind(*dt).execute().await {
+            error!("Error purging stale twofactor_incomplete records: {e:?}");
+        }
     }
 
     pub async fn find_logins_before(dt: &NaiveDateTime, conn: &DbConn) -> ApiResult<Vec<Self>> {
