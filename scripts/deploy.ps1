@@ -1055,6 +1055,12 @@ function Invoke-Deploy {
         $runFirst = New-Object 'System.Collections.Generic.List[string]'
         foreach ($p in @($bundle.run_worker_first)) { $runFirst.Add([string]$p) }
 
+        $enableObservability = $false
+        if ($env:ENABLE_OBSERVABILITY) {
+            $obsNorm = $env:ENABLE_OBSERVABILITY.Trim().ToLowerInvariant()
+            $enableObservability = ($obsNorm -in @('true', '1', 'yes'))
+        }
+
         $metadata = [ordered]@{
             main_module        = $bundle.main_module
             compatibility_date = $bundle.compatibility_date
@@ -1067,7 +1073,7 @@ function Invoke-Deploy {
                     _headers         = $headersText
                 }
             }
-            observability      = @{ enabled = $true }
+            observability      = @{ enabled = $enableObservability }
         }
 
         $targetTag = $bundle.durable_object.migration_tag

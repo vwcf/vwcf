@@ -401,7 +401,8 @@ elif op == "parse_bundle_info":
     crons = b.get("crons") or ["0 * * * *"]
     print("\t".join([str(b.get("version") or ""), str(b.get("vaultwarden") or ""), str(b.get("webVault") or ""), str(crons[0])]))
 elif op == "build_worker_metadata":
-    bundle_path, headers_path, db_id, jwt, r2_bucket, enable_email, existing_tag = args
+    bundle_path, headers_path, db_id, jwt, r2_bucket, enable_email, existing_tag = args[:7]
+    enable_obs = args[7] if len(args) > 7 else "0"
     with open(bundle_path, "r", encoding="utf-8") as f:
         bundle = json.load(f)
     with open(headers_path, "r", encoding="utf-8") as f:
@@ -438,7 +439,7 @@ elif op == "build_worker_metadata":
                 "_headers": headers_txt,
             },
         },
-        "observability": {"enabled": True},
+        "observability": {"enabled": enable_obs == "1"},
     }
     target_tag = bundle["durable_object"]["migration_tag"]
     if existing_tag != target_tag:
@@ -659,7 +660,7 @@ if ($op eq "json_str") {
   my $c0 = @crons ? $crons[0] : "0 * * * *";
   print(($b->{version}//""), "\t", ($b->{vaultwarden}//""), "\t", ($b->{webVault}//""), "\t", $c0, "\n");
 } elsif ($op eq "build_worker_metadata") {
-  my ($bp, $hp, $db_id, $jwt, $r2, $email, $etag) = @ARGV;
+  my ($bp, $hp, $db_id, $jwt, $r2, $email, $etag, $obs) = @ARGV;
   my $bundle = $json->decode(read_file($bp));
   my $headers = read_file($hp);
   my @bindings = (
@@ -678,7 +679,7 @@ if ($op eq "json_str") {
     bindings => \@bindings,
     keep_bindings => ["plain_text", "json", "secret_text", "secret_key"],
     assets => { jwt => $jwt, config => { run_worker_first => $bundle->{run_worker_first}, _headers => $headers } },
-    observability => { enabled => JSON::PP::true },
+    observability => { enabled => (defined($obs) && $obs eq "1" ? JSON::PP::true : JSON::PP::false) },
   };
   my $ttag = $bundle->{durable_object}{migration_tag};
   if ($etag ne $ttag) {
@@ -837,14 +838,15 @@ json_op_jq() {
       jq -r '"\(.version // "")\t\(.vaultwarden // "")\t\(.webVault // "")\t\((.crons // ["0 * * * *"])[0])"' "$1"
       ;;
     build_worker_metadata)
-      _bp="$1"; _hp="$2"; _db_id="$3"; _jwt="$4"; _r2="$5"; _email="$6"; _etag="$7"
+      _bp="$1"; _hp="$2"; _db_id="$3"; _jwt="$4"; _r2="$5"; _email="$6"; _etag="$7"; _obs="${8:-0}"
       jq -c \
         --rawfile headers "$_hp" \
         --arg db_id "$_db_id" \
         --arg jwt "$_jwt" \
         --arg r2 "$_r2" \
         --arg email "$_email" \
-        --arg etag "$_etag" '
+        --arg etag "$_etag" \
+        --arg obs "$_obs" '
         (
           [
             {type: "assets", name: "ASSETS"},
@@ -867,7 +869,7 @@ json_op_jq() {
               _headers: $headers
             }
           },
-          observability: {enabled: true}
+          observability: {enabled: ($obs == "1")}
         }
         + (
           if $etag != .durable_object.migration_tag then
@@ -1660,6 +1662,11 @@ cmd_deploy() {
 
   # 4. Upload Worker script + WASM + metadata
   info "Uploading Worker '$WORKER_NAME'..."
+  _use_obs="0"
+  _obs_norm="$(printf '%s' "${ENABLE_OBSERVABILITY:-}" | tr 'A-Z' 'a-z' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  case "$_obs_norm" in
+    true|1|yes) _use_obs="1" ;;
+  esac
   _meta_file="$WORK_TMP/worker_metadata.json"
   json_op build_worker_metadata \
     "$_bdir/bundle.json" \
@@ -1668,7 +1675,8 @@ cmd_deploy() {
     "$_completion_jwt" \
     "$_r2_bucket" \
     "$_use_email" \
-    "$_existing_mig_tag" > "$_meta_file"
+    "$_existing_mig_tag" \
+    "$_use_obs" > "$_meta_file"
 
   _wcfg="$WORK_TMP/worker_upload.cfg"
   {

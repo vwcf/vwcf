@@ -9,6 +9,7 @@
 //   ENABLE_R2             "true" to attach R2 bucket binding STORAGE
 //   R2_BUCKET_NAME        R2 bucket name when ENABLE_R2=true (default: WORKER_NAME)
 //   ENABLE_EMAIL_BINDING  "true" to attach Cloudflare Email Service binding EMAIL
+//   ENABLE_OBSERVABILITY  "true" to enable Workers Observability logs (default: false)
 //   CUSTOM_DOMAIN         Custom domain hostname (e.g. vault.example.com)
 //   GITHUB_VARS_JSON      JSON map of GitHub Actions `vars`; any `WORKER_<KEY>` (except
 //                         `WORKER_NAME`) is forwarded to the Worker as plain-text `<KEY>`
@@ -96,6 +97,11 @@ function buildDeployConfig(workerVars) {
       config.routes.push({ pattern: customDomain, custom_domain: true });
     }
   }
+
+  config.observability = {
+    ...(config.observability ?? {}),
+    enabled: isTruthy('ENABLE_OBSERVABILITY'),
+  };
 
   if (Object.keys(workerVars).length > 0) {
     config.vars = { ...(config.vars ?? {}), ...workerVars };
@@ -217,6 +223,7 @@ function writeOutputsAndSummary({ config, customDomain, workersDevUrl, workerVar
     `| D1 database | \`${dbName}\` |`,
     `| R2 storage | ${r2Bucket ? `Enabled (\`${r2Bucket}\`)` : 'Disabled'} |`,
     `| Email binding | ${hasEmail ? 'Enabled (`EMAIL`)' : 'Disabled'} |`,
+    `| Observability | ${config.observability?.enabled ? 'Enabled' : 'Disabled'} |`,
     ...(varNames.length > 0 ? [`| Synced \`WORKER_*\` vars | ${varNames.map((n) => `\`${n}\``).join(', ')} |`] : []),
     ...(vaultUrl ? [`| Vault URL | ${vaultUrl} |`] : []),
     ...(customDomain && workersDevUrl ? [`| workers.dev URL | ${workersDevUrl} |`] : []),

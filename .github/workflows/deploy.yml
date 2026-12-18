@@ -155,6 +155,7 @@ jobs:
           ENABLE_R2: ${{ vars.ENABLE_R2 }}
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
           ENABLE_EMAIL_BINDING: ${{ vars.ENABLE_EMAIL_BINDING }}
+          ENABLE_OBSERVABILITY: ${{ vars.ENABLE_OBSERVABILITY }}
           CUSTOM_DOMAIN: ${{ vars.CUSTOM_DOMAIN }}
           GITHUB_VARS_JSON: ${{ toJSON(vars) }}
           USE_PREBUILT: ${{ steps.resolve.outputs.use_prebuilt }}
