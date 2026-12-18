@@ -551,7 +551,7 @@ pub async fn update_cipher_from_data(
     } else {
         let mut queries = Vec::with_capacity(6 + updated_attachments.len());
         queries.push(User::update_revision_query(&headers.user.uuid, conn));
-        queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, conn));
+        queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &headers.user.uuid, conn));
         queries.extend(cipher.save_with_user_state_queries(
             is_new,
             &headers.user.uuid,
@@ -1167,14 +1167,26 @@ async fn save_attachment_data(
                 }
             }
             Ok(false) => {
-                storage::delete_key(&key).await.ok();
+                // Only remove the R2 object if the attachment row was deleted or never confirmed
+                // to this size, so a losing concurrent >5 MiB upload never deletes a committed blob.
+                match Attachment::find_by_id(&att.id, conn).await {
+                    None => {
+                        storage::delete_key(&key).await.ok();
+                    }
+                    Some(current) if size_changed && max_bytes.is_some() && current.file_size != size => {
+                        storage::delete_key(&key).await.ok();
+                    }
+                    Some(_) => {}
+                }
                 if size_changed && max_bytes.is_some() {
                     err!("Attachment storage limit exceeded with this file");
                 }
                 err!("Attachment doesn't exist");
             }
             Err(e) => {
-                storage::delete_key(&key).await.ok();
+                if Attachment::find_by_id(&att.id, conn).await.is_none() {
+                    storage::delete_key(&key).await.ok();
+                }
                 return Err(e);
             }
         }

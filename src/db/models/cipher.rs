@@ -820,23 +820,56 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        // Upstream deletes the cipher's folder, collection, attachment and favorite rows first
+        // Upstream deletes the cipher's folder, collection, attachment and favorite rows first.
         let capture_r2 = storage::is_configured();
         let mut queries = Vec::with_capacity(8);
         if capture_r2 {
-            queries.push(Attachment::find_keys_by_cipher_query(&self.uuid, conn));
+            if let Some(ref user_uuid) = self.user_uuid {
+                queries.push(Attachment::find_keys_by_cipher_for_user_query(&self.uuid, user_uuid, conn));
+            } else {
+                queries.push(Attachment::find_keys_by_cipher_query(&self.uuid, conn));
+            }
         }
         if let Some(ref user_uuid) = self.user_uuid {
             queries.push(User::update_revision_query(user_uuid, conn));
+            queries.extend([
+                conn.query(
+                    "DELETE FROM folders_ciphers WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+                conn.query(
+                    "DELETE FROM ciphers_collections WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+                conn.query(
+                    "DELETE FROM attachments WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+                conn.query(
+                    "DELETE FROM favorites WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+                conn.query(
+                    "DELETE FROM archives WHERE cipher_uuid = ?1 AND EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2)",
+                )
+                .bind(&self.uuid)
+                .bind(user_uuid),
+                conn.query("DELETE FROM ciphers WHERE uuid = ?1 AND user_uuid = ?2").bind(&self.uuid).bind(user_uuid),
+            ]);
+        } else {
+            queries.extend([
+                conn.query("DELETE FROM folders_ciphers WHERE cipher_uuid = ?").bind(&self.uuid),
+                conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid = ?").bind(&self.uuid),
+                conn.query("DELETE FROM attachments WHERE cipher_uuid = ?").bind(&self.uuid),
+                conn.query("DELETE FROM favorites WHERE cipher_uuid = ?").bind(&self.uuid),
+                conn.query("DELETE FROM archives WHERE cipher_uuid = ?").bind(&self.uuid),
+                conn.query("DELETE FROM ciphers WHERE uuid = ?").bind(&self.uuid),
+            ]);
         }
-        queries.extend([
-            conn.query("DELETE FROM folders_ciphers WHERE cipher_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM ciphers_collections WHERE cipher_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM attachments WHERE cipher_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM favorites WHERE cipher_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM archives WHERE cipher_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM ciphers WHERE uuid = ?").bind(&self.uuid),
-        ]);
         let results = conn.batch_results(queries).await.map_res("Error deleting cipher")?;
         if capture_r2 {
             let keys = Attachment::keys_from_result(&results[0])?;
@@ -868,9 +901,16 @@ impl Cipher {
                 .bind(&self.uuid)
                 .bind(new_folder)
                 .bind(user_uuid),
-                conn.query("INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES (?, ?) ON CONFLICT DO NOTHING")
-                    .bind(&self.uuid)
-                    .bind(new_folder),
+                conn.query(
+                    "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid)
+                     SELECT ?1, ?2
+                     WHERE EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?1 AND user_uuid = ?3)
+                       AND EXISTS (SELECT 1 FROM folders WHERE uuid = ?2 AND user_uuid = ?3)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&self.uuid)
+                .bind(new_folder)
+                .bind(user_uuid),
             ],
         }
     }
@@ -901,23 +941,33 @@ impl Cipher {
         let mut queries = Vec::new();
         queries.push(User::update_revision_query(user_uuid, conn));
         for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
-            let mut del = conn.query(format!(
-                "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) AND cipher_uuid IN ({})",
-                placeholders(chunk.len())
-            ))
-            .bind(user_uuid);
+            let mut del = conn
+                .query(format!(
+                    "DELETE FROM folders_ciphers WHERE folder_uuid IN (SELECT uuid FROM folders WHERE user_uuid = ?) AND cipher_uuid IN ({})",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid);
             for uuid in chunk {
                 del = del.bind(uuid);
             }
             queries.push(del);
 
             if let Some(new_folder) = folder_uuid {
-                let values = vec!["(?, ?)"; chunk.len()].join(", ");
-                let mut ins = conn.query(format!(
-                    "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid) VALUES {values} ON CONFLICT DO NOTHING"
-                ));
+                // Uses 2 + chunk.len() parameters (<= 92 <= 100 D1 limit) and enforces ownership
+                // of both the ciphers and the destination folder in SQL.
+                let mut ins = conn
+                    .query(format!(
+                        "INSERT INTO folders_ciphers (cipher_uuid, folder_uuid)
+                         SELECT uuid, ?1 FROM ciphers
+                         WHERE user_uuid = ?2 AND uuid IN ({})
+                           AND EXISTS (SELECT 1 FROM folders WHERE uuid = ?1 AND user_uuid = ?2)
+                         ON CONFLICT DO NOTHING",
+                        placeholders(chunk.len())
+                    ))
+                    .bind(new_folder)
+                    .bind(user_uuid);
                 for uuid in chunk {
-                    ins = ins.bind(uuid).bind(new_folder);
+                    ins = ins.bind(uuid);
                 }
                 queries.push(ins);
             }
@@ -938,11 +988,12 @@ impl Cipher {
         for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
             let mut q = conn
                 .query(format!(
-                    "UPDATE ciphers SET deleted_at = ?, updated_at = ? WHERE uuid IN ({})",
+                    "UPDATE ciphers SET deleted_at = ?, updated_at = ? WHERE user_uuid = ? AND uuid IN ({})",
                     placeholders(chunk.len())
                 ))
                 .bind(deleted_at)
-                .bind(deleted_at);
+                .bind(deleted_at)
+                .bind(user_uuid);
             for uuid in chunk {
                 q = q.bind(uuid);
             }
@@ -958,7 +1009,7 @@ impl Cipher {
         let capture_r2 = storage::is_configured();
         let mut queries = Vec::new();
         let key_query_count = if capture_r2 {
-            let key_queries = Attachment::find_keys_by_ciphers_queries(cipher_uuids, conn);
+            let key_queries = Attachment::find_keys_by_ciphers_for_user_queries(cipher_uuids, user_uuid, conn);
             let count = key_queries.len();
             queries.extend(key_queries);
             count
@@ -969,14 +1020,24 @@ impl Cipher {
         for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
             let ph = placeholders(chunk.len());
             for sql in [
-                format!("DELETE FROM folders_ciphers WHERE cipher_uuid IN ({ph})"),
-                format!("DELETE FROM ciphers_collections WHERE cipher_uuid IN ({ph})"),
-                format!("DELETE FROM attachments WHERE cipher_uuid IN ({ph})"),
-                format!("DELETE FROM favorites WHERE cipher_uuid IN ({ph})"),
-                format!("DELETE FROM archives WHERE cipher_uuid IN ({ph})"),
-                format!("DELETE FROM ciphers WHERE uuid IN ({ph})"),
+                format!(
+                    "DELETE FROM folders_ciphers WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!(
+                    "DELETE FROM ciphers_collections WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!(
+                    "DELETE FROM attachments WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!(
+                    "DELETE FROM favorites WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!(
+                    "DELETE FROM archives WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph}))"
+                ),
+                format!("DELETE FROM ciphers WHERE user_uuid = ? AND uuid IN ({ph})"),
             ] {
-                let mut q = conn.query(sql);
+                let mut q = conn.query(sql).bind(user_uuid);
                 for uuid in chunk {
                     q = q.bind(uuid);
                 }
@@ -1009,10 +1070,11 @@ impl Cipher {
         for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
             let mut q = conn
                 .query(format!(
-                    "UPDATE ciphers SET deleted_at = NULL, updated_at = ? WHERE uuid IN ({})",
+                    "UPDATE ciphers SET deleted_at = NULL, updated_at = ? WHERE user_uuid = ? AND uuid IN ({})",
                     placeholders(chunk.len())
                 ))
-                .bind(updated_at);
+                .bind(updated_at)
+                .bind(user_uuid);
             for uuid in chunk {
                 q = q.bind(uuid);
             }
@@ -1031,15 +1093,19 @@ impl Cipher {
             return Ok(());
         }
         let mut queries = vec![User::update_revision_query(user_uuid, conn)];
-        // 3 params per row, keep under D1's 100-parameter limit
-        for chunk in cipher_uuids.chunks(30) {
-            let values = vec!["(?, ?, ?)"; chunk.len()].join(", ");
-            let mut q = conn.query(format!(
-                "INSERT INTO archives (user_uuid, cipher_uuid, archived_at) VALUES {values}
-                ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = excluded.archived_at"
-            ));
+        for chunk in cipher_uuids.chunks(MAX_IN_PARAMS) {
+            let mut q = conn
+                .query(format!(
+                    "INSERT INTO archives (user_uuid, cipher_uuid, archived_at)
+                     SELECT ?1, uuid, ?2 FROM ciphers
+                     WHERE user_uuid = ?1 AND uuid IN ({})
+                     ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = excluded.archived_at",
+                    placeholders(chunk.len())
+                ))
+                .bind(user_uuid)
+                .bind(archived_at);
             for uuid in chunk {
-                q = q.bind(user_uuid).bind(uuid).bind(archived_at);
+                q = q.bind(uuid);
             }
             queries.push(q);
         }

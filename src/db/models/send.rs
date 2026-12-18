@@ -308,6 +308,10 @@ impl Send {
             uuid: SendId,
         }
 
+        if file_length < 0 {
+            return Ok(false);
+        }
+
         let max_existing = match max_bytes {
             Some(limit) => {
                 let Some(rem) = limit.checked_sub(file_length) else {
@@ -457,10 +461,11 @@ impl Send {
         Ok(true)
     }
 
-    /// Builds chunked key updates for account key rotation (only `akey` and `revision_date` change).
-    pub fn rotate_keys_queries<'a>(sends: &mut [Self], conn: &'a DbConn) -> Vec<Query<'a>> {
+    /// Builds chunked key updates for account key rotation (only `akey` and `revision_date` change),
+    /// scoped to `user_uuid`.
+    pub fn rotate_keys_queries<'a>(sends: &mut [Self], user_uuid: &UserId, conn: &'a DbConn) -> Vec<Query<'a>> {
         let now = Utc::now().naive_utc();
-        // 3 params per send (uuid, akey, uuid in IN) + 1 shared revision_date -> 30 sends = 91 params <= 100
+        // 3 params per send (uuid, akey, uuid in IN) + 2 shared (revision_date, user_uuid) -> 30 sends = 92 params <= 100
         sends
             .chunks_mut(30)
             .map(|chunk| {
@@ -468,7 +473,7 @@ impl Send {
                 for _ in chunk.iter() {
                     sql.push_str("WHEN ? THEN ? ");
                 }
-                sql.push_str("END, revision_date = ? WHERE uuid IN (");
+                sql.push_str("END, revision_date = ? WHERE user_uuid = ? AND uuid IN (");
                 sql.push_str(&placeholders(chunk.len()));
                 sql.push(')');
 
@@ -477,7 +482,7 @@ impl Send {
                     send.revision_date = now;
                     q = q.bind(&send.uuid).bind(&send.akey);
                 }
-                q = q.bind(now);
+                q = q.bind(now).bind(user_uuid);
                 for send in chunk.iter() {
                     q = q.bind(&send.uuid);
                 }
@@ -535,8 +540,12 @@ impl Send {
         let mut queries = Vec::with_capacity(2);
         if let Some(ref user_uuid) = self.user_uuid {
             queries.push(User::update_revision_query(user_uuid, conn));
+            queries.push(
+                conn.query("DELETE FROM sends WHERE uuid = ?1 AND user_uuid = ?2").bind(&self.uuid).bind(user_uuid),
+            );
+        } else {
+            queries.push(conn.query("DELETE FROM sends WHERE uuid = ?").bind(&self.uuid));
         }
-        queries.push(conn.query("DELETE FROM sends WHERE uuid = ?").bind(&self.uuid));
         conn.batch(queries).await.map_res("Error deleting send")?;
 
         if self.atype == SendType::File as i32 {
@@ -686,6 +695,7 @@ impl Send {
         }
         #[derive(Deserialize)]
         struct FileData {
+            #[serde(alias = "Size")]
             size: NumberOrString,
         }
 
@@ -701,6 +711,7 @@ impl Send {
         for row in rows {
             if let Ok(size) =
                 serde_json::from_str::<FileData>(&row.data).map_err(Into::into).and_then(|d| d.size.into_i64())
+                && size > 0
             {
                 let Some(next) = total.checked_add(size) else {
                     return Ok(None);

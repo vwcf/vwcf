@@ -94,6 +94,10 @@ impl Attachment {
             id: AttachmentId,
         }
 
+        if self.file_size < 0 {
+            return Ok(false);
+        }
+
         let max_existing = match max_bytes {
             Some(limit) => {
                 let Some(rem) = limit.checked_sub(self.file_size) else {
@@ -175,6 +179,10 @@ impl Attachment {
             id: AttachmentId,
         }
 
+        if new_size < 0 {
+            return Ok(false);
+        }
+
         let size_changed = new_size != self.file_size;
         let max_existing = if size_changed {
             match max_bytes {
@@ -235,9 +243,13 @@ impl Attachment {
     }
 
     /// Builds chunked `UPDATE` queries for updating attachment names and keys during key rotation
-    /// or cipher updates without resurrecting concurrently deleted rows.
-    pub fn update_keys_and_names_queries<'a>(attachments: &[Self], conn: &'a DbConn) -> Vec<Query<'a>> {
-        // 5 params per row (2 in file_name CASE + 2 in akey CASE + 1 in IN) -> 18 rows = 90 params <= 100
+    /// or cipher updates without resurrecting concurrently deleted rows, scoped to `user_uuid`.
+    pub fn update_keys_and_names_queries<'a>(
+        attachments: &[Self],
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
+        // 5 params per row (2 in file_name CASE + 2 in akey CASE + 1 in IN) + 1 user_uuid -> 18 rows = 91 params <= 100
         attachments
             .chunks(18)
             .map(|chunk| {
@@ -249,7 +261,7 @@ impl Attachment {
                 for _ in chunk {
                     sql.push_str("WHEN ? THEN ? ");
                 }
-                sql.push_str("END WHERE id IN (");
+                sql.push_str("END WHERE cipher_uuid IN (SELECT uuid FROM ciphers WHERE user_uuid = ?) AND id IN (");
                 sql.push_str(&placeholders(chunk.len()));
                 sql.push(')');
 
@@ -260,6 +272,7 @@ impl Attachment {
                 for att in chunk {
                     q = q.bind(&att.id).bind(&att.akey);
                 }
+                q = q.bind(user_uuid);
                 for att in chunk {
                     q = q.bind(&att.id);
                 }
@@ -269,7 +282,7 @@ impl Attachment {
     }
 
     pub fn delete_query<'a>(&self, conn: &'a DbConn) -> Query<'a> {
-        conn.query("DELETE FROM attachments WHERE id = ?").bind(&self.id)
+        conn.query("DELETE FROM attachments WHERE id = ?1 AND cipher_uuid = ?2").bind(&self.id).bind(&self.cipher_uuid)
     }
 
     pub async fn find_by_id(id: &AttachmentId, conn: &DbConn) -> Option<Self> {
@@ -298,14 +311,36 @@ impl Attachment {
         conn.query("SELECT cipher_uuid, id FROM attachments WHERE cipher_uuid = ?").bind(cipher_uuid)
     }
 
-    pub fn find_keys_by_ciphers_queries<'a>(cipher_uuids: &[CipherId], conn: &'a DbConn) -> Vec<Query<'a>> {
+    pub fn find_keys_by_cipher_for_user_query<'a>(
+        cipher_uuid: &CipherId,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "SELECT attachments.cipher_uuid, attachments.id FROM attachments
+             INNER JOIN ciphers ON ciphers.uuid = attachments.cipher_uuid
+             WHERE attachments.cipher_uuid = ?1 AND ciphers.user_uuid = ?2",
+        )
+        .bind(cipher_uuid)
+        .bind(user_uuid)
+    }
+
+    pub fn find_keys_by_ciphers_for_user_queries<'a>(
+        cipher_uuids: &[CipherId],
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Vec<Query<'a>> {
         cipher_uuids
             .chunks(MAX_IN_PARAMS)
             .map(|chunk| {
-                let mut q = conn.query(format!(
-                    "SELECT cipher_uuid, id FROM attachments WHERE cipher_uuid IN ({})",
-                    placeholders(chunk.len())
-                ));
+                let mut q = conn
+                    .query(format!(
+                        "SELECT attachments.cipher_uuid, attachments.id FROM attachments
+                         INNER JOIN ciphers ON ciphers.uuid = attachments.cipher_uuid
+                         WHERE ciphers.user_uuid = ? AND attachments.cipher_uuid IN ({})",
+                        placeholders(chunk.len())
+                    ))
+                    .bind(user_uuid);
                 for uuid in chunk {
                     q = q.bind(uuid);
                 }

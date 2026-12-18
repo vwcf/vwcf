@@ -1020,8 +1020,9 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         validate_https_or_loopback_uri("PUSH_IDENTITY_URI", &cfg.push_identity_uri)?;
     }
 
+    // Keep `(limit * 1024)` strictly within JS `Number.MAX_SAFE_INTEGER` (2^53 - 1) for D1 binds.
     #[expect(clippy::items_after_statements, reason = "Keep this close to where it is used")]
-    const MAX_FILESIZE_KB: i64 = i64::MAX >> 10;
+    const MAX_FILESIZE_KB: i64 = (1i64 << 43) - 1;
 
     if let Some(limit) = cfg.user_attachment_limit
         && !(0i64..=MAX_FILESIZE_KB).contains(&limit)
@@ -1529,11 +1530,11 @@ mod tests {
                 ..default_items()
             },
             ConfigItems {
-                user_attachment_limit: Some((i64::MAX >> 10) + 1),
+                user_attachment_limit: Some(1i64 << 43),
                 ..default_items()
             },
             ConfigItems {
-                user_send_limit: Some((i64::MAX >> 10) + 1),
+                user_send_limit: Some(1i64 << 43),
                 ..default_items()
             },
         ] {

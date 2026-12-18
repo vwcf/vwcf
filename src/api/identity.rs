@@ -268,7 +268,7 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
         };
         (device, true)
     } else {
-        get_device(&data, conn, &user).await
+        get_device(&data, conn, &user).await?
     };
 
     let twofactor_remember = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
@@ -497,18 +497,23 @@ async fn authenticated_response(
     Ok(Json(result))
 }
 
-async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> (Device, bool) {
+async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<(Device, bool)> {
+    const MAX_DEVICE_NAME_LEN: usize = 255;
+
     // On iOS, device_type sends "iOS", on others it sends a number
     // When unknown or unable to parse, return 14, which is 'Unknown Browser'
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
     let device_id = data.device_identifier.clone().expect("No device id provided");
     let device_name = data.device_name.clone().expect("No device name provided");
+    if device_name.chars().count() > MAX_DEVICE_NAME_LEN {
+        err!("Device name is too long");
+    }
 
     // Find device or construct an unsaved one; new devices are persisted only once login completes.
     if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
-        (device, true)
+        Ok((device, true))
     } else {
-        (Device::new(device_id, user.uuid.clone(), device_name, device_type), false)
+        Ok((Device::new(device_id, user.uuid.clone(), device_name, device_type), false))
     }
 }
 

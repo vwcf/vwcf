@@ -142,11 +142,17 @@ impl Folder {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        // Upstream deletes the folder's ciphers mapping first, then the folder
+        // Upstream deletes the folder's ciphers mapping first, then the folder (guarded by user_uuid).
         conn.batch(vec![
             User::update_revision_query(&self.user_uuid, conn),
-            conn.query("DELETE FROM folders_ciphers WHERE folder_uuid = ?").bind(&self.uuid),
-            conn.query("DELETE FROM folders WHERE uuid = ?").bind(&self.uuid),
+            conn.query(
+                "DELETE FROM folders_ciphers WHERE folder_uuid = ?1 AND EXISTS (SELECT 1 FROM folders WHERE uuid = ?1 AND user_uuid = ?2)",
+            )
+            .bind(&self.uuid)
+            .bind(&self.user_uuid),
+            conn.query("DELETE FROM folders WHERE uuid = ?1 AND user_uuid = ?2")
+                .bind(&self.uuid)
+                .bind(&self.user_uuid),
         ])
         .await
         .map_res("Error deleting folder")

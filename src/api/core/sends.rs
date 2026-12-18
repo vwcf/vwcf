@@ -353,7 +353,11 @@ async fn post_send_file_v2_data(
             err!("Send not found. Unable to save the file.");
         }
         Err(e) => {
-            if let Err(del_err) = storage::delete_key(&key).await {
+            // Only remove the R2 object if the Send row no longer exists; avoid deleting a valid
+            // blob on transient D1 errors or concurrent upload races.
+            if Send::find_by_uuid(&send.uuid, &conn).await.is_none()
+                && let Err(del_err) = storage::delete_key(&key).await
+            {
                 warn!("Error deleting R2 file '{key}' after send confirmation failure: {del_err:?}");
             }
             return Err(e);

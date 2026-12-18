@@ -583,6 +583,21 @@ impl Device {
         .bind(DeviceType::Ios as i32)
     }
 
+    pub fn find_push_uuids_by_uuid_and_user_query<'a>(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "SELECT push_uuid FROM devices \
+             WHERE uuid = ?1 AND user_uuid = ?2 AND push_token IS NOT NULL AND push_uuid IS NOT NULL AND atype IN (?3, ?4)",
+        )
+        .bind(uuid)
+        .bind(user_uuid)
+        .bind(DeviceType::Android as i32)
+        .bind(DeviceType::Ios as i32)
+    }
+
     pub fn find_push_uuids_by_user_query<'a>(user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
         conn.query(
             "SELECT push_uuid FROM devices \
@@ -650,8 +665,27 @@ impl Device {
             .bind(uuid)
     }
 
+    pub fn clear_push_token_by_uuid_and_user_query<'a>(
+        uuid: &DeviceId,
+        user_uuid: &UserId,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        conn.query(
+            "UPDATE devices SET push_token = NULL, push_uuid = NULL WHERE uuid = ?1 AND user_uuid = ?2 AND push_token IS NOT NULL",
+        )
+        .bind(uuid)
+        .bind(user_uuid)
+    }
+
     pub async fn clear_push_token_by_uuid(uuid: &DeviceId, conn: &DbConn) -> EmptyResult {
         Self::clear_push_token_by_uuid_query(uuid, conn).execute().await.map_res("Error removing push token")
+    }
+
+    pub async fn clear_push_token_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        Self::clear_push_token_by_uuid_and_user_query(uuid, user_uuid, conn)
+            .execute()
+            .await
+            .map_res("Error removing push token")
     }
 
     /// Atomically rotates `refresh_token` (using SQLite's CSPRNG `randomblob`) and clears

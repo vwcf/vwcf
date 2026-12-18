@@ -128,6 +128,8 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
     let user = headers.user;
     let data: ProtectedActionVerify = data.into_inner();
 
+    crate::ratelimit::check_limit_user_password(&user.uuid).await?;
+
     // Delete the token after one validation attempt
     // This endpoint only gets called for the vault export, and doesn't need a second attempt
     validate_protected_action_otp(&data.otp, &user.uuid, true, &conn).await

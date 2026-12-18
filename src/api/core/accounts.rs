@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use axum::{
     Router,
     extract::FromRequestParts,
-    http::{StatusCode, Uri, request::Parts},
+    http::{HeaderMap, StatusCode, Uri, request::Parts},
     routing::{delete, get, post, put},
 };
 use chrono::{DateTime, TimeDelta, Utc};
@@ -518,6 +518,8 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     let data: ChangePassData = data.into_inner();
     let user = headers.user;
 
+    crate::ratelimit::check_limit_user_password(&user.uuid).await?;
+
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
     }
@@ -624,6 +626,8 @@ struct ChangeKdfData {
 #[worker::send]
 async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: ChangeKdfData = data.into_inner();
+
+    crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
 
     if !headers.user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
@@ -845,6 +849,8 @@ fn validate_keydata(
 async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt: Notify) -> EmptyResult {
     let data: KeyData = data.into_inner();
 
+    crate::ratelimit::check_limit_user_password(&headers.user.uuid).await?;
+
     if !headers.user.check_valid_password(&data.old_master_key_authentication_hash).await {
         err!("Invalid password")
     }
@@ -974,8 +980,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     let mut queries = Vec::new();
     queries.extend(Folder::update_many_queries(&mut updated_folders, &user.uuid, &conn));
-    queries.extend(DbSend::rotate_keys_queries(&mut updated_sends, &conn));
-    queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &conn));
+    queries.extend(DbSend::rotate_keys_queries(&mut updated_sends, &user.uuid, &conn));
+    queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &user.uuid, &conn));
     queries.extend(Cipher::update_many_with_user_state_queries(&mut updated_ciphers, &user.uuid, &conn));
     queries.push(Device::rotate_refresh_tokens_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
@@ -1550,6 +1556,8 @@ async fn verify_password(data: Json<SecretVerificationRequest>, headers: Headers
     let data: SecretVerificationRequest = data.into_inner();
     let mut user = headers.user;
 
+    crate::ratelimit::check_limit_user_password(&user.uuid).await?;
+
     if !user.check_valid_password(&data.master_password_hash).await {
         err!("Invalid password")
     }
@@ -1657,7 +1665,8 @@ pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiR
 }
 
 #[worker::send]
-async fn get_known_device(device: KnownDevice, conn: DbConn) -> JsonResult {
+async fn get_known_device(device: KnownDevice, ip: ClientIp, conn: DbConn) -> JsonResult {
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
     let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
         Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
     } else {
@@ -1740,7 +1749,11 @@ async fn post_device_token(device_id: DeviceId, data: Json<PushToken>, headers: 
 
 #[worker::send]
 async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: Headers, conn: DbConn) -> EmptyResult {
+    const MAX_PUSH_TOKEN_LEN: usize = 4096;
     let token = data.into_inner().push_token;
+    if token.is_empty() || token.len() > MAX_PUSH_TOKEN_LEN || token.bytes().any(|b| b.is_ascii_control()) {
+        err!("Invalid push token");
+    }
 
     let mut device = if device_id == headers.device.uuid {
         headers.device
@@ -1785,22 +1798,43 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
 }
 
 #[worker::send]
-async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
+async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: ClientIp, conn: DbConn) -> EmptyResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
 
+    // Bitwarden mobile clients may call clear-token unauthenticated on logout, but when a Bearer
+    // token is supplied we validate it and scope the clear strictly to the authenticated user.
+    let auth_user_id = if let Some(auth_hdr) = header_str(&headers, "Authorization") {
+        let Some(token) = auth_hdr.strip_prefix("Bearer ").or_else(|| auth_hdr.strip_prefix("bearer ")) else {
+            err_code!("Invalid authorization header", StatusCode::UNAUTHORIZED.as_u16());
+        };
+        let Ok(claims) = crate::auth::decode_login(token.trim()) else {
+            err_code!("Invalid token", StatusCode::UNAUTHORIZED.as_u16());
+        };
+        Some(claims.sub)
+    } else {
+        None
+    };
+
     if !CONFIG.push_enabled() {
-        return Device::clear_push_token_by_uuid(&device_id, &conn).await;
+        return match &auth_user_id {
+            Some(uid) => Device::clear_push_token_by_uuid_and_user(&device_id, uid, &conn).await,
+            None => Device::clear_push_token_by_uuid(&device_id, &conn).await,
+        };
     }
 
     // Atomically read active mobile push UUIDs and clear stored push tokens/UUIDs in one D1 batch
     // so relay outages never leave tokens in D1 and there is no race window between read and clear.
-    let results = conn
-        .batch_results(vec![
+    let queries = match &auth_user_id {
+        Some(uid) => vec![
+            Device::find_push_uuids_by_uuid_and_user_query(&device_id, uid, &conn),
+            Device::clear_push_token_by_uuid_and_user_query(&device_id, uid, &conn),
+        ],
+        None => vec![
             Device::find_push_uuids_by_uuid_query(&device_id, &conn),
             Device::clear_push_token_by_uuid_query(&device_id, &conn),
-        ])
-        .await
-        .map_res("Error clearing device push token")?;
+        ],
+    };
+    let results = conn.batch_results(queries).await.map_res("Error clearing device push token")?;
     let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
@@ -1820,8 +1854,8 @@ async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn)
 }
 
 #[worker::send]
-async fn post_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
-    put_clear_device_token(device_id, ip, conn).await
+async fn post_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: ClientIp, conn: DbConn) -> EmptyResult {
+    put_clear_device_token(device_id, headers, ip, conn).await
 }
 
 #[worker::send]

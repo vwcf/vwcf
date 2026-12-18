@@ -25,8 +25,10 @@ impl Archive {
         conn: &'a DbConn,
     ) -> Query<'a> {
         conn.query(
-            "INSERT INTO archives (user_uuid, cipher_uuid, archived_at) VALUES (?1, ?2, ?3)
-            ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = ?3",
+            "INSERT INTO archives (user_uuid, cipher_uuid, archived_at)
+             SELECT ?1, ?2, ?3
+             WHERE EXISTS (SELECT 1 FROM ciphers WHERE uuid = ?2 AND user_uuid = ?1)
+             ON CONFLICT (user_uuid, cipher_uuid) DO UPDATE SET archived_at = ?3",
         )
         .bind(user_uuid)
         .bind(cipher_uuid)
