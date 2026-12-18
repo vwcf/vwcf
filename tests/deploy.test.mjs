@@ -740,9 +740,9 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     assert.equal(verify('sha256', Buffer.from('vwcf-jwt'), createPublicKey(privKey), sig), true);
 
     // 2. Update deploy (idempotent: 0 re-migrations, 0 asset uploads, no DO migration resent, RSA_KEY preserved;
-    //    also verify ENABLE_OBSERVABILITY=true opts in)
+    //    also verify ENABLE_OBSERVABILITY with surrounding whitespace opts in)
     const prevSqlCount = db.sqlLog.length;
-    r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], { ...env, ENABLE_OBSERVABILITY: 'true' });
+    r = await runCli(['update', '--bundle', fixture.archivePath, '--yes'], { ...env, ENABLE_OBSERVABILITY: '  true  ' });
     assert.equal(r.status, 0, `${label} update failed:\n${r.stdout}\n${r.stderr}`);
     assert.equal(mock.state.workers.get('vwcf').metadata.migrations, undefined, 'Should omit DO migrations after v1');
     assert.deepEqual(mock.state.workers.get('vwcf').metadata.observability, { enabled: true }, 'ENABLE_OBSERVABILITY=true must enable observability');

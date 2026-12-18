@@ -1663,7 +1663,8 @@ cmd_deploy() {
   # 4. Upload Worker script + WASM + metadata
   info "Uploading Worker '$WORKER_NAME'..."
   _use_obs="0"
-  case "$(printf '%s' "${ENABLE_OBSERVABILITY:-}" | tr 'A-Z' 'a-z')" in
+  _obs_norm="$(printf '%s' "${ENABLE_OBSERVABILITY:-}" | tr 'A-Z' 'a-z' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  case "$_obs_norm" in
     true|1|yes) _use_obs="1" ;;
   esac
   _meta_file="$WORK_TMP/worker_metadata.json"
