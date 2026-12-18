@@ -475,19 +475,28 @@ impl User {
     }
 
     /// Updates only server-side PBKDF2 hash parameters when upgrading iterations on login,
-    /// guarded by `password_iterations < ?` so concurrent password changes are never overwritten.
-    pub async fn update_server_password_hash(&mut self, conn: &DbConn) -> EmptyResult {
+    /// guarded by `enabled = 1`, `password_iterations < ?`, and the previously read hash/salt so
+    /// concurrent password changes are never overwritten.
+    pub async fn update_server_password_hash(
+        &mut self,
+        expected_password_hash: &[u8],
+        expected_salt: &[u8],
+        conn: &DbConn,
+    ) -> EmptyResult {
         self.updated_at = Utc::now().naive_utc();
         conn.query(
             "UPDATE users
              SET password_hash = ?1, salt = ?2, password_iterations = ?3, updated_at = ?4
-             WHERE uuid = ?5 AND password_iterations < ?3",
+             WHERE uuid = ?5 AND enabled = 1 AND password_iterations < ?3
+               AND password_hash = ?6 AND salt = ?7",
         )
         .bind(&self.password_hash)
         .bind(&self.salt)
         .bind(self.password_iterations)
         .bind(self.updated_at)
         .bind(&self.uuid)
+        .bind(expected_password_hash)
+        .bind(expected_salt)
         .execute()
         .await
         .map_res("Error upgrading password hash iterations")
@@ -521,17 +530,30 @@ impl User {
         .bind(&self.uuid)
     }
 
-    /// Targeted update for account key rotation (`post_rotatekey`), preserving unrelated columns
-    /// and refusing to modify disabled or deleted accounts.
-    pub fn update_rotated_keys_query<'a>(&mut self, conn: &'a DbConn) -> Query<'a> {
+    /// Targeted update for account key rotation (`post_rotatekey`), preserving unrelated columns.
+    /// Enforces `enabled = 1`, `security_stamp = expected_security_stamp`, and
+    /// `password_hash = expected_password_hash` via a `NOT NULL` constraint check on
+    /// `security_stamp` so a concurrent disable or password change aborts and rolls back the
+    /// entire D1 batch (including all cipher, folder, send, and attachment key rewrites).
+    pub fn update_rotated_keys_query<'a>(
+        &mut self,
+        expected_security_stamp: &str,
+        expected_password_hash: &[u8],
+        conn: &'a DbConn,
+    ) -> Query<'a> {
         self.updated_at = Utc::now().naive_utc();
         conn.query(
             "UPDATE users
              SET private_key = ?1, key_id = ?2, password_hint = ?3,
                  password_hash = ?4, salt = ?5, password_iterations = ?6,
-                 akey = ?7, security_stamp = ?8, stamp_exception = NULL,
+                 akey = ?7,
+                 security_stamp = CASE
+                     WHEN enabled = 1 AND security_stamp = ?11 AND password_hash = ?12 THEN ?8
+                     ELSE NULL
+                 END,
+                 stamp_exception = NULL,
                  updated_at = ?9
-             WHERE uuid = ?10 AND enabled = 1
+             WHERE uuid = ?10
              RETURNING uuid",
         )
         .bind(&self.private_key)
@@ -544,6 +566,8 @@ impl User {
         .bind(&self.security_stamp)
         .bind(self.updated_at)
         .bind(&self.uuid)
+        .bind(expected_security_stamp)
+        .bind(expected_password_hash)
     }
 
     /// Inserts a brand-new user row without overwriting an existing account on `email` conflict,
@@ -831,18 +855,33 @@ impl User {
         Ok(first_row::<IdRow>(result).map_res(err_msg)?.is_some())
     }
 
-    /// Marks the user's email address verified without overwriting unrelated columns.
-    pub async fn mark_email_verified(uuid: &UserId, now: NaiveDateTime, conn: &DbConn) -> EmptyResult {
-        conn.query(
-            "UPDATE users
-             SET verified_at = ?1, last_verifying_at = NULL, login_verify_count = 0, updated_at = ?1
-             WHERE uuid = ?2",
-        )
-        .bind(now)
-        .bind(uuid)
-        .execute()
-        .await
-        .map_res("Error saving email verification")
+    /// Marks the user's email address verified only if the user is enabled and their current email
+    /// still matches `expected_email` (case-insensitively), returning whether a row was updated.
+    pub async fn mark_email_verified(
+        uuid: &UserId,
+        expected_email: &str,
+        now: NaiveDateTime,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET verified_at = ?1, last_verifying_at = NULL, login_verify_count = 0, updated_at = ?1
+                 WHERE uuid = ?2 AND LOWER(email) = LOWER(?3) AND enabled = 1
+                 RETURNING uuid",
+            )
+            .bind(now)
+            .bind(uuid)
+            .bind(expected_email)
+            .first()
+            .await
+            .map_res("Error saving email verification")?;
+        Ok(updated.is_some())
     }
 
     /// Atomically claims a login-verification resend slot only if the user is still unverified,
@@ -881,19 +920,37 @@ impl User {
     }
 
     /// Stores a pending email-change request without overwriting unrelated columns.
-    pub async fn set_email_change_pending(uuid: &UserId, new_email: &str, token: &str, conn: &DbConn) -> EmptyResult {
-        conn.query(
-            "UPDATE users
-             SET email_new = ?1, email_new_token = ?2, updated_at = ?3
-             WHERE uuid = ?4",
-        )
-        .bind(new_email)
-        .bind(token)
-        .bind(Utc::now().naive_utc())
-        .bind(uuid)
-        .execute()
-        .await
-        .map_res("Error saving email change request")
+    /// Atomically claims a pending email-change token slot only while `email_new_token` still
+    /// matches `expected_token` (so concurrent resend requests cannot both pass cooldown and
+    /// overwrite each other's emailed token).
+    pub async fn claim_email_change_pending(
+        uuid: &UserId,
+        expected_token: Option<&str>,
+        new_email: &str,
+        token: &str,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: UserId,
+        }
+        let updated: Option<IdRow> = conn
+            .query(
+                "UPDATE users
+                 SET email_new = ?1, email_new_token = ?2, updated_at = ?3
+                 WHERE uuid = ?4 AND enabled = 1 AND email_new_token IS ?5
+                 RETURNING uuid",
+            )
+            .bind(new_email)
+            .bind(token)
+            .bind(Utc::now().naive_utc())
+            .bind(uuid)
+            .bind(expected_token)
+            .first()
+            .await
+            .map_res("Error saving email change request")?;
+        Ok(updated.is_some())
     }
 
     /// Atomically updates `email_new_token` only while `email_new` and `email_new_token` match.
@@ -1150,16 +1207,17 @@ mod tests {
     #[test]
     fn password_and_recovery_guards_reject_malformed_rows() {
         let mut user = User::new_for_test("alice@example.com");
+        let probe = crypto::get_random_string_alphanum(16);
         user.password_hash = Vec::new();
         user.password_iterations = 100_000;
-        assert!(!pollster::block_on(user.check_valid_password("anything")));
+        assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.password_hash = vec![1, 2, 3];
         user.password_iterations = 0;
-        assert!(!pollster::block_on(user.check_valid_password("anything")));
+        assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.password_iterations = -5;
-        assert!(!pollster::block_on(user.check_valid_password("anything")));
+        assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.totp_recover = Some(String::new());
         assert!(!user.check_valid_recovery_code(""));

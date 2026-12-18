@@ -964,6 +964,8 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 
     // Update user data and rotate device refresh tokens in the same atomic batch.
     let mut user = headers.user;
+    let old_security_stamp = user.security_stamp.clone();
+    let old_password_hash = user.password_hash.clone();
     user.private_key = Some(data.account_keys.user_key_encrypted_account_private_key);
     // The old id names a key that no longer exists, so it is replaced even when the new key has none.
     user.key_id = data.new_user_key_id;
@@ -986,7 +988,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
     queries.push(Device::rotate_refresh_tokens_query(&user.uuid, &conn));
     queries.push(AuthRequest::delete_all_by_user_query(&user.uuid, &conn));
     let user_idx = queries.len();
-    queries.push(user.update_rotated_keys_query(&conn));
+    queries.push(user.update_rotated_keys_query(&old_security_stamp, &old_password_hash, &conn));
 
     let results = conn.batch_results(queries).await.map_res("Error rotating account encryption key")?;
     if !User::was_updated(&results[user_idx])? {
@@ -1195,11 +1197,22 @@ async fn post_email_token(data: Json<EmailTokenData>, headers: Headers, conn: Db
     let token = crypto::generate_email_token(6);
     let stored_token = EmailChangeTokenData::new(token.clone()).to_json();
 
-    if CONFIG.mail_enabled() {
-        mail::send_change_email(&new_email, &token).await?;
+    // Atomically claim the new token slot before sending mail so concurrent requests cannot both
+    // pass cooldown and email conflicting codes.
+    if !User::claim_email_change_pending(&user.uuid, user.email_new_token.as_deref(), &new_email, &stored_token, &conn)
+        .await?
+    {
+        err!("Please wait before requesting another email change token");
     }
 
-    User::set_email_change_pending(&user.uuid, &new_email, &stored_token, &conn).await
+    if CONFIG.mail_enabled()
+        && let Err(e) = mail::send_change_email(&new_email, &token).await
+    {
+        drop(User::clear_email_change_if_matches(&user.uuid, &new_email, &stored_token, &conn).await);
+        return Err(e);
+    }
+
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1373,7 +1386,10 @@ async fn post_verify_email_token(data: Json<VerifyEmailTokenData>, ip: ClientIp,
     if !claims.email.eq_ignore_ascii_case(&user.email) {
         err!("Invalid claim");
     }
-    User::mark_email_verified(&user.uuid, Utc::now().naive_utc(), &conn).await
+    if !User::mark_email_verified(&user.uuid, &claims.email, Utc::now().naive_utc(), &conn).await? {
+        err!("Invalid claim");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1654,10 +1670,12 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
 // Change the KDF Iterations if necessary
 pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiResult<()> {
     if user.password_iterations < CONFIG.password_iterations() {
+        let old_password_hash = user.password_hash.clone();
+        let old_salt = user.salt.clone();
         user.password_iterations = CONFIG.password_iterations();
         user.apply_password_change(pwd_hash, None, false, None).await?;
 
-        if let Err(e) = user.update_server_password_hash(conn).await {
+        if let Err(e) = user.update_server_password_hash(&old_password_hash, &old_salt, conn).await {
             error!("Error updating user: {e:#?}");
         }
     }
@@ -1667,7 +1685,9 @@ pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiR
 #[worker::send]
 async fn get_known_device(device: KnownDevice, ip: ClientIp, conn: DbConn) -> JsonResult {
     crate::ratelimit::check_limit_unauthenticated(&ip.ip).await?;
-    let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
+    let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await
+        && user.enabled
+    {
         Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
     } else {
         false

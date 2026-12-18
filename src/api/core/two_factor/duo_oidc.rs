@@ -513,6 +513,8 @@ mod tests {
         assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", "wrong-nonce").is_err());
         assert!(client.validate_id_token(&jwt, token_url, "bob@example.com", "nonce-hash").is_err());
 
+        let test_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+
         let denied_jwt = client
             .encode_duo_jwt(&TestIdToken {
                 iss: token_url,
@@ -520,14 +522,14 @@ mod tests {
                 exp: now + 300,
                 nbf: None,
                 preferred_username: "alice@example.com",
-                nonce: "nonce-hash",
+                nonce: &test_nonce,
                 auth_result: DuoAuthResult {
                     status: "deny".to_owned(),
                     result: "DENY".to_owned(),
                 },
             })
             .unwrap();
-        assert!(client.validate_id_token(&denied_jwt, token_url, "alice@example.com", "nonce-hash").is_err());
+        assert!(client.validate_id_token(&denied_jwt, token_url, "alice@example.com", &test_nonce).is_err());
 
         let future_nbf_jwt = client
             .encode_duo_jwt(&TestIdToken {
@@ -536,13 +538,13 @@ mod tests {
                 exp: now + 600,
                 nbf: Some(now + 300),
                 preferred_username: "alice@example.com",
-                nonce: "nonce-hash",
+                nonce: &test_nonce,
                 auth_result: DuoAuthResult {
                     status: "allow".to_owned(),
                     result: "ALLOW".to_owned(),
                 },
             })
             .unwrap();
-        assert!(client.validate_id_token(&future_nbf_jwt, token_url, "alice@example.com", "nonce-hash").is_err());
+        assert!(client.validate_id_token(&future_nbf_jwt, token_url, "alice@example.com", &test_nonce).is_err());
     }
 }

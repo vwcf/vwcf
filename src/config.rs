@@ -83,6 +83,24 @@ pub fn email_expiration_time_for_scheduled() -> Option<i64> {
     }
 }
 
+/// Computes the stale purge TTL (in seconds) for `twofactor_incomplete` rows, ensuring it is never
+/// shorter than the configured incomplete-2FA notification delay or email 2FA expiration window.
+pub fn incomplete_2fa_purge_ttl_secs_for_scheduled() -> Option<i64> {
+    let email_ttl = email_expiration_time_for_scheduled()?;
+    let incomplete_mins = if let Some(items) = CONFIG.items.get() {
+        i64::from(items.incomplete_2fa_time_limit)
+    } else {
+        match get_env::<u32>(crate::env(), "incomplete_2fa_time_limit") {
+            Ok(Some(v)) => i64::from(v),
+            Ok(None) => 3,
+            Err(_) => return None,
+        }
+    };
+    let active_window = incomplete_mins.saturating_mul(60).max(email_ttl);
+    // Keep at least 24 hours, or active_window + 1 hour buffer when configured windows exceed 23h.
+    Some(active_window.saturating_add(3600).max(24 * 3600))
+}
+
 fn finalize_and_store_config(mut items: ConfigItems) -> Result<(), Error> {
     items.domain.truncate(items.domain.trim_end_matches('/').len());
     items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();

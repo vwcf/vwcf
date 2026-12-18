@@ -227,6 +227,27 @@ impl TwoFactor {
         .bind(expected_data)
     }
 
+    /// Atomically inserts a new `(user_uuid, atype)` row only if none exists yet.
+    pub async fn insert_if_missing(&self, conn: &DbConn) -> ApiResult<bool> {
+        let inserted: Option<TwoFactorIdRow> = conn
+            .query(
+                "INSERT INTO twofactor (uuid, user_uuid, atype, enabled, data, last_used)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT (user_uuid, atype) DO NOTHING
+                RETURNING uuid",
+            )
+            .bind(&self.uuid)
+            .bind(&self.user_uuid)
+            .bind(self.atype)
+            .bind(self.enabled)
+            .bind(&self.data)
+            .bind(self.last_used)
+            .first()
+            .await
+            .map_res("Error saving twofactor")?;
+        Ok(inserted.is_some())
+    }
+
     /// Atomically updates `data` only if it still matches `expected_data`.
     pub fn compare_and_swap_data_query<'a>(&self, expected_data: &str, new_data: &str, conn: &'a DbConn) -> Query<'a> {
         conn.query(

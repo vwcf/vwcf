@@ -287,6 +287,7 @@ impl Device {
     /// changes (or resurrecting a deleted device).
     pub fn touch_with_remember_query<'a>(
         &mut self,
+        expected_security_stamp: &str,
         remember: Option<&RememberTokenGuard>,
         auth_req: Option<AuthRequestGuard<'_>>,
         conn: &'a DbConn,
@@ -304,7 +305,10 @@ impl Device {
                       WHERE uuid = ? AND user_uuid = ? AND atype = ? AND enabled = ? AND data = ?)",
                 );
             }
-            sql.push_str(" THEN ? ELSE twofactor_remember END WHERE uuid = ? AND user_uuid = ?");
+            sql.push_str(
+                " THEN ? ELSE twofactor_remember END WHERE uuid = ? AND user_uuid = ? \
+                 AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND enabled = 1 AND security_stamp = ?)",
+            );
             if auth_req.is_some() {
                 sql.push_str(
                     " AND EXISTS (SELECT 1 FROM auth_requests \
@@ -329,7 +333,12 @@ impl Device {
                     .bind(factor.enabled)
                     .bind(&factor.data);
             }
-            q = q.bind(&guard.new_token).bind(&self.uuid).bind(&self.user_uuid);
+            q = q
+                .bind(&guard.new_token)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+                .bind(&self.user_uuid)
+                .bind(expected_security_stamp);
             if let Some(auth_req) = auth_req {
                 q = q
                     .bind(auth_req.auth_request_id)
@@ -339,7 +348,10 @@ impl Device {
             }
             q
         } else {
-            let mut sql = String::from("UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ?");
+            let mut sql = String::from(
+                "UPDATE devices SET updated_at = ? WHERE uuid = ? AND user_uuid = ? \
+                 AND EXISTS (SELECT 1 FROM users WHERE uuid = ? AND enabled = 1 AND security_stamp = ?)",
+            );
             if auth_req.is_some() {
                 sql.push_str(
                     " AND EXISTS (SELECT 1 FROM auth_requests \
@@ -350,7 +362,13 @@ impl Device {
             }
             sql.push_str(" RETURNING twofactor_remember");
 
-            let mut q = conn.query(sql).bind(self.updated_at).bind(&self.uuid).bind(&self.user_uuid);
+            let mut q = conn
+                .query(sql)
+                .bind(self.updated_at)
+                .bind(&self.uuid)
+                .bind(&self.user_uuid)
+                .bind(&self.user_uuid)
+                .bind(expected_security_stamp);
             if let Some(auth_req) = auth_req {
                 q = q
                     .bind(auth_req.auth_request_id)
@@ -400,14 +418,16 @@ impl Device {
         })
     }
 
-    /// Updates `updated_at` and conditionally persists `remember`.
+    /// Updates `updated_at` and conditionally persists `remember`, only while the user remains
+    /// enabled with `expected_security_stamp`.
     pub async fn touch_with_remember(
         &mut self,
+        expected_security_stamp: &str,
         remember: Option<&RememberTokenGuard>,
         conn: &DbConn,
     ) -> ApiResult<DeviceTouchResult> {
         let row: Option<RememberRow> = self
-            .touch_with_remember_query(remember, None, conn)
+            .touch_with_remember_query(expected_security_stamp, remember, None, conn)
             .first()
             .await
             .map_res("Error updating device timestamp")?;

@@ -289,6 +289,14 @@ impl Attachment {
         conn.query("SELECT * FROM attachments WHERE id = ?").bind(id.to_lowercase()).first().await.ok().flatten()
     }
 
+    pub async fn find_by_id_checked(id: &AttachmentId, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.query("SELECT * FROM attachments WHERE id = ?")
+            .bind(id.to_lowercase())
+            .first()
+            .await
+            .map_res("Error loading attachment")
+    }
+
     pub fn find_by_cipher_query<'a>(cipher_uuid: &CipherId, conn: &'a DbConn) -> Query<'a> {
         conn.query("SELECT * FROM attachments WHERE cipher_uuid = ?").bind(cipher_uuid)
     }

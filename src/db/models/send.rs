@@ -651,6 +651,21 @@ impl Send {
         conn.query("SELECT * FROM sends WHERE uuid = ?").bind(uuid).first().await.ok().flatten()
     }
 
+    pub async fn exists_checked(uuid: &SendId, conn: &DbConn) -> ApiResult<bool> {
+        #[derive(Deserialize)]
+        struct IdRow {
+            #[allow(dead_code, reason = "Only row presence is checked")]
+            uuid: SendId,
+        }
+        let row: Option<IdRow> = conn
+            .query("SELECT uuid FROM sends WHERE uuid = ?")
+            .bind(uuid)
+            .first()
+            .await
+            .map_res("Error checking send existence")?;
+        Ok(row.is_some())
+    }
+
     pub async fn find_by_uuid_and_user(uuid: &SendId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
         conn.query("SELECT * FROM sends WHERE uuid = ? AND user_uuid = ?")
             .bind(uuid)

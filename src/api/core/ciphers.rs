@@ -552,6 +552,7 @@ pub async fn update_cipher_from_data(
         let mut queries = Vec::with_capacity(6 + updated_attachments.len());
         queries.push(User::update_revision_query(&headers.user.uuid, conn));
         queries.extend(Attachment::update_keys_and_names_queries(&updated_attachments, &headers.user.uuid, conn));
+        let cipher_idx = queries.len();
         queries.extend(cipher.save_with_user_state_queries(
             is_new,
             &headers.user.uuid,
@@ -560,7 +561,10 @@ pub async fn update_cipher_from_data(
             state.archive,
             conn,
         ));
-        conn.batch(queries).await.map_res("Error saving cipher")?;
+        let results = conn.batch_results(queries).await.map_res("Error saving cipher")?;
+        if !is_new && !Cipher::was_updated(&results[cipher_idx])? {
+            err!("Cipher doesn't exist")
+        }
     }
 
     if ut != UpdateType::None {
@@ -1167,16 +1171,16 @@ async fn save_attachment_data(
                 }
             }
             Ok(false) => {
-                // Only remove the R2 object if the attachment row was deleted or never confirmed
-                // to this size, so a losing concurrent >5 MiB upload never deletes a committed blob.
-                match Attachment::find_by_id(&att.id, conn).await {
-                    None => {
+                // Only remove the R2 object when the attachment row is confirmed absent or never
+                // confirmed to this size; never delete on a transient D1 error.
+                match Attachment::find_by_id_checked(&att.id, conn).await {
+                    Ok(None) => {
                         storage::delete_key(&key).await.ok();
                     }
-                    Some(current) if size_changed && max_bytes.is_some() && current.file_size != size => {
+                    Ok(Some(current)) if size_changed && max_bytes.is_some() && current.file_size != size => {
                         storage::delete_key(&key).await.ok();
                     }
-                    Some(_) => {}
+                    Ok(Some(_)) | Err(_) => {}
                 }
                 if size_changed && max_bytes.is_some() {
                     err!("Attachment storage limit exceeded with this file");
@@ -1184,7 +1188,7 @@ async fn save_attachment_data(
                 err!("Attachment doesn't exist");
             }
             Err(e) => {
-                if Attachment::find_by_id(&att.id, conn).await.is_none() {
+                if matches!(Attachment::find_by_id_checked(&att.id, conn).await, Ok(None)) {
                     storage::delete_key(&key).await.ok();
                 }
                 return Err(e);

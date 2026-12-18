@@ -1197,13 +1197,13 @@ cf_api() {
   case "$_url" in
     https://*)
       if [ -n "$_body_file" ]; then
-        _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+        _code="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
           -K "$_auth_cfg" \
           -H "Content-Type: application/json" \
           --data-binary "@$_body_file" \
           "$_url" || printf '000')"
       else
-        _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+        _code="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
           -K "$_auth_cfg" \
           "$_url" || printf '000')"
       fi
@@ -1256,7 +1256,7 @@ cf_api_curl_cfg() {
 
   case "$_url" in
     https://*)
-      _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
+      _code="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sS -o "$_resp_file" -w '%{http_code}' -X "$_method" \
         -K "$_auth_cfg" \
         -K "$_cfg" \
         "$_url" || printf '000')"
@@ -1328,7 +1328,7 @@ ensure_auth() {
   _vurl="$CF_API_BASE/user/tokens/verify"
   validate_download_url "$_vurl"
   case "$_vurl" in
-    https://*) _vcode="$(curl -g --proto =https --tlsv1.2 -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$_vurl" 2>/dev/null)" || _vcode="000" ;;
+    https://*) _vcode="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$_vurl" 2>/dev/null)" || _vcode="000" ;;
     *)         _vcode="$(curl -g -sS -o "$_vresp" -w '%{http_code}' -X GET -K "$_vauth" "$_vurl" 2>/dev/null)" || _vcode="000" ;;
   esac
   [ -n "$_vcode" ] || _vcode="000"
@@ -1510,15 +1510,32 @@ get_account_subdomain() {
   fi
 }
 
+fetch_worker_domains() {
+  _out_file="$1"
+  : > "$_out_file"
+  _raw_file="$WORK_TMP/domains_raw.json"
+  _rc=0
+  ( trap - EXIT; cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 > "$_raw_file" ) || _rc=$?
+  if [ "$_rc" -eq 0 ]; then
+    json_op parse_domains < "$_raw_file" > "$_out_file" || return 1
+    return 0
+  elif [ "$_rc" -eq 2 ]; then
+    return 0
+  fi
+  return 1
+}
+
 set_worker_subdomain_enabled() {
   _want="$1"
   _force_set="${2:-0}"
+  _sub_known=0
   _sub_enabled="0"
   if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
     _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
+    _sub_known=1
   fi
   if [ "$_want" = "true" ]; then
-    if [ "$_force_set" -eq 1 ] || [ "$_sub_enabled" != "1" ]; then
+    if [ "$_force_set" -eq 1 ] || [ "$_sub_known" -eq 0 ] || [ "$_sub_enabled" != "1" ]; then
       _sub_body="$WORK_TMP/subdomain.json"
       printf '{"enabled":true}' > "$_sub_body"
       if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
@@ -1527,7 +1544,7 @@ set_worker_subdomain_enabled() {
       fi
     fi
   else
-    if [ "$_force_set" -eq 1 ] || [ "$_sub_enabled" = "1" ]; then
+    if [ "$_force_set" -eq 1 ] || [ "$_sub_known" -eq 0 ] || [ "$_sub_enabled" = "1" ]; then
       _sub_body="$WORK_TMP/subdomain.json"
       printf '{"enabled":false}' > "$_sub_body"
       if ! cf_api POST "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "$_sub_body" 0 >/dev/null 2>"$WORK_TMP/sub.err"; then
@@ -1568,7 +1585,7 @@ resolve_release_bundle() {
   info "Checking GitHub release ($_rel_url)..." >&2
   _rel_json="$_dest_dir/release.json"
   case "$_rel_url" in
-    https://*) _code="$(curl -g --proto =https --tlsv1.2 -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")" ;;
+    https://*) _code="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")" ;;
     *)         _code="$(curl -g -sSL -H "User-Agent: vwcf-cli/1.0" -o "$_rel_json" -w '%{http_code}' "$_rel_url")" ;;
   esac
   if [ "$_code" -lt 200 ] || [ "$_code" -ge 300 ]; then
@@ -1589,7 +1606,7 @@ resolve_release_bundle() {
   _arc_path="$_dest_dir/$_arc_name"
   info "Downloading $_arc_name ($_tag_name)..." >&2
   case "$_arc_url" in
-    https://*) curl -g --proto =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path" ;;
+    https://*) curl -g --proto =https --proto-redir =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path" ;;
     *)         curl -g -fsSL -H "User-Agent: vwcf-cli/1.0" "$_arc_url" -o "$_arc_path" ;;
   esac
 
@@ -1598,7 +1615,7 @@ resolve_release_bundle() {
   validate_download_url "$_sha_url"
   _sha_path="$_dest_dir/$_sha_name"
   case "$_sha_url" in
-    https://*) curl -g --proto =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path" ;;
+    https://*) curl -g --proto =https --proto-redir =https --tlsv1.2 -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path" ;;
     *)         curl -g -fsSL -H "User-Agent: vwcf-cli/1.0" "$_sha_url" -o "$_sha_path" ;;
   esac
   _expected="$(awk '{print tolower($1); exit}' "$_sha_path")"
@@ -1717,7 +1734,7 @@ upload_static_assets() {
           : > "$_resp_f"
           case "$_up_url" in
             https://*)
-              _code="$(curl -g --proto =https --tlsv1.2 -sS -o "$_resp_f" -w '%{http_code}' -X POST \
+              _code="$(curl -g --proto =https --proto-redir =https --tlsv1.2 -sS -o "$_resp_f" -w '%{http_code}' -X POST \
                 -K "$_asset_auth_cfg" \
                 -H "Content-Type: $_ctype" \
                 --data-binary "@$_abs" \
@@ -1963,12 +1980,20 @@ cmd_deploy() {
 
   # 6. Enable workers.dev subdomain when no non-workers.dev custom domain exists; disable it otherwise
   _subdomain="$(get_account_subdomain || true)"
-  _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
+  _domains_file="$WORK_TMP/deploy_domains.tsv"
+  _domains=""
+  _domains_known=0
+  if fetch_worker_domains "$_domains_file"; then
+    _domains="$(cat "$_domains_file")"
+    _domains_known=1
+  else
+    warn "Could not list custom domains for '$WORKER_NAME'; leaving workers.dev subdomain state unchanged."
+  fi
   _has_non_wdev=0
-  if has_non_workers_dev_domain "$_domains"; then
+  if [ "$_domains_known" -eq 1 ] && has_non_workers_dev_domain "$_domains"; then
     _has_non_wdev=1
   fi
-  if [ -n "$_subdomain" ]; then
+  if [ -n "$_subdomain" ] && [ "$_domains_known" -eq 1 ]; then
     if [ "$_has_non_wdev" -eq 1 ]; then
       set_worker_subdomain_enabled "false" 0 || true
     else
@@ -1998,7 +2023,7 @@ cmd_deploy() {
       [ -n "$_dhost" ] && printf '  Vault URL: https://%s\n' "$_dhost"
     done
   fi
-  if [ -n "$_subdomain" ] && [ "$_has_non_wdev" -eq 0 ]; then
+  if [ -n "$_subdomain" ] && [ "$_domains_known" -eq 1 ] && [ "$_has_non_wdev" -eq 0 ]; then
     printf '  workers.dev URL: https://%s.%s.workers.dev\n' "$WORKER_NAME" "$_subdomain"
   fi
   if [ "$_is_first" -eq 1 ]; then
@@ -2026,6 +2051,12 @@ cmd_status() {
 
   _secrets="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" "" 1 | json_op parse_secrets | sort || true)"
   _subdomain="$(get_account_subdomain || true)"
+  _sub_enabled="1"
+  if [ -n "$_subdomain" ]; then
+    if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
+      _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
+    fi
+  fi
   _domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
   _crons="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/schedules" "" 1 | json_op parse_schedules || true)"
 
@@ -2034,7 +2065,13 @@ cmd_status() {
     _dlist="$(printf '%s\n' "$_domains" | awk -F'\t' 'NF>=2{printf "%shttps://%s", (c++?", ":""), $2}')"
     printf '  Custom domains: %s\n' "$_dlist"
   fi
-  [ -n "$_subdomain" ] && printf '  workers.dev:    https://%s.%s.workers.dev\n' "$WORKER_NAME" "$_subdomain"
+  if [ -n "$_subdomain" ]; then
+    if [ "$_sub_enabled" = "1" ]; then
+      printf '  workers.dev:    https://%s.%s.workers.dev\n' "$WORKER_NAME" "$_subdomain"
+    else
+      printf '  workers.dev:    disabled\n'
+    fi
+  fi
   printf '  D1 database:    %s\n' "${_db_id:-(none)}"
   if [ -n "$_r2" ]; then printf '  R2 storage:     enabled (%s)\n' "$_r2"; else printf '  R2 storage:     disabled\n'; fi
   if [ "$_email" -eq 1 ]; then printf '  Email binding:  enabled (EMAIL)\n'; else printf '  Email binding:  disabled\n'; fi
@@ -2534,15 +2571,21 @@ remove_custom_domain() {
     fi
   fi
 
-  # Re-enable workers.dev subdomain when no non-workers.dev custom domains remain
-  _rem_domains="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/domains?service=$(url_encode "$WORKER_NAME")" "" 1 | json_op parse_domains || true)"
-  if ! has_non_workers_dev_domain "$_rem_domains"; then
-    _subdomain="$(get_account_subdomain || true)"
-    if [ -n "$_subdomain" ]; then
-      if set_worker_subdomain_enabled "true" 0; then
-        ok "Re-enabled workers.dev subdomain (https://$WORKER_NAME.$_subdomain.workers.dev)"
+  # Re-enable workers.dev subdomain only when the remaining domains lookup succeeds and no
+  # non-workers.dev custom domains remain.
+  _rem_file="$WORK_TMP/rem_domains.tsv"
+  if fetch_worker_domains "$_rem_file"; then
+    _rem_domains="$(cat "$_rem_file")"
+    if ! has_non_workers_dev_domain "$_rem_domains"; then
+      _subdomain="$(get_account_subdomain || true)"
+      if [ -n "$_subdomain" ]; then
+        if set_worker_subdomain_enabled "true" 0; then
+          ok "Re-enabled workers.dev subdomain (https://$WORKER_NAME.$_subdomain.workers.dev)"
+        fi
       fi
     fi
+  else
+    warn "Could not verify remaining custom domains for '$WORKER_NAME'; leaving workers.dev subdomain state unchanged."
   fi
 }
 
@@ -2671,7 +2714,7 @@ cmd_backup() {
   (
     umask 077
     case "$_signed_url" in
-      https://*) curl -g --proto =https --tlsv1.2 -fsSL "$_signed_url" -o "$_out_path" ;;
+      https://*) curl -g --proto =https --proto-redir =https --tlsv1.2 -fsSL "$_signed_url" -o "$_out_path" ;;
       *)         curl -g -fsSL "$_signed_url" -o "$_out_path" ;;
     esac
   )

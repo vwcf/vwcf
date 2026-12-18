@@ -93,10 +93,11 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
 
         let Some(user) = User::find_by_mail(email, &conn).await else {
             if let Some(master_password_hash) = master_password_hash {
+                let dummy_salt = crypto::get_random_bytes::<32>();
                 drop(
                     crypto::hash_password(
                         master_password_hash.as_bytes(),
-                        b"vwcf-dummy-email2fa-salt-0123456",
+                        &dummy_salt,
                         CONFIG.password_iterations().cast_unsigned(),
                     )
                     .await,
@@ -283,9 +284,10 @@ async fn send_email(data: Json<SendEmailData>, headers: Headers, conn: DbConn) -
 
     crate::ratelimit::check_limit_login_2fa(&user.uuid).await?;
 
-    if let Some(existing_challenge) =
-        TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::EmailVerificationChallenge, &conn).await?
-        && let Ok(existing_data) = EmailTokenData::from_json(&existing_challenge.data)
+    let existing_challenge =
+        TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::EmailVerificationChallenge, &conn).await?;
+    if let Some(ref challenge) = existing_challenge
+        && let Ok(existing_data) = EmailTokenData::from_json(&challenge.data)
         && existing_data.last_token.is_some()
         && Utc::now().timestamp() - existing_data.token_sent < EMAIL_RESEND_COOLDOWN_SECS
     {
@@ -299,12 +301,22 @@ async fn send_email(data: Json<SendEmailData>, headers: Headers, conn: DbConn) -
 
     let generated_token = crypto::generate_email_token(CONFIG.email_token_size());
     let twofactor_data = EmailTokenData::new(target_email, Some(generated_token));
+    let new_data_json = twofactor_data.to_json();
+    let now = Utc::now().timestamp();
 
-    // Uses EmailVerificationChallenge as type to show that it's not verified yet.
-    let mut twofactor =
-        TwoFactor::new(user.uuid.clone(), TwoFactorType::EmailVerificationChallenge, twofactor_data.to_json());
-    twofactor.last_used = Utc::now().timestamp();
-    twofactor.save(&conn).await?;
+    // Atomically persist/CAS the challenge before sending mail so concurrent resends cannot both
+    // pass cooldown and email conflicting codes.
+    let claimed = if let Some(ref challenge) = existing_challenge {
+        challenge.compare_and_swap_data_and_last_used(&challenge.data, &new_data_json, now, &conn).await?
+    } else {
+        let mut twofactor =
+            TwoFactor::new(user.uuid.clone(), TwoFactorType::EmailVerificationChallenge, new_data_json.clone());
+        twofactor.last_used = now;
+        twofactor.insert_if_missing(&conn).await?
+    };
+    if !claimed {
+        err!("Please wait before requesting another verification email");
+    }
 
     mail::send_token(&twofactor_data.email, &twofactor_data.last_token.map_res("Token is empty")?).await?;
 

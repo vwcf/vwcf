@@ -47,7 +47,9 @@ $script:GitHubApiBase = if ($env:VWCF_GITHUB_API_BASE) { $env:VWCF_GITHUB_API_BA
 $script:NoColor = -not [string]::IsNullOrEmpty($env:NO_COLOR)
 
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-$script:Http = New-Object System.Net.Http.HttpClient
+$script:HttpHandler = New-Object System.Net.Http.HttpClientHandler
+$script:HttpHandler.AllowAutoRedirect = $false
+$script:Http = New-Object System.Net.Http.HttpClient($script:HttpHandler)
 $script:Http.Timeout = [TimeSpan]::FromMinutes(5)
 $script:Http.DefaultRequestHeaders.UserAgent.ParseAdd('vwcf-cli/1.0')
 
@@ -349,6 +351,55 @@ function Add-MultipartPart {
     $Form.Add($Part)
 }
 
+function Send-SafeHttpRequest {
+    param(
+        [string]$Method,
+        [string]$Url,
+        [string]$BearerToken = $null,
+        [System.Net.Http.HttpContent]$Content = $null
+    )
+    $currentUrl = $Url
+    $currentMethod = $Method
+    $currentToken = $BearerToken
+    $currentContent = $Content
+    for ($hop = 0; $hop -lt 10; $hop++) {
+        Assert-SafeUrl -Url $currentUrl
+        $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($currentMethod)), $currentUrl)
+        if ($currentToken) {
+            $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $currentToken)
+        }
+        if ($null -ne $currentContent) { $req.Content = $currentContent }
+        $resp = $null
+        try {
+            $resp = $script:Http.SendAsync($req).GetAwaiter().GetResult()
+        } finally {
+            $req.Dispose()
+        }
+        $code = [int]$resp.StatusCode
+        if ($code -in @(301, 302, 303, 307, 308) -and $resp.Headers.Location) {
+            $baseUri = New-Object System.Uri($currentUrl)
+            $nextUri = New-Object System.Uri($baseUri, $resp.Headers.Location)
+            $nextUrl = $nextUri.AbsoluteUri
+            $resp.Dispose()
+            Assert-SafeUrl -Url $nextUrl
+            if ($baseUri.Scheme -eq 'https' -and $nextUri.Scheme -ne 'https') {
+                throw "Refusing HTTPS downgrade redirect to $nextUrl"
+            }
+            if ($nextUri.Authority -ne $baseUri.Authority) {
+                $currentToken = $null
+            }
+            if ($code -in @(301, 302, 303) -and $currentMethod -notin @('GET', 'HEAD')) {
+                $currentMethod = 'GET'
+                $currentContent = $null
+            }
+            $currentUrl = $nextUrl
+            continue
+        }
+        return $resp
+    }
+    throw "Too many HTTP redirects fetching $Url"
+}
+
 function Invoke-HttpRaw {
     param(
         [string]$Method,
@@ -356,30 +407,20 @@ function Invoke-HttpRaw {
         [string]$BearerToken = $null,
         [System.Net.Http.HttpContent]$Content = $null
     )
-    Assert-SafeUrl -Url $Url
-    $req = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), $Url)
-    if ($BearerToken) {
-        $req.Headers.Authorization = New-Object System.Net.Http.Headers.AuthenticationHeaderValue('Bearer', $BearerToken)
-    }
-    if ($null -ne $Content) { $req.Content = $Content }
+    $resp = Send-SafeHttpRequest -Method $Method -Url $Url -BearerToken $BearerToken -Content $Content
     try {
-        $resp = $script:Http.SendAsync($req).GetAwaiter().GetResult()
-        try {
-            $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            $retryAfter = $null
-            if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) {
-                $retryAfter = [int][Math]::Ceiling($resp.Headers.RetryAfter.Delta.TotalSeconds)
-            }
-            return @{
-                Status     = [int]$resp.StatusCode
-                Body       = $body
-                RetryAfter = $retryAfter
-            }
-        } finally {
-            $resp.Dispose()
+        $body = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        $retryAfter = $null
+        if ($resp.Headers.RetryAfter -and $resp.Headers.RetryAfter.Delta) {
+            $retryAfter = [int][Math]::Ceiling($resp.Headers.RetryAfter.Delta.TotalSeconds)
+        }
+        return @{
+            Status     = [int]$resp.StatusCode
+            Body       = $body
+            RetryAfter = $retryAfter
         }
     } finally {
-        $req.Dispose()
+        $resp.Dispose()
     }
 }
 
@@ -432,8 +473,7 @@ function Invoke-CfApi {
 
 function Get-FileDownload {
     param([string]$Url, [string]$DestPath)
-    Assert-SafeUrl -Url $Url
-    $resp = $script:Http.GetAsync($Url).GetAwaiter().GetResult()
+    $resp = Send-SafeHttpRequest -Method GET -Url $Url
     try {
         if (-not $resp.IsSuccessStatusCode) {
             throw "Download failed (HTTP $([int]$resp.StatusCode)): $Url"
@@ -631,7 +671,7 @@ function Set-WorkerSubdomainEnabled {
     )
     $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -AllowNotFound
     $subEnabled = [bool](Get-Prop $subStatus 'enabled')
-    if ($Force -or ($subEnabled -ne $Enabled)) {
+    if ($null -eq $subStatus -or $Force -or ($subEnabled -ne $Enabled)) {
         $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -Body @{ enabled = $Enabled }
         return $true
     }
@@ -1284,6 +1324,13 @@ function Invoke-Status {
     }
     $secrets = Get-WorkerSecrets -WorkerName $workerName
     $subdomain = Get-AccountSubdomain
+    $subEnabled = $true
+    if ($subdomain) {
+        try {
+            $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/subdomain" -AllowNotFound
+            if ($null -ne $subStatus) { $subEnabled = [bool](Get-Prop $subStatus 'enabled') }
+        } catch {}
+    }
     $domains = Get-WorkerDomains -WorkerName $workerName
     $schedules = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$workerName/schedules" -AllowNotFound
 
@@ -1304,7 +1351,13 @@ function Invoke-Status {
     if ($domains.Count -gt 0) {
         Write-Host ("  Custom domains: " + (($domains | ForEach-Object { "https://$($_.hostname)" }) -join ', '))
     }
-    if ($subdomain) { Write-Host "  workers.dev:    https://$workerName.$subdomain.workers.dev" }
+    if ($subdomain) {
+        if ($subEnabled) {
+            Write-Host "  workers.dev:    https://$workerName.$subdomain.workers.dev"
+        } else {
+            Write-Host '  workers.dev:    disabled'
+        }
+    }
     Write-Host "  D1 database:    $(if ($dbId) { $dbId } else { '(none)' })"
     Write-Host "  R2 storage:     $(if ($r2) { "enabled ($r2)" } else { 'disabled' })"
     Write-Host "  Email binding:  $(if ($email) { 'enabled (EMAIL)' } else { 'disabled' })"

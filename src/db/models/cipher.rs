@@ -444,12 +444,16 @@ impl Cipher {
         conn.batch(queries).await.map_res("Error saving cipher")
     }
 
-    pub async fn update(&mut self, conn: &DbConn) -> ApiResult<bool> {
+    pub fn was_updated(result: &worker::D1Result) -> ApiResult<bool> {
         #[derive(Deserialize)]
         struct IdRow {
             #[allow(dead_code, reason = "Only row presence is checked")]
             uuid: CipherId,
         }
+        Ok(first_row::<IdRow>(result).map_res("Error saving cipher")?.is_some())
+    }
+
+    pub async fn update(&mut self, conn: &DbConn) -> ApiResult<bool> {
         let mut queries = Vec::with_capacity(2);
         if let Some(ref user_uuid) = self.user_uuid {
             queries.push(User::update_revision_query(user_uuid, conn));
@@ -457,7 +461,7 @@ impl Cipher {
         let update_idx = queries.len();
         queries.push(self.update_query(conn));
         let results = conn.batch_results(queries).await.map_res("Error saving cipher")?;
-        Ok(first_row::<IdRow>(&results[update_idx]).map_res("Error saving cipher")?.is_some())
+        Self::was_updated(&results[update_idx])
     }
 
     pub fn validate_cipher_data(cipher_data: &[CipherData]) -> EmptyResult {
@@ -548,8 +552,13 @@ impl Cipher {
     ) -> EmptyResult {
         let mut queries = Vec::with_capacity(6);
         queries.push(User::update_revision_query(user_uuid, conn));
+        let cipher_idx = queries.len();
         queries.extend(self.save_with_user_state_queries(is_new, user_uuid, folder_uuid, favorite, archive, conn));
-        conn.batch(queries).await.map_res("Error saving cipher")
+        let results = conn.batch_results(queries).await.map_res("Error saving cipher")?;
+        if !is_new && !Self::was_updated(&results[cipher_idx])? {
+            err!("Cipher doesn't exist")
+        }
+        Ok(())
     }
 
     /// Builds chunked multi-row INSERT queries for bulk cipher imports (staying under D1's 100-param limit).

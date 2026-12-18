@@ -850,6 +850,8 @@ async function runCliLifecycleTest(label, runCli, fixture) {
     r = await runCli(['status'], env);
     assert.equal(r.status, 0, `${label} status failed:\n${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /vault\.example\.com/);
+    assert.match(r.stdout, /workers\.dev:\s+disabled/);
+    assert.doesNotMatch(r.stdout, /https:\/\/vwcf\.[^.\s]+\.workers\.dev/);
     assert.match(r.stdout, /2 applied/);
 
     r = await runCli(['domain', 'remove', 'vault.example.com'], env);

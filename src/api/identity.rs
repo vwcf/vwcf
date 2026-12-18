@@ -150,18 +150,20 @@ async fn password_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
     let Some(mut user) = User::find_by_mail(username, conn).await else {
-        if data.auth_request.is_some() {
-            err!("Username or access code is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
-        }
-        // Run a dummy PBKDF2 derivation to reduce timing differences between known and unknown emails.
+        // Run a dummy PBKDF2 derivation (with a fresh random salt) on every unknown-email path
+        // to reduce timing differences between known and unknown emails.
+        let dummy_salt = crypto::get_random_bytes::<32>();
         drop(
             crypto::hash_password(
                 data.password.as_ref().unwrap().as_bytes(),
-                b"vwcf-dummy-salt-0000000000000000",
+                &dummy_salt,
                 CONFIG.password_iterations().cast_unsigned(),
             )
             .await,
         );
+        if data.auth_request.is_some() {
+            err!("Username or access code is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
+        }
         err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
     };
 
@@ -341,7 +343,12 @@ async fn authenticated_response(
         };
         let results = conn
             .batch_results(vec![
-                device.touch_with_remember_query(twofactor_remember.as_ref(), Some(auth_guard), conn),
+                device.touch_with_remember_query(
+                    &user.security_stamp,
+                    twofactor_remember.as_ref(),
+                    Some(auth_guard),
+                    conn,
+                ),
                 AuthRequest::set_authentication_date_query(auth_request_id, &user.uuid, &device.uuid, now, conn),
             ])
             .await
@@ -383,7 +390,7 @@ async fn authenticated_response(
         let results = conn
             .batch_results(vec![
                 device.insert_if_missing_query(&user.security_stamp, conn),
-                device.touch_with_remember_query(twofactor_remember.as_ref(), None, conn),
+                device.touch_with_remember_query(&user.security_stamp, twofactor_remember.as_ref(), None, conn),
             ])
             .await
             .map_res("Error saving new device")?;
@@ -412,7 +419,7 @@ async fn authenticated_response(
         // unchanged concurrently) without clobbering concurrent `push_token` or `refresh_token`.
         let DeviceTouchResult::Updated {
             remember: token,
-        } = device.touch_with_remember(twofactor_remember.as_ref(), conn).await?
+        } = device.touch_with_remember(&user.security_stamp, twofactor_remember.as_ref(), conn).await?
         else {
             err!(
                 "Username or password is incorrect. Try again",
