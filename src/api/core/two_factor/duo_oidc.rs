@@ -476,8 +476,10 @@ mod tests {
             "https://vault.example.com/duo-redirect-connector.html?client=web".to_owned(),
         );
 
-        let url =
-            client.make_authz_req_url("alice@example.com", "state-123".to_owned(), "nonce-hash".to_owned()).unwrap();
+        let test_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+        let wrong_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+
+        let url = client.make_authz_req_url("alice@example.com", "state-123".to_owned(), test_nonce.clone()).unwrap();
         assert!(url.starts_with("https://api-1234.duosecurity.com/oauth/v1/authorize?"));
         assert!(url.contains("client_id=DI1234567890"));
         assert!(url.contains("request="));
@@ -502,18 +504,16 @@ mod tests {
                 exp: now + 300,
                 nbf: Some(now - 5),
                 preferred_username: "alice@example.com",
-                nonce: "nonce-hash",
+                nonce: &test_nonce,
                 auth_result: DuoAuthResult {
                     status: "allow".to_owned(),
                     result: "ALLOW".to_owned(),
                 },
             })
             .unwrap();
-        assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", "nonce-hash").is_ok());
-        assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", "wrong-nonce").is_err());
-        assert!(client.validate_id_token(&jwt, token_url, "bob@example.com", "nonce-hash").is_err());
-
-        let test_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+        assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", &test_nonce).is_ok());
+        assert!(client.validate_id_token(&jwt, token_url, "alice@example.com", &wrong_nonce).is_err());
+        assert!(client.validate_id_token(&jwt, token_url, "bob@example.com", &test_nonce).is_err());
 
         let denied_jwt = client
             .encode_duo_jwt(&TestIdToken {
