@@ -69,6 +69,7 @@ struct Keys {
     private_pkcs8: Vec<u8>,
     public: DecodingKey,
     prelogin_kdf: Vec<u8>,
+    admin_fp_key: Vec<u8>,
 }
 
 static KEYS: OnceLock<Keys> = OnceLock::new();
@@ -107,21 +108,33 @@ pub fn initialize_keys() -> Result<(), Error> {
     let public = DecodingKey::from_rsa_raw_components(&priv_key.n_bytes(), &priv_key.e_bytes());
 
     let prelogin_kdf = derive_prelogin_kdf_key(priv_key_buffer.as_bytes());
+    let admin_fp_key = derive_key(priv_key_buffer.as_bytes(), b"admin-token-fp");
 
     KEYS.set(Keys {
         private_pkcs8: private_pkcs8.as_bytes().to_vec(),
         public,
         prelogin_kdf,
+        admin_fp_key,
     })
     .ok();
     Ok(())
 }
 
 // Derived from the RSA key, so it stays the same across restarts without storing another secret
-fn derive_prelogin_kdf_key(priv_key_pem: &[u8]) -> Vec<u8> {
+fn derive_key(priv_key_pem: &[u8], purpose: &[u8]) -> Vec<u8> {
     let mut mac = HmacSha256::new_from_slice(priv_key_pem).expect("HMAC accepts any key size");
-    mac.update(b"prelogin-kdf");
+    mac.update(purpose);
     mac.finalize().into_bytes().to_vec()
+}
+
+fn derive_prelogin_kdf_key(priv_key_pem: &[u8]) -> Vec<u8> {
+    derive_key(priv_key_pem, b"prelogin-kdf")
+}
+
+fn admin_token_fingerprint_with_key(key: &[u8], admin_token: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(admin_token.as_bytes());
+    BASE64URL_NOPAD.encode(&mac.finalize().into_bytes())
 }
 
 fn prelogin_kdf_index_with_key(key: &[u8], email: &str, len: usize) -> usize {
@@ -215,8 +228,19 @@ pub fn decode_invite(token: &str) -> Result<InviteJwtClaims, Error> {
     decode_jwt(token, JWT_INVITE_ISSUER.to_string())
 }
 
-pub fn decode_admin(token: &str) -> Result<BasicJwtClaims, Error> {
-    decode_jwt(token, JWT_ADMIN_ISSUER.to_string())
+pub fn decode_admin(token: &str) -> Result<AdminJwtClaims, Error> {
+    let claims: AdminJwtClaims = decode_jwt(token, JWT_ADMIN_ISSUER.to_string())?;
+    if claims.sub != "admin_panel" {
+        err!("Invalid admin token subject");
+    }
+    let Some(admin_token) = CONFIG.admin_token().filter(|t| !t.is_empty()) else {
+        err!("Admin token is not configured");
+    };
+    let expected_fp = admin_token_fingerprint_with_key(&keys().admin_fp_key, &admin_token);
+    if !crate::crypto::ct_eq(&claims.tok_fp, expected_fp) {
+        err!("Admin session invalidated by token rotation");
+    }
+    Ok(claims)
 }
 
 pub fn decode_2fa_remember(token: &str) -> Result<TwoFactorRememberClaims, Error> {
@@ -463,7 +487,24 @@ pub fn generate_invite_claims(
     })
 }
 
-pub fn generate_admin_claims() -> Result<BasicJwtClaims, Error> {
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AdminJwtClaims {
+    // Not before
+    pub nbf: i64,
+    // Expiration time
+    pub exp: i64,
+    // Issuer
+    pub iss: String,
+    // Subject
+    pub sub: String,
+    // HMAC-SHA256 fingerprint of the configured ADMIN_TOKEN so rotation invalidates existing sessions
+    pub tok_fp: String,
+}
+
+pub fn generate_admin_claims() -> Result<AdminJwtClaims, Error> {
+    let Some(admin_token) = CONFIG.admin_token().filter(|t| !t.is_empty()) else {
+        err!("Admin token is not configured");
+    };
     let time_now = Utc::now();
     let lifetime_minutes = i64::from(CONFIG.admin_session_lifetime());
     let Some(minutes_delta) = TimeDelta::try_minutes(lifetime_minutes) else {
@@ -472,11 +513,12 @@ pub fn generate_admin_claims() -> Result<BasicJwtClaims, Error> {
     let Some(exp) = time_now.checked_add_signed(minutes_delta) else {
         err!("Unable to calculate admin session lifetime. Check `ADMIN_SESSION_LIFETIME`.");
     };
-    Ok(BasicJwtClaims {
+    Ok(AdminJwtClaims {
         nbf: time_now.timestamp(),
         exp: exp.timestamp(),
         iss: JWT_ADMIN_ISSUER.to_string(),
         sub: "admin_panel".to_owned(),
+        tok_fp: admin_token_fingerprint_with_key(&keys().admin_fp_key, &admin_token),
     })
 }
 

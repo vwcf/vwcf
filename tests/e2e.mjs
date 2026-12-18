@@ -5065,8 +5065,10 @@ async function verifyAdminPage() {
     };
   });
 
-  // 7. Logout clears cookie
-  const logoutRes = await adminFetch('/admin/logout');
+  // 7. Logout requires POST (GET rejected) and clears cookie
+  const getLogoutRes = await adminFetch('/admin/logout');
+  assert.equal(getLogoutRes.status, 405);
+  const logoutRes = await adminFetch('/admin/logout', { method: 'POST' });
   assert.equal(logoutRes.status, 303);
   assert.equal(logoutRes.headers.get('location'), '/admin');
   assert.ok((logoutRes.headers.get('set-cookie') ?? '').includes('Max-Age=0'));

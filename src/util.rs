@@ -68,6 +68,7 @@ impl RequestInfo {
 
     /// Port of upstream's `Cors` and `AppHeaders` fairings.
     pub fn finalize(&self, res: &mut Response<Body>) {
+        res.headers_mut().append(header::VARY, HeaderValue::from_static("Origin"));
         if let Some(origin) = self.allowed_origin().and_then(|o| HeaderValue::from_str(o).ok()) {
             res.headers_mut().insert("Access-Control-Allow-Origin", origin);
         }
@@ -111,34 +112,13 @@ impl RequestInfo {
             let allowed_iframe_ancestors = CONFIG.allowed_iframe_ancestors();
             let allowed_connect_src = CONFIG.allowed_connect_src();
             let icon_service_csp = CONFIG._icon_service_csp();
-            [
-                "default-src 'none'",
-                "font-src 'self'",
-                "manifest-src 'self'",
-                "base-uri 'self'",
-                "form-action 'self'",
-                "media-src 'self'",
-                "object-src 'self' blob:",
-                "script-src 'self' 'wasm-unsafe-eval'",
-                "style-src 'self' 'unsafe-inline'",
-                "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
-                "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
-                &format!(
-                    "frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* {allowed_iframe_ancestors}"
-                ),
-                &format!("img-src 'self' data: https://haveibeenpwned.com {icon_service_csp}"),
-                &format!(
-                    "connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net {allowed_connect_src}"
-                ),
-            ]
-            .into_iter()
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("; ")
+            build_app_csp(&allowed_iframe_ancestors, &allowed_connect_src, &icon_service_csp)
         };
-        if let Ok(csp) = HeaderValue::from_str(&csp) {
-            headers.insert("Content-Security-Policy", csp);
-        }
+        let csp_header = HeaderValue::from_str(&csp).unwrap_or_else(|e| {
+            error!("Invalid Content-Security-Policy header value ({e}); falling back to default CSP");
+            HeaderValue::from_str(&build_app_csp("", "", "")).expect("base CSP is valid")
+        });
+        headers.insert("Content-Security-Policy", csp_header);
         set(headers, "X-Frame-Options", "SAMEORIGIN");
 
         // Disable cache unless otherwise specified
@@ -146,6 +126,33 @@ impl RequestInfo {
             set(headers, "Cache-Control", "no-cache, no-store, max-age=0");
         }
     }
+}
+
+fn build_app_csp(allowed_iframe_ancestors: &str, allowed_connect_src: &str, icon_service_csp: &str) -> String {
+    [
+        "default-src 'none'",
+        "font-src 'self'",
+        "manifest-src 'self'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "media-src 'self'",
+        "object-src 'self' blob:",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "style-src 'self' 'unsafe-inline'",
+        "child-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+        "frame-src 'self' https://*.duosecurity.com https://*.duofederal.com",
+        &format!(
+            "frame-ancestors 'self' chrome-extension://nngceckbapebfimnlniiiahkandclblb chrome-extension://jbkfoedolllekgbhcbcoahefnbanhhlh moz-extension://* {allowed_iframe_ancestors}"
+        ),
+        &format!("img-src 'self' data: https://haveibeenpwned.com {icon_service_csp}"),
+        &format!(
+            "connect-src 'self' https://api.pwnedpasswords.com https://api.2fa.directory https://app.simplelogin.io/api/ https://app.addy.io/api/ https://api.fastmail.com/ https://api.forwardemail.net {allowed_connect_src}"
+        ),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .collect::<Vec<_>>()
+    .join("; ")
 }
 
 fn set(headers: &mut HeaderMap, name: &'static str, value: &'static str) {

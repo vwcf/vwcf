@@ -23,14 +23,29 @@ pub struct Config {
     items: OnceLock<ConfigItems>,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+fn auto_detect_domain(uri: &Uri) -> String {
+    let authority = uri.authority().map_or("", axum::http::uri::Authority::as_str);
+    let host = uri.authority().map_or("", axum::http::uri::Authority::host);
+    // Force HTTPS for non-loopback hosts so an initial plain-HTTP probe cannot poison DOMAIN.
+    let scheme = if is_loopback_host(host) {
+        uri.scheme_str().unwrap_or("https")
+    } else {
+        "https"
+    };
+    format!("{scheme}://{authority}")
+}
+
 /// Loads the configuration on the first request. Without `DOMAIN`, the origin of that
 /// request is used, which is the URL the Worker is reached at.
 pub fn init(uri: &Uri) -> Result<(), Error> {
     if CONFIG.items.get().is_none() {
         let mut items = ConfigItems::load(crate::env())?;
         if items.domain.is_empty() {
-            items.domain =
-                format!("{}://{}", uri.scheme_str().unwrap_or("https"), uri.authority().map_or("", |a| a.as_str()));
+            items.domain = auto_detect_domain(uri);
         } else {
             items.domain_set = true;
         }
@@ -793,14 +808,29 @@ impl Config {
 }
 
 fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
-    if !cfg.domain_set || !cfg.domain.starts_with("http") {
-        if cfg.domain_set {
+    if cfg.domain_set || !cfg.domain.is_empty() {
+        if !(cfg.domain.starts_with("http://") || cfg.domain.starts_with("https://")) {
             err!(
                 "DOMAIN variable needs to contain the protocol (http, https). Use 'http[s]://bw.example.com' instead of 'bw.example.com'"
             );
         }
-    } else if !extract_url_path(&cfg.domain).is_empty() {
-        err!("DOMAIN can't contain a path, vwcf is served from the root of its domain");
+        if cfg.domain.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>')) {
+            err!("DOMAIN contains invalid characters");
+        }
+        let Ok(domain_url) = Url::parse(&cfg.domain) else {
+            err!("DOMAIN is not a valid URL");
+        };
+        if !domain_url.has_host()
+            || !domain_url.username().is_empty()
+            || domain_url.password().is_some()
+            || domain_url.query().is_some()
+            || domain_url.fragment().is_some()
+        {
+            err!("DOMAIN must be a valid origin URL without credentials, query parameters, or fragments");
+        }
+        if !extract_url_path(&cfg.domain).is_empty() {
+            err!("DOMAIN can't contain a path, vwcf is served from the root of its domain");
+        }
     }
 
     if cfg.password_iterations < 100_000 {
@@ -815,8 +845,8 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         err!("`INVITATION_EXPIRATION_HOURS` has a minimum duration of 1 hour");
     }
 
-    if cfg.admin_session_lifetime < 1 {
-        err!("`ADMIN_SESSION_LIFETIME` must be at least 1 minute");
+    if !(1..=1440).contains(&cfg.admin_session_lifetime) {
+        err!("`ADMIN_SESSION_LIFETIME` must be between 1 and 1440 minutes");
     }
 
     if let Some(token) = &cfg.admin_token
@@ -934,15 +964,43 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         "bitwarden" | "duckduckgo" | "google" => (),
         "internal" => err!("The internal icon service is not available on vwcf yet, use another `ICON_SERVICE`"),
         _ => {
-            if !icon_service.starts_with("http") {
-                err!(format!("Icon service URL `{icon_service}` must start with \"http\""))
+            if icon_service.chars().any(|c| c.is_control() || c.is_whitespace() || c == ';') {
+                err!("`ICON_SERVICE` contains invalid characters");
+            }
+            if !(icon_service.starts_with("https://") || icon_service.starts_with("http://")) {
+                err!(format!("Icon service URL `{icon_service}` must start with \"https://\""))
             }
             match icon_service.matches("{}").count() {
                 1 => (), // nominal
                 0 => err!(format!("Icon service URL `{icon_service}` has no placeholder \"{{}}\"")),
                 _ => err!(format!("Icon service URL `{icon_service}` has more than one placeholder \"{{}}\"")),
             }
+            let (prefix, _) = icon_service.split_once("{}").expect("checked count == 1");
+            if !prefix.find("://").is_some_and(|i| prefix[i + 3..].contains('/')) {
+                err!("`ICON_SERVICE` placeholder `{}` must appear in the path or query, not the host");
+            }
+            let sample = icon_service.replace("{}", "example.com");
+            let Ok(url) = Url::parse(&sample) else {
+                err!("Invalid URL format for `ICON_SERVICE`.");
+            };
+            let is_loopback = matches!(
+                url.host(),
+                Some(Host::Domain("localhost") | Host::Ipv4(Ipv4Addr::LOCALHOST) | Host::Ipv6(Ipv6Addr::LOCALHOST))
+            );
+            if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback) {
+                err!("`ICON_SERVICE` must use `https://`");
+            }
+            if !url.has_host() || !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+                err!("Invalid URL format for `ICON_SERVICE`.");
+            }
         }
+    }
+
+    if cfg.allowed_iframe_ancestors.chars().any(|c| c.is_control() || c == ';') {
+        err!("`ALLOWED_IFRAME_ANCESTORS` must not contain `;` or control characters");
+    }
+    if cfg.allowed_connect_src.chars().any(|c| c.is_control() || c == ';') {
+        err!("`ALLOWED_CONNECT_SRC` must not contain `;` or control characters");
     }
 
     // Check if the icon redirect code is valid
@@ -1328,6 +1386,55 @@ mod tests {
         let mut bad = default_items();
         bad.icon_service = "internal".to_owned();
         assert!(validate_config(&bad).is_err());
+
+        // Custom ICON_SERVICE and CSP directive injection validation
+        let mut icon_ok = default_items();
+        icon_ok.icon_service = "https://icons.example.com/{}/icon.png".to_owned();
+        assert!(validate_config(&icon_ok).is_ok());
+
+        for bad_icon in [
+            "https://{}/favicon.ico",
+            "http://icons.example.com/{}/icon.png",
+            "https://icons.example.com/{}/icon.png; script-src 'unsafe-inline'",
+            "https://user:pass@icons.example.com/{}/icon.png",
+        ] {
+            let mut bad = default_items();
+            bad.icon_service = bad_icon.to_owned();
+            assert!(validate_config(&bad).is_err(), "expected `{bad_icon}` to be rejected");
+        }
+
+        let mut bad_csp = default_items();
+        bad_csp.allowed_iframe_ancestors = "https://a.example.com; script-src 'unsafe-inline'".to_owned();
+        assert!(validate_config(&bad_csp).is_err());
+
+        let mut bad_connect = default_items();
+        bad_connect.allowed_connect_src = "https://a.example.com\r\nX-Injected: 1".to_owned();
+        assert!(validate_config(&bad_connect).is_err());
+
+        // ADMIN_SESSION_LIFETIME bounds (1..=1440)
+        let mut bad_life = default_items();
+        bad_life.admin_session_lifetime = 0;
+        assert!(validate_config(&bad_life).is_err());
+        bad_life.admin_session_lifetime = 1441;
+        assert!(validate_config(&bad_life).is_err());
+        bad_life.admin_session_lifetime = 1440;
+        assert!(validate_config(&bad_life).is_ok());
+
+        // DOMAIN strict validation & auto-detect HTTPS enforcement
+        for bad_domain in [
+            "https://user@vault.example.com",
+            "https://vault.example.com?foo=bar",
+            "https://vault.example.com#frag",
+            "https://vault.example.com\"onclick=alert(1)",
+        ] {
+            let mut bad = default_items();
+            bad.domain_set = true;
+            bad.domain = bad_domain.to_owned();
+            assert!(validate_config(&bad).is_err(), "expected `{bad_domain}` to be rejected");
+        }
+        assert_eq!(auto_detect_domain(&"http://vault.example.com/api".parse().unwrap()), "https://vault.example.com");
+        assert_eq!(auto_detect_domain(&"http://127.0.0.1:8788/api".parse().unwrap()), "http://127.0.0.1:8788");
+        assert_eq!(auto_detect_domain(&"http://localhost:8788/api".parse().unwrap()), "http://localhost:8788");
 
         let mut bad = default_items();
         bad.icon_redirect_code = 200;

@@ -454,6 +454,19 @@ code {
   opacity: 1;
 }
 
+.logout-form {
+  margin: 0;
+}
+
+.nav-link-btn {
+  width: 100%;
+  background: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
 .sidebar-footer {
   padding: 12px 10px 14px;
   border-top: 1px solid var(--nav-border);
