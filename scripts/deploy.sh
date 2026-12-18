@@ -1530,8 +1530,10 @@ set_worker_subdomain_enabled() {
   _force_set="${2:-0}"
   _sub_known=0
   _sub_enabled="0"
-  if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)"; then
-    _sub_enabled="$(printf '%s' "$_sub_res" | json_op parse_enabled)"
+  if _sub_res="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/workers/scripts/$WORKER_NAME/subdomain" "" 1 2>/dev/null)" \
+    && _parsed_sub="$(printf '%s' "$_sub_res" | json_op parse_enabled 2>/dev/null)" \
+    && { [ "$_parsed_sub" = "0" ] || [ "$_parsed_sub" = "1" ]; }; then
+    _sub_enabled="$_parsed_sub"
     _sub_known=1
   fi
   if [ "$_want" = "true" ]; then

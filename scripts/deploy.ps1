@@ -670,8 +670,10 @@ function Set-WorkerSubdomainEnabled {
         [bool]$Force = $false
     )
     $subStatus = Invoke-CfApi -Method GET -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -AllowNotFound
-    $subEnabled = [bool](Get-Prop $subStatus 'enabled')
-    if ($null -eq $subStatus -or $Force -or ($subEnabled -ne $Enabled)) {
+    $subRaw = Get-Prop $subStatus 'enabled'
+    $subKnown = ($null -ne $subRaw)
+    $subEnabled = [bool]$subRaw
+    if (-not $subKnown -or $Force -or ($subEnabled -ne $Enabled)) {
         $null = Invoke-CfApi -Method POST -Path "/accounts/$($script:State.AccountId)/workers/scripts/$WorkerName/subdomain" -Body @{ enabled = $Enabled }
         return $true
     }
