@@ -477,7 +477,10 @@ mod tests {
         );
 
         let test_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
-        let wrong_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+        let mut wrong_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+        while wrong_nonce == test_nonce {
+            wrong_nonce = crypto::encode_random_bytes::<16>(&HEXLOWER);
+        }
 
         let url = client.make_authz_req_url("alice@example.com", "state-123".to_owned(), test_nonce.clone()).unwrap();
         assert!(url.starts_with("https://api-1234.duosecurity.com/oauth/v1/authorize?"));
