@@ -46,6 +46,44 @@ pub(crate) fn init_defaults_for_test() {
     CONFIG.items.set(items).ok();
 }
 
+/// Minimal push-relay configuration readable either from initialized `CONFIG` or directly from
+/// `worker::Env` (e.g. when a Durable Object wakes on `alarm()` before any HTTP request).
+#[derive(Clone)]
+pub(crate) struct PushRelayConfig {
+    pub relay_uri: String,
+    pub identity_uri: String,
+    pub installation_id: String,
+    pub installation_key: String,
+}
+
+pub(crate) fn push_relay_config(env: &worker::Env) -> Option<PushRelayConfig> {
+    if let Some(items) = CONFIG.items.get() {
+        return items.push_enabled.then(|| PushRelayConfig {
+            relay_uri: items.push_relay_uri.clone(),
+            identity_uri: items.push_identity_uri.clone(),
+            installation_id: items.push_installation_id.clone(),
+            installation_key: items.push_installation_key.clone(),
+        });
+    }
+    let mut items = ConfigItems::load(env).ok()?;
+    if !items.push_enabled {
+        return None;
+    }
+    trim_in_place(&mut items.push_relay_uri, true);
+    trim_in_place(&mut items.push_identity_uri, true);
+    trim_in_place(&mut items.push_installation_id, false);
+    trim_in_place(&mut items.push_installation_key, false);
+    if items.push_installation_id.is_empty() || items.push_installation_key.is_empty() {
+        return None;
+    }
+    Some(PushRelayConfig {
+        relay_uri: items.push_relay_uri,
+        identity_uri: items.push_identity_uri,
+        installation_id: items.push_installation_id,
+        installation_key: items.push_installation_key,
+    })
+}
+
 /// Loads the configuration on the first request. Without `DOMAIN`, the origin of that
 /// request is used, which is the URL the Worker is reached at.
 pub fn init(uri: &Uri) -> Result<(), Error> {

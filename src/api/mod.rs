@@ -26,7 +26,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use worker::send::{SendFuture, SendWrapper};
 
-pub(crate) use crate::api::push::MAX_PUSH_UNREGISTER_PER_REQUEST;
+pub(crate) use crate::api::push::{MAX_PUSH_UNREGISTER_PER_REQUEST, queue_overflow_push_unregistrations};
 pub use crate::api::{
     notifications::{AnonymousNotify, NotificationHub, Notify, UpdateType},
     push::{

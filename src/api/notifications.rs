@@ -50,6 +50,33 @@ const PING_WINDOW_MS: i64 = 30_000;
 const MAX_PINGS_PER_WINDOW: u32 = 6;
 /// Upper bound on in-memory ping-window entries before pruning expired entries.
 const MAX_TRACKED_PING_WINDOWS: usize = 256;
+/// Dedicated Durable Object name used to drain overflow push-relay unregistrations across
+/// bounded `alarm()` batches so no push registration is ever discarded when >40 devices exist.
+pub(crate) const PUSH_CLEANUP_HUB_NAME: &str = "push-cleanup";
+const PENDING_PUSH_UNREG_KEY: &str = "pending_push_unreg";
+const MAX_QUEUED_PUSH_UNREG: usize = 2_000;
+
+fn merge_pending_push_unreg(mut existing: Vec<String>, incoming: Vec<String>) -> Vec<String> {
+    let mut seen: std::collections::HashSet<String> = existing.iter().cloned().collect();
+    for id in incoming {
+        if existing.len() >= MAX_QUEUED_PUSH_UNREG {
+            break;
+        }
+        if !id.is_empty() && seen.insert(id.clone()) {
+            existing.push(id);
+        }
+    }
+    existing
+}
+
+fn split_push_unreg_batch(mut pending: Vec<String>, batch_size: usize) -> (Vec<String>, Vec<String>) {
+    if pending.len() <= batch_size {
+        (pending, Vec::new())
+    } else {
+        let rest = pending.split_off(batch_size);
+        (pending, rest)
+    }
+}
 
 #[derive(Default)]
 struct PingRateLimiter {
@@ -271,7 +298,14 @@ mod hub {
     use data_encoding::BASE64;
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
-    use super::{INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PING, PingRateLimiter, is_initial_message, valid_close_code};
+    use super::{
+        INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PENDING_PUSH_UNREG_KEY, PING, PingRateLimiter, is_initial_message,
+        merge_pending_push_unreg, split_push_unreg_batch, valid_close_code,
+    };
+    use crate::{
+        api::push::{MAX_PUSH_UNREGISTER_PER_REQUEST, unregister_push_device_with_env},
+        db::models::PushId,
+    };
 
     #[derive(Serialize, Deserialize)]
     struct SocketState {
@@ -288,6 +322,7 @@ mod hub {
     #[durable_object]
     pub struct NotificationHub {
         state: State,
+        env: worker::Env,
         /// Cached last `/broadcast-anon` payload and extended expiry in memory for single-request
         /// `anon:*` hubs so an approval arriving between the Worker's D1 check and DO `GET /hub`
         /// is never lost and inherits the extended redemption window.
@@ -299,6 +334,10 @@ mod hub {
         /// storage operations on every socket connect or empty `/close`.
         alarm_known: Cell<bool>,
         alarm_ms: Cell<Option<i64>>,
+        /// Cached knowledge of whether `PENDING_PUSH_UNREG_KEY` may exist in storage so normal
+        /// WebSocket hubs avoid extra storage reads during expiry alarms.
+        pending_push_known: Cell<bool>,
+        has_pending_push: Cell<bool>,
         /// In-memory per-socket SignalR ping limiter to prevent rapid WS ping floods from burning
         /// Durable Object request/duration quotas.
         ping_limiter: RefCell<PingRateLimiter>,
@@ -327,13 +366,16 @@ mod hub {
     }
 
     impl DurableObject for NotificationHub {
-        fn new(state: State, _env: worker::Env) -> Self {
+        fn new(state: State, env: worker::Env) -> Self {
             Self {
                 state,
+                env,
                 last_anon_broadcast: RefCell::new(None),
                 closed: Cell::new(false),
                 alarm_known: Cell::new(false),
                 alarm_ms: Cell::new(None),
+                pending_push_known: Cell::new(false),
+                has_pending_push: Cell::new(false),
                 ping_limiter: RefCell::new(PingRateLimiter::default()),
             }
         }
@@ -528,6 +570,38 @@ mod hub {
                     }
                     worker::Response::empty()
                 }
+                (Method::Post, "/queue-push-unregister") => {
+                    let body = req.bytes().await?;
+                    let Ok(incoming) = serde_json::from_slice::<Vec<String>>(&body) else {
+                        return worker::Response::error("Invalid push unregister payload", 400);
+                    };
+                    if incoming.is_empty() {
+                        return worker::Response::empty();
+                    }
+                    let existing: Vec<String> = match self.state.storage().get(PENDING_PUSH_UNREG_KEY).await {
+                        Ok(v) => v.unwrap_or_default(),
+                        Err(e) => {
+                            error!("Error loading pending push unregistrations: {e}");
+                            return worker::Response::error("Failed to load push unregistration queue", 500);
+                        }
+                    };
+                    let merged = merge_pending_push_unreg(existing, incoming);
+                    if merged.is_empty() {
+                        return worker::Response::empty();
+                    }
+                    if let Err(e) = self.state.storage().put(PENDING_PUSH_UNREG_KEY, &merged).await {
+                        error!("Error persisting overflow push unregistrations: {e}");
+                        return worker::Response::error("Failed to queue push unregistrations", 500);
+                    }
+                    self.pending_push_known.set(true);
+                    self.has_pending_push.set(true);
+                    let next_tick = Utc::now() + chrono::TimeDelta::seconds(1);
+                    let existing_alarm = self.cached_alarm_ms().await;
+                    if existing_alarm.is_none_or(|a| next_tick.timestamp_millis() < a) {
+                        self.set_cached_alarm(next_tick, "scheduling push unregistration alarm").await;
+                    }
+                    worker::Response::empty()
+                }
                 _ => worker::Response::error("Not Found", 404),
             }
         }
@@ -537,7 +611,9 @@ mod hub {
             self.alarm_ms.set(None);
             let now = Utc::now().timestamp();
             let mut earliest_active_exp: Option<i64> = None;
-            for ws in self.state.get_websockets() {
+            let sockets = self.state.get_websockets();
+            let has_sockets = !sockets.is_empty();
+            for ws in sockets {
                 if let Ok(Some(state)) = ws.deserialize_attachment::<SocketState>()
                     && now <= state.exp
                 {
@@ -546,12 +622,56 @@ mod hub {
                     ws.close(Some(1000), Some("Token expired")).ok();
                 }
             }
-            if let Some(next_exp) = earliest_active_exp {
-                if let Some(alarm_at) = DateTime::from_timestamp(next_exp.saturating_add(1), 0) {
-                    self.set_cached_alarm(alarm_at, "rescheduling anonymous hub expiry alarm").await;
-                }
-            } else {
+            if earliest_active_exp.is_none() {
                 *self.last_anon_broadcast.borrow_mut() = None;
+            }
+
+            let mut push_reschedule_at: Option<DateTime<Utc>> = None;
+            if !has_sockets && (!self.pending_push_known.get() || self.has_pending_push.get()) {
+                match self.state.storage().get::<Vec<String>>(PENDING_PUSH_UNREG_KEY).await {
+                    Ok(None) => {
+                        self.pending_push_known.set(true);
+                        self.has_pending_push.set(false);
+                    }
+                    Ok(Some(pending)) if pending.is_empty() => {
+                        drop(self.state.storage().delete(PENDING_PUSH_UNREG_KEY).await);
+                        self.pending_push_known.set(true);
+                        self.has_pending_push.set(false);
+                    }
+                    Ok(Some(pending)) => {
+                        let (batch, remaining) = split_push_unreg_batch(pending, MAX_PUSH_UNREGISTER_PER_REQUEST);
+                        for id in batch {
+                            if let Err(e) = unregister_push_device_with_env(&self.env, &PushId::from(id)).await {
+                                error!("Unable to unregister queued device from push relay: {e:?}");
+                            }
+                        }
+                        if remaining.is_empty() {
+                            drop(self.state.storage().delete(PENDING_PUSH_UNREG_KEY).await);
+                            self.pending_push_known.set(true);
+                            self.has_pending_push.set(false);
+                        } else {
+                            if let Err(e) = self.state.storage().put(PENDING_PUSH_UNREG_KEY, &remaining).await {
+                                error!("Error saving remaining push unregistrations: {e}");
+                            }
+                            self.pending_push_known.set(true);
+                            self.has_pending_push.set(true);
+                            push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(1));
+                        }
+                    }
+                    Err(e) => {
+                        error!("Error loading queued push unregistrations in alarm: {e}");
+                        push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(5));
+                    }
+                }
+            }
+
+            let ws_alarm_at = earliest_active_exp.and_then(|exp| DateTime::from_timestamp(exp.saturating_add(1), 0));
+            let next_alarm = match (ws_alarm_at, push_reschedule_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(alarm_at) = next_alarm {
+                self.set_cached_alarm(alarm_at, "rescheduling hub alarm").await;
             }
             worker::Response::empty()
         }
@@ -1294,5 +1414,22 @@ mod tests {
         // Explicit removal clears connection state
         limiter.remove(2);
         assert!(limiter.check_and_record(2, base + PING_WINDOW_MS));
+    }
+
+    #[test]
+    fn overflow_push_unreg_queue_deduplicates_and_drains_in_bounded_batches() {
+        let merged = merge_pending_push_unreg(
+            vec!["p1".to_owned(), "p2".to_owned()],
+            vec!["p2".to_owned(), String::new(), "p3".to_owned(), "p1".to_owned(), "p4".to_owned()],
+        );
+        assert_eq!(merged, vec!["p1", "p2", "p3", "p4"]);
+
+        let (batch1, rest1) = split_push_unreg_batch(merged, 2);
+        assert_eq!(batch1, vec!["p1", "p2"]);
+        assert_eq!(rest1, vec!["p3", "p4"]);
+
+        let (batch2, rest2) = split_push_unreg_batch(rest1, 2);
+        assert_eq!(batch2, vec!["p3", "p4"]);
+        assert!(rest2.is_empty());
     }
 }

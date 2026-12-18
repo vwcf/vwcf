@@ -19,7 +19,7 @@ use crate::{
             ciphers::{CipherData, apply_cipher_data},
             log_user_event,
         },
-        master_password_policy, register_push_device, unregister_push_device,
+        master_password_policy, queue_overflow_push_unregistrations, register_push_device, unregister_push_device,
     },
     auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
     crypto,
@@ -1890,15 +1890,23 @@ async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: Cli
     let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
-    if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
-        warn!("Push relay unregistration batch truncated to stay within Workers subrequest limits");
-    }
-    for push_id in push_ids.iter().take(MAX_PUSH_UNREGISTER_PER_REQUEST) {
+    let (immediate, overflow) = if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+        push_ids.split_at(MAX_PUSH_UNREGISTER_PER_REQUEST)
+    } else {
+        (push_ids.as_slice(), &[][..])
+    };
+    for push_id in immediate {
         if let Err(e) = unregister_push_device(Some(push_id)).await
             && first_err.is_none()
         {
             first_err = Some(e);
         }
+    }
+    if !overflow.is_empty()
+        && let Err(e) = queue_overflow_push_unregistrations(overflow).await
+        && first_err.is_none()
+    {
+        first_err = Some(e);
     }
 
     if let Some(e) = first_err {

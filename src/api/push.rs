@@ -84,7 +84,7 @@ fn token_request_form(installation_id: &str, installation_key: &str) -> ApiResul
         .map_err(|e| crate::Error::new("Error encoding push token request", e.to_string()))
 }
 
-async fn get_auth_api_token() -> ApiResult<String> {
+async fn get_auth_api_token_with(cfg: &crate::config::PushRelayConfig) -> ApiResult<String> {
     {
         let api_token = API_TOKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if token_is_valid(&api_token, Utc::now()) {
@@ -93,8 +93,8 @@ async fn get_auth_api_token() -> ApiResult<String> {
         }
     }
 
-    let url = format!("{}/connect/token", CONFIG.push_identity_uri());
-    let body = token_request_form(&CONFIG.push_installation_id(), &CONFIG.push_installation_key())?;
+    let url = format!("{}/connect/token", cfg.identity_uri);
+    let body = token_request_form(&cfg.installation_id, &cfg.installation_key)?;
 
     let (status, resp_bytes) = SendFuture::new(async move {
         let headers = WorkerHeaders::new();
@@ -140,13 +140,23 @@ async fn get_auth_api_token() -> ApiResult<String> {
 }
 
 async fn post_push_relay(path: &str, data: &Value) -> EmptyResult {
+    let cfg = crate::config::PushRelayConfig {
+        relay_uri: CONFIG.push_relay_uri(),
+        identity_uri: CONFIG.push_identity_uri(),
+        installation_id: CONFIG.push_installation_id(),
+        installation_key: CONFIG.push_installation_key(),
+    };
+    post_push_relay_with(&cfg, path, data).await
+}
+
+async fn post_push_relay_with(cfg: &crate::config::PushRelayConfig, path: &str, data: &Value) -> EmptyResult {
     let body = serde_json::to_string(data)
         .map_err(|e| crate::Error::new("Error serializing push relay payload", e.to_string()))?;
 
     for attempt in 0..2 {
-        let auth_api_token = get_auth_api_token().await?;
+        let auth_api_token = get_auth_api_token_with(cfg).await?;
         let auth_header = format!("Bearer {auth_api_token}");
-        let url = format!("{}{path}", CONFIG.push_relay_uri());
+        let url = format!("{}{path}", cfg.relay_uri);
         let body_attempt = body.clone();
 
         let status = SendFuture::new(async move {
@@ -408,6 +418,53 @@ pub async fn unregister_push_device(push_id: Option<&PushId>) -> EmptyResult {
     Ok(())
 }
 
+/// Unregisters a single push device using credentials read from `env` directly, safe to call from
+/// a Durable Object `alarm()` before any HTTP request has initialized global `CONFIG`.
+pub(crate) async fn unregister_push_device_with_env(env: &worker::Env, push_id: &PushId) -> EmptyResult {
+    let Some(cfg) = crate::config::push_relay_config(env) else {
+        return Ok(());
+    };
+    let data = unregister_device_payload(push_id);
+    if let Err(e) = post_push_relay_with(&cfg, "/push/delete", &data).await {
+        err!(format!("An error occurred during device unregistration: {}", e.message()), format!("{e:?}"));
+    }
+    Ok(())
+}
+
+/// Persists overflow push IDs (> `MAX_PUSH_UNREGISTER_PER_REQUEST`) into the `push-cleanup`
+/// Durable Object so they are drained in bounded batches across `alarm()` ticks without hitting
+/// Workers' 50 external subrequests/invocation limit or discarding registrations.
+pub(crate) async fn queue_overflow_push_unregistrations(overflow: &[PushId]) -> EmptyResult {
+    if overflow.is_empty() {
+        return Ok(());
+    }
+    let body = serde_json::to_vec(overflow)
+        .map_err(|e| crate::Error::new("Error serializing overflow push unregistrations", e.to_string()))?;
+    SendFuture::new(async move {
+        let ns = crate::env()
+            .durable_object("NOTIFICATIONS")
+            .map_err(|e| crate::Error::new("Notifications hub is unavailable", e.to_string()))?;
+        let stub = ns
+            .get_by_name(crate::api::notifications::PUSH_CLEANUP_HUB_NAME)
+            .map_err(|e| crate::Error::new("Error getting push cleanup hub", e.to_string()))?;
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post);
+        let bytes = js_sys::Uint8Array::from(body.as_slice());
+        init.with_body(Some(bytes.into()));
+        let req = worker::Request::new_with_init("https://notifications/queue-push-unregister", &init)
+            .map_err(|e| crate::Error::new("Error creating push cleanup request", e.to_string()))?;
+        let resp = stub
+            .fetch_with_request(req)
+            .await
+            .map_err(|e| crate::Error::new("Error queueing overflow push unregistrations", e.to_string()))?;
+        if !(200..300).contains(&resp.status_code()) {
+            err!(format!("Push cleanup hub returned HTTP {}", resp.status_code()));
+        }
+        Ok(())
+    })
+    .await
+}
+
 async fn schedule_push(ctx: Option<&worker::Context>, notification_data: Value) {
     if let Some(ctx) = ctx {
         ctx.wait_until(send_to_push_relay(notification_data));
@@ -474,7 +531,8 @@ pub async fn push_logout(user: &User, acting_device: Option<&Device>, conn: &DbC
 }
 
 /// Maximum sequential push-relay unregister calls performed in a single invocation so a user
-/// with many devices cannot exceed Workers' 50 external subrequests/invocation limit.
+/// with many devices cannot exceed Workers' 50 external subrequests/invocation limit. Any overflow
+/// is persisted to the `push-cleanup` Durable Object and drained across bounded `alarm()` batches.
 pub(crate) const MAX_PUSH_UNREGISTER_PER_REQUEST: usize = 40;
 
 /// Sends a logout notification while devices are still registered at the relay, then best-effort
@@ -488,13 +546,20 @@ pub async fn push_logout_and_unregister(
     let payload = logout_payload(user, acting_device);
     let task = async move {
         send_to_push_relay(payload).await;
-        if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
-            warn!("Push relay unregistration batch truncated to stay within Workers subrequest limits");
-        }
-        for push_id in push_ids.into_iter().take(MAX_PUSH_UNREGISTER_PER_REQUEST) {
-            if let Err(e) = unregister_push_device(Some(&push_id)).await {
+        let (immediate, overflow) = if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+            push_ids.split_at(MAX_PUSH_UNREGISTER_PER_REQUEST)
+        } else {
+            (push_ids.as_slice(), &[][..])
+        };
+        for push_id in immediate {
+            if let Err(e) = unregister_push_device(Some(push_id)).await {
                 error!("Unable to unregister device from push relay: {e:?}");
             }
+        }
+        if !overflow.is_empty()
+            && let Err(e) = queue_overflow_push_unregistrations(overflow).await
+        {
+            error!("Unable to queue remaining push unregistrations: {e:?}");
         }
     };
     if let Some(ctx) = ctx {
