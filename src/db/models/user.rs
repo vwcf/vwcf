@@ -207,10 +207,7 @@ impl User {
     }
 
     pub async fn check_valid_password(&self, password: &str) -> bool {
-        if !(1..=crate::config::MAX_PASSWORD_ITERATIONS).contains(&self.password_iterations)
-            || self.password_hash.is_empty()
-            || self.salt.is_empty()
-        {
+        if self.password_iterations <= 0 || self.password_hash.is_empty() || self.salt.is_empty() {
             return false;
         }
         crypto::verify_password_hash(
@@ -1274,10 +1271,6 @@ mod tests {
         assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.password_iterations = -5;
-        assert!(!pollster::block_on(user.check_valid_password(&probe)));
-
-        user.salt = vec![4, 5, 6];
-        user.password_iterations = crate::config::MAX_PASSWORD_ITERATIONS + 1;
         assert!(!pollster::block_on(user.check_valid_password(&probe)));
 
         user.totp_recover = Some(String::new());

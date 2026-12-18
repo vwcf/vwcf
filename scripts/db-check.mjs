@@ -84,6 +84,7 @@ try {
         ['duo_ctx purge', "DELETE FROM twofactor_duo_ctx WHERE exp <= 100"],
         ['duo_ctx by user_email', "DELETE FROM twofactor_duo_ctx WHERE user_email = LOWER('a@b.com')"],
         ['2fa_incomplete cron join', "SELECT t.*, u.email FROM twofactor_incomplete t LEFT JOIN users u ON u.uuid = t.user_uuid WHERE t.login_time < '2026-01-01' ORDER BY t.login_time ASC LIMIT 20"],
+        ['2fa_incomplete per-user count', "SELECT COUNT(*) FROM twofactor_incomplete WHERE user_uuid = 'u1'"],
         ['2fa_incomplete by device', "SELECT u.* FROM twofactor_incomplete t JOIN users u ON u.uuid = t.user_uuid WHERE t.device_uuid = 'd1' AND t.login_time >= '2026-01-01' ORDER BY t.login_time DESC LIMIT 1"],
         ['favorites delete by user+cipher', "DELETE FROM favorites WHERE user_uuid = 'u1' AND cipher_uuid = 'c1'"],
         ['archives delete by user+cipher', "DELETE FROM archives WHERE user_uuid = 'u1' AND cipher_uuid = 'c1'"],

@@ -545,21 +545,25 @@ pub async fn push_logout_and_unregister(
 ) {
     let payload = logout_payload(user, acting_device);
     let task = async move {
-        send_to_push_relay(payload).await;
         let (immediate, overflow) = if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
             push_ids.split_at(MAX_PUSH_UNREGISTER_PER_REQUEST)
         } else {
             (push_ids.as_slice(), &[][..])
         };
+        // Persist overflow IDs durably to the cleanup Durable Object before running immediate
+        // relay calls (with one retry on transient DO failure) so an isolate interruption or
+        // relay slowdown cannot strand overflow registrations.
+        if !overflow.is_empty()
+            && let Err(first_err) = queue_overflow_push_unregistrations(overflow).await
+            && let Err(retry_err) = queue_overflow_push_unregistrations(overflow).await
+        {
+            error!("Unable to queue remaining push unregistrations: {first_err:?}; retry failed: {retry_err:?}");
+        }
+        send_to_push_relay(payload).await;
         for push_id in immediate {
             if let Err(e) = unregister_push_device(Some(push_id)).await {
                 error!("Unable to unregister device from push relay: {e:?}");
             }
-        }
-        if !overflow.is_empty()
-            && let Err(e) = queue_overflow_push_unregistrations(overflow).await
-        {
-            error!("Unable to queue remaining push unregistrations: {e:?}");
         }
     };
     if let Some(ctx) = ctx {

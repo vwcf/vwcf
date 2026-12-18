@@ -57,6 +57,7 @@ async fn login(
 
     let login_result = match data.grant_type.as_ref() {
         "refresh_token" => {
+            crate::ratelimit::check_limit_login(&client_header.ip.ip).await?;
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }

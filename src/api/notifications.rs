@@ -53,29 +53,21 @@ const MAX_TRACKED_PING_WINDOWS: usize = 256;
 /// Dedicated Durable Object name used to drain overflow push-relay unregistrations across
 /// bounded `alarm()` batches so no push registration is ever discarded when >40 devices exist.
 pub(crate) const PUSH_CLEANUP_HUB_NAME: &str = "push-cleanup";
-const PENDING_PUSH_UNREG_KEY: &str = "pending_push_unreg";
-const MAX_QUEUED_PUSH_UNREG: usize = 2_000;
+const PENDING_PUSH_UNREG_PREFIX: &str = "push_unreg:";
+const MAX_PUSH_UNREG_RETRIES: u32 = 5;
+const DO_STORAGE_BATCH_LIMIT: usize = 128;
 
-fn merge_pending_push_unreg(mut existing: Vec<String>, incoming: Vec<String>) -> Vec<String> {
-    let mut seen: std::collections::HashSet<String> = existing.iter().cloned().collect();
-    for id in incoming {
-        if existing.len() >= MAX_QUEUED_PUSH_UNREG {
-            break;
-        }
-        if !id.is_empty() && seen.insert(id.clone()) {
-            existing.push(id);
-        }
+fn push_unreg_storage_key(push_id: &str) -> Option<String> {
+    if push_id.is_empty() {
+        None
+    } else {
+        Some(format!("{PENDING_PUSH_UNREG_PREFIX}{push_id}"))
     }
-    existing
 }
 
-fn split_push_unreg_batch(mut pending: Vec<String>, batch_size: usize) -> (Vec<String>, Vec<String>) {
-    if pending.len() <= batch_size {
-        (pending, Vec::new())
-    } else {
-        let rest = pending.split_off(batch_size);
-        (pending, rest)
-    }
+fn push_unreg_retry_delay_secs(attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(4);
+    5_i64 << shift
 }
 
 #[derive(Default)]
@@ -299,8 +291,9 @@ mod hub {
     use worker::{DurableObject, Method, State, WebSocket, WebSocketIncomingMessage, WebSocketPair, durable_object};
 
     use super::{
-        INITIAL_RESPONSE, MAX_WS_INCOMING_BYTES, PENDING_PUSH_UNREG_KEY, PING, PingRateLimiter, is_initial_message,
-        merge_pending_push_unreg, split_push_unreg_batch, valid_close_code,
+        DO_STORAGE_BATCH_LIMIT, INITIAL_RESPONSE, MAX_PUSH_UNREG_RETRIES, MAX_WS_INCOMING_BYTES,
+        PENDING_PUSH_UNREG_PREFIX, PING, PingRateLimiter, is_initial_message, push_unreg_retry_delay_secs,
+        push_unreg_storage_key, valid_close_code,
     };
     use crate::{
         api::push::{MAX_PUSH_UNREGISTER_PER_REQUEST, unregister_push_device_with_env},
@@ -575,23 +568,28 @@ mod hub {
                     let Ok(incoming) = serde_json::from_slice::<Vec<String>>(&body) else {
                         return worker::Response::error("Invalid push unregister payload", 400);
                     };
-                    if incoming.is_empty() {
-                        return worker::Response::empty();
-                    }
-                    let existing: Vec<String> = match self.state.storage().get(PENDING_PUSH_UNREG_KEY).await {
-                        Ok(v) => v.unwrap_or_default(),
-                        Err(e) => {
-                            error!("Error loading pending push unregistrations: {e}");
-                            return worker::Response::error("Failed to load push unregistration queue", 500);
+                    let mut unique_keys: Vec<String> = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for id in incoming {
+                        if let Some(key) = push_unreg_storage_key(&id)
+                            && seen.insert(key.clone())
+                        {
+                            unique_keys.push(key);
                         }
-                    };
-                    let merged = merge_pending_push_unreg(existing, incoming);
-                    if merged.is_empty() {
+                    }
+                    if unique_keys.is_empty() {
                         return worker::Response::empty();
                     }
-                    if let Err(e) = self.state.storage().put(PENDING_PUSH_UNREG_KEY, &merged).await {
-                        error!("Error persisting overflow push unregistrations: {e}");
-                        return worker::Response::error("Failed to queue push unregistrations", 500);
+                    // Store each pending push ID under its own key (`push_unreg:<id>`) in bounded
+                    // 128-key transactions so concurrent queue requests and alarm drains never
+                    // overwrite each other and there is no single-key value size cap.
+                    for chunk in unique_keys.chunks(DO_STORAGE_BATCH_LIMIT) {
+                        let batch: std::collections::BTreeMap<&str, u32> =
+                            chunk.iter().map(|k| (k.as_str(), 0u32)).collect();
+                        if let Err(e) = self.state.storage().put_multiple(batch).await {
+                            error!("Error persisting overflow push unregistrations: {e}");
+                            return worker::Response::error("Failed to queue push unregistrations", 500);
+                        }
                     }
                     self.pending_push_known.set(true);
                     self.has_pending_push.set(true);
@@ -628,38 +626,88 @@ mod hub {
 
             let mut push_reschedule_at: Option<DateTime<Utc>> = None;
             if !has_sockets && (!self.pending_push_known.get() || self.has_pending_push.get()) {
-                match self.state.storage().get::<Vec<String>>(PENDING_PUSH_UNREG_KEY).await {
-                    Ok(None) => {
-                        self.pending_push_known.set(true);
-                        self.has_pending_push.set(false);
-                    }
-                    Ok(Some(pending)) if pending.is_empty() => {
-                        drop(self.state.storage().delete(PENDING_PUSH_UNREG_KEY).await);
-                        self.pending_push_known.set(true);
-                        self.has_pending_push.set(false);
-                    }
-                    Ok(Some(pending)) => {
-                        let (batch, remaining) = split_push_unreg_batch(pending, MAX_PUSH_UNREGISTER_PER_REQUEST);
-                        for id in batch {
-                            if let Err(e) = unregister_push_device_with_env(&self.env, &PushId::from(id)).await {
-                                error!("Unable to unregister queued device from push relay: {e:?}");
+                let opts = worker::ListOptions::new()
+                    .prefix(PENDING_PUSH_UNREG_PREFIX)
+                    .limit(MAX_PUSH_UNREGISTER_PER_REQUEST + 1);
+                match self.state.storage().list_with_options(opts).await {
+                    Ok(map) => {
+                        let mut entries: Vec<(String, u32)> = Vec::new();
+                        for pair in map.entries().into_iter().flatten() {
+                            let arr = js_sys::Array::from(&pair);
+                            if let Some(key) = arr.get(0).as_string() {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "Attempt counter is a small non-negative integer"
+                                )]
+                                let attempts = arr.get(1).as_f64().map_or(0, |v| v.max(0.0) as u32);
+                                entries.push((key, attempts));
                             }
                         }
-                        if remaining.is_empty() {
-                            drop(self.state.storage().delete(PENDING_PUSH_UNREG_KEY).await);
+                        if entries.is_empty() {
                             self.pending_push_known.set(true);
                             self.has_pending_push.set(false);
                         } else {
-                            if let Err(e) = self.state.storage().put(PENDING_PUSH_UNREG_KEY, &remaining).await {
-                                error!("Error saving remaining push unregistrations: {e}");
+                            let has_more = entries.len() > MAX_PUSH_UNREGISTER_PER_REQUEST;
+                            entries.truncate(MAX_PUSH_UNREGISTER_PER_REQUEST);
+                            let mut to_delete: Vec<String> = Vec::new();
+                            let mut to_retry: std::collections::BTreeMap<String, u32> =
+                                std::collections::BTreeMap::new();
+                            let mut min_retry_attempts: Option<u32> = None;
+
+                            for (key, attempts) in entries {
+                                let Some(raw_id) = key.strip_prefix(PENDING_PUSH_UNREG_PREFIX) else {
+                                    to_delete.push(key);
+                                    continue;
+                                };
+                                match unregister_push_device_with_env(&self.env, &PushId::from(raw_id.to_owned())).await
+                                {
+                                    Ok(()) => to_delete.push(key),
+                                    Err(e) => {
+                                        let next_attempts = attempts.saturating_add(1);
+                                        if next_attempts >= MAX_PUSH_UNREG_RETRIES {
+                                            error!(
+                                                "Dropping push unregistration after {MAX_PUSH_UNREG_RETRIES} failed attempts: {e:?}"
+                                            );
+                                            to_delete.push(key);
+                                        } else {
+                                            warn!("Retrying failed push unregistration later: {e:?}");
+                                            min_retry_attempts = Some(
+                                                min_retry_attempts.map_or(next_attempts, |m| m.min(next_attempts)),
+                                            );
+                                            to_retry.insert(key, next_attempts);
+                                        }
+                                    }
+                                }
                             }
+
+                            if !to_delete.is_empty()
+                                && let Err(e) = self.state.storage().delete_multiple(to_delete).await
+                            {
+                                error!("Error deleting completed push unregistrations: {e}");
+                            }
+                            if !to_retry.is_empty()
+                                && let Err(e) = self.state.storage().put_multiple(&to_retry).await
+                            {
+                                error!("Error persisting retry state for push unregistrations: {e}");
+                            }
+
                             self.pending_push_known.set(true);
-                            self.has_pending_push.set(true);
-                            push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(1));
+                            if has_more {
+                                self.has_pending_push.set(true);
+                                push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(1));
+                            } else if let Some(min_attempts) = min_retry_attempts {
+                                self.has_pending_push.set(true);
+                                push_reschedule_at = Some(
+                                    Utc::now() + chrono::TimeDelta::seconds(push_unreg_retry_delay_secs(min_attempts)),
+                                );
+                            } else {
+                                self.has_pending_push.set(false);
+                            }
                         }
                     }
                     Err(e) => {
-                        error!("Error loading queued push unregistrations in alarm: {e}");
+                        error!("Error listing queued push unregistrations in alarm: {e}");
                         push_reschedule_at = Some(Utc::now() + chrono::TimeDelta::seconds(5));
                     }
                 }
@@ -1417,19 +1465,13 @@ mod tests {
     }
 
     #[test]
-    fn overflow_push_unreg_queue_deduplicates_and_drains_in_bounded_batches() {
-        let merged = merge_pending_push_unreg(
-            vec!["p1".to_owned(), "p2".to_owned()],
-            vec!["p2".to_owned(), String::new(), "p3".to_owned(), "p1".to_owned(), "p4".to_owned()],
-        );
-        assert_eq!(merged, vec!["p1", "p2", "p3", "p4"]);
-
-        let (batch1, rest1) = split_push_unreg_batch(merged, 2);
-        assert_eq!(batch1, vec!["p1", "p2"]);
-        assert_eq!(rest1, vec!["p3", "p4"]);
-
-        let (batch2, rest2) = split_push_unreg_batch(rest1, 2);
-        assert_eq!(batch2, vec!["p3", "p4"]);
-        assert!(rest2.is_empty());
+    fn push_unreg_key_and_backoff_helpers() {
+        assert_eq!(push_unreg_storage_key(""), None);
+        assert_eq!(push_unreg_storage_key("abc-123").as_deref(), Some("push_unreg:abc-123"));
+        assert_eq!(push_unreg_retry_delay_secs(1), 5);
+        assert_eq!(push_unreg_retry_delay_secs(2), 10);
+        assert_eq!(push_unreg_retry_delay_secs(3), 20);
+        assert_eq!(push_unreg_retry_delay_secs(4), 40);
+        assert_eq!(push_unreg_retry_delay_secs(10), 80);
     }
 }

@@ -605,6 +605,16 @@ struct RelationsData {
 const MAX_IMPORT_CIPHERS: usize = 5_000;
 const MAX_IMPORT_FOLDERS: usize = 1_000;
 const MAX_IMPORT_FOLDER_RELATIONSHIPS: usize = 5_000;
+/// Maximum cipher IDs accepted in a single bulk move/delete/restore/archive request (~195 KiB of
+/// JSON UUIDs, well below the 1 MiB `Json<T>` cap) so bulk operations stay within D1/CPU budgets.
+const MAX_BULK_CIPHER_IDS: usize = 5_000;
+
+fn validate_bulk_cipher_ids(count: usize) -> EmptyResult {
+    if count > MAX_BULK_CIPHER_IDS {
+        err!("Too many ciphers selected in a single request", format!("count={count}, max={MAX_BULK_CIPHER_IDS}"));
+    }
+    Ok(())
+}
 
 fn validate_import_bounds(ciphers: usize, folders: usize, relationships: usize) -> EmptyResult {
     if ciphers > MAX_IMPORT_CIPHERS || folders > MAX_IMPORT_FOLDERS || relationships > MAX_IMPORT_FOLDER_RELATIONSHIPS {
@@ -1539,6 +1549,7 @@ async fn move_cipher_selected(
     nt: Notify,
 ) -> EmptyResult {
     let data = data.into_inner();
+    validate_bulk_cipher_ids(data.ids.len())?;
 
     if let Some(ref folder_id) = data.folder_id
         && Folder::find_by_uuid_and_user(folder_id, &headers.user.uuid, &conn).await.is_none()
@@ -1707,6 +1718,7 @@ async fn delete_multiple_ciphers(
     nt: Notify,
 ) -> EmptyResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     if !ids.is_empty() {
         let ciphers = Cipher::find_by_uuids(&ids, &conn).await?;
         if ciphers.len() != ids.len() {
@@ -1802,6 +1814,7 @@ async fn restore_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -1913,6 +1926,7 @@ async fn archive_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -1955,6 +1969,7 @@ async fn unarchive_multiple_ciphers(
     nt: &Notify,
 ) -> JsonResult {
     let ids: Vec<CipherId> = data.into_inner().ids.into_iter().collect();
+    validate_bulk_cipher_ids(ids.len())?;
     let mut ciphers_json: Vec<Value> = Vec::with_capacity(ids.len());
 
     if !ids.is_empty() {
@@ -2065,5 +2080,7 @@ mod tests {
         assert!(validate_import_bounds(MAX_IMPORT_CIPHERS + 1, 0, 0).is_err());
         assert!(validate_import_bounds(0, MAX_IMPORT_FOLDERS + 1, 0).is_err());
         assert!(validate_import_bounds(0, 0, MAX_IMPORT_FOLDER_RELATIONSHIPS + 1).is_err());
+        assert!(validate_bulk_cipher_ids(MAX_BULK_CIPHER_IDS).is_ok());
+        assert!(validate_bulk_cipher_ids(MAX_BULK_CIPHER_IDS + 1).is_err());
     }
 }

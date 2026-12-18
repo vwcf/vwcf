@@ -1699,9 +1699,12 @@ pub async fn prelogin(data: Json<PreloginData>, conn: DbConn) -> JsonResult {
     })))
 }
 
-// Change the KDF Iterations if necessary
+// Change the KDF Iterations if necessary (also migrates legacy accounts above MAX_PASSWORD_ITERATIONS
+// down to the configured iteration count on successful login without locking them out).
 pub async fn kdf_upgrade(user: &mut User, pwd_hash: &str, conn: &DbConn) -> ApiResult<()> {
-    if user.password_iterations < CONFIG.password_iterations() {
+    if user.password_iterations < CONFIG.password_iterations()
+        || user.password_iterations > crate::config::MAX_PASSWORD_ITERATIONS
+    {
         let old_password_hash = user.password_hash.clone();
         let old_salt = user.salt.clone();
         user.password_iterations = CONFIG.password_iterations();
@@ -1874,39 +1877,49 @@ async fn put_clear_device_token(device_id: DeviceId, headers: HeaderMap, ip: Cli
         };
     }
 
-    // Atomically read active mobile push UUIDs and clear stored push tokens/UUIDs in one D1 batch
-    // so relay outages never leave tokens in D1 and there is no race window between read and clear.
-    let queries = match &auth_user_id {
-        Some(uid) => vec![
-            Device::find_push_uuids_by_uuid_and_user_query(&device_id, uid, &conn),
-            Device::clear_push_token_by_uuid_and_user_query(&device_id, uid, &conn),
-        ],
-        None => vec![
-            Device::find_push_uuids_by_uuid_query(&device_id, &conn),
-            Device::clear_push_token_by_uuid_query(&device_id, &conn),
-        ],
+    let push_ids = if let Some(uid) = &auth_user_id {
+        // Authenticated clear targets `(uuid, user_uuid)` (primary key: at most 1 row).
+        let results = conn
+            .batch_results(vec![
+                Device::find_push_uuids_by_uuid_and_user_query(&device_id, uid, &conn),
+                Device::clear_push_token_by_uuid_and_user_query(&device_id, uid, &conn),
+            ])
+            .await
+            .map_res("Error clearing device push token")?;
+        Device::push_uuids_from_result(&results[0])?
+    } else {
+        // Unauthenticated clear may match multiple rows; persist any overflow (>40) to the
+        // cleanup Durable Object *before* clearing D1 so a queue failure never strands tokens.
+        let initial = conn
+            .batch_results(vec![Device::find_push_uuids_by_uuid_query(&device_id, &conn)])
+            .await
+            .map_res("Error loading device push tokens")?;
+        let pre_ids = Device::push_uuids_from_result(&initial[0])?;
+        if pre_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+            queue_overflow_push_unregistrations(&pre_ids[MAX_PUSH_UNREGISTER_PER_REQUEST..]).await?;
+        }
+        let results = conn
+            .batch_results(vec![
+                Device::find_push_uuids_by_uuid_query(&device_id, &conn),
+                Device::clear_push_token_by_uuid_query(&device_id, &conn),
+            ])
+            .await
+            .map_res("Error clearing device push token")?;
+        let mut all_ids = Device::push_uuids_from_result(&results[0])?;
+        if all_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
+            let overflow = all_ids.split_off(MAX_PUSH_UNREGISTER_PER_REQUEST);
+            queue_overflow_push_unregistrations(&overflow).await?;
+        }
+        all_ids
     };
-    let results = conn.batch_results(queries).await.map_res("Error clearing device push token")?;
-    let push_ids = Device::push_uuids_from_result(&results[0])?;
 
     let mut first_err = None;
-    let (immediate, overflow) = if push_ids.len() > MAX_PUSH_UNREGISTER_PER_REQUEST {
-        push_ids.split_at(MAX_PUSH_UNREGISTER_PER_REQUEST)
-    } else {
-        (push_ids.as_slice(), &[][..])
-    };
-    for push_id in immediate {
+    for push_id in &push_ids {
         if let Err(e) = unregister_push_device(Some(push_id)).await
             && first_err.is_none()
         {
             first_err = Some(e);
         }
-    }
-    if !overflow.is_empty()
-        && let Err(e) = queue_overflow_push_unregistrations(overflow).await
-        && first_err.is_none()
-    {
-        first_err = Some(e);
     }
 
     if let Some(e) = first_err {
