@@ -33,7 +33,7 @@ use crate::{
     mail, util,
 };
 
-// SSO and API key login are not ported yet.
+// SSO is not ported yet.
 pub fn routes() -> Router {
     Router::new()
         .route("/connect/token", post(login))
@@ -73,6 +73,13 @@ async fn login(
             check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
 
             password_login(data, &mut user_id, &conn, &client_header.ip).await
+        }
+        "client_credentials" => {
+            check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
+            check_is_some(data.client_secret.as_ref(), "client_secret cannot be blank")?;
+            check_is_some(data.scope.as_ref(), "scope cannot be blank")?;
+
+            api_key_login(data, &mut user_id, &conn, &client_header.ip).await
         }
         "authorization_code" => err!("SSO sign-in is not available"),
         "send_access" => {
@@ -313,28 +320,7 @@ async fn authenticated_response(
     let was_new = device.is_new();
 
     if was_new {
-        if CONFIG.mail_enabled() {
-            let now = Utc::now().naive_utc();
-            if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
-                error!("Error sending new device email: {e:#?}");
-
-                if CONFIG.require_device_email() {
-                    err!(
-                        "Could not send login notification email. Please contact your administrator.",
-                        ErrorEvent {
-                            event: EventType::UserFailedLogIn
-                        }
-                    )
-                }
-            }
-        } else if CONFIG.require_device_email() {
-            err!(
-                "Could not send login notification email. Please contact your administrator.",
-                ErrorEvent {
-                    event: EventType::UserFailedLogIn
-                }
-            )
-        }
+        send_new_device_email_if_needed(user, device, ip).await?;
     }
 
     let twofactor_token = if let Some(auth_request_id) = auth_request_id {
@@ -395,7 +381,7 @@ async fn authenticated_response(
         // `twofactor_remember` after 2FA and device email checks pass.
         let results = conn
             .batch_results(vec![
-                device.insert_if_missing_query(&user.security_stamp, conn),
+                device.insert_if_missing_query(&user.security_stamp, None, conn),
                 device.touch_with_remember_query(&user.security_stamp, twofactor_remember.as_ref(), None, conn),
             ])
             .await
@@ -445,37 +431,7 @@ async fn authenticated_response(
 
     let master_password_policy = identity_master_password_policy(user, conn);
 
-    let has_master_password = !user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "Kdf": {
-                "KdfType": user.client_kdf_type,
-                "Iterations": user.client_kdf_iter,
-                "Memory": user.client_kdf_memory,
-                "Parallelism": user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "MasterKeyEncryptedUserKey": user.akey,
-            "MasterKeyWrappedUserKey": user.akey,
-            "Salt": user.email
-        })
-    } else {
-        Value::Null
-    };
-
-    let account_keys = if user.private_key.is_some() {
-        json!({
-            "publicKeyEncryptionKeyPair": {
-                "wrappedPrivateKey": user.private_key,
-                "publicKey": user.public_key,
-                "Object": "publicKeyEncryptionKeyPair"
-            },
-            "Object": "privateKeys"
-        })
-    } else {
-        Value::Null
-    };
+    let (has_master_password, master_password_unlock, account_keys) = user_decryption_and_keys(user);
 
     let mut result = json!({
         "access_token": access_token,
@@ -510,7 +466,204 @@ async fn authenticated_response(
     Ok(Json(result))
 }
 
+async fn send_new_device_email_if_needed(user: &User, device: &Device, ip: &ClientIp) -> EmptyResult {
+    if CONFIG.mail_enabled() {
+        let now = Utc::now().naive_utc();
+        if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
+            error!("Error sending new device email: {e:#?}");
+
+            if CONFIG.require_device_email() {
+                err!(
+                    "Could not send login notification email. Please contact your administrator.",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn
+                    }
+                )
+            }
+        }
+    } else if CONFIG.require_device_email() {
+        err!(
+            "Could not send login notification email. Please contact your administrator.",
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+    Ok(())
+}
+
+fn user_decryption_and_keys(user: &User) -> (bool, Value, Value) {
+    let has_master_password = !user.password_hash.is_empty();
+    let master_password_unlock = if has_master_password {
+        json!({
+            "Kdf": {
+                "KdfType": user.client_kdf_type,
+                "Iterations": user.client_kdf_iter,
+                "Memory": user.client_kdf_memory,
+                "Parallelism": user.client_kdf_parallelism
+            },
+            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
+            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
+            "MasterKeyEncryptedUserKey": user.akey,
+            "MasterKeyWrappedUserKey": user.akey,
+            "Salt": user.email
+        })
+    } else {
+        Value::Null
+    };
+
+    let account_keys = if user.private_key.is_some() {
+        json!({
+            "publicKeyEncryptionKeyPair": {
+                "wrappedPrivateKey": user.private_key,
+                "publicKey": user.public_key,
+                "Object": "publicKeyEncryptionKeyPair"
+            },
+            "Object": "privateKeys"
+        })
+    } else {
+        Value::Null
+    };
+
+    (has_master_password, master_password_unlock, account_keys)
+}
+
+async fn api_key_login(data: ConnectData, user_id: &mut Option<UserId>, conn: &DbConn, ip: &ClientIp) -> JsonResult {
+    // Ratelimit the login
+    crate::ratelimit::check_limit_login(&ip.ip).await?;
+
+    // Validate scope
+    match data.scope.as_ref() {
+        Some(scope) if scope == &AuthMethod::UserApiKey.scope() => {
+            // Like upstream, only the user API key logs in a device
+            check_is_some(data.device_identifier.as_ref(), "device_identifier cannot be blank")?;
+            check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
+            check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
+
+            user_api_key_login(data, user_id, conn, ip).await
+        }
+        Some(scope) if scope == &AuthMethod::OrgApiKey.scope() => {
+            // Organization API key login is not ported yet.
+            err!("Scope not supported")
+        }
+        _ => err!("Scope not supported"),
+    }
+}
+
+async fn user_api_key_login(
+    data: ConnectData,
+    user_id: &mut Option<UserId>,
+    conn: &DbConn,
+    ip: &ClientIp,
+) -> JsonResult {
+    // Get the user via the client_id
+    let client_id = data.client_id.as_ref().unwrap();
+    let Some(client_user_id) = client_id.strip_prefix("user.").filter(|s| !s.is_empty()) else {
+        err!("Malformed client_id", format!("IP: {}.", ip.ip))
+    };
+    let client_user_id: UserId = client_user_id.into();
+    let Some(user) = User::find_by_uuid(&client_user_id, conn).await else {
+        err!("Invalid client_id", format!("IP: {}.", ip.ip))
+    };
+
+    // Set the user_id here to be passed back used for event logging.
+    *user_id = Some(user.uuid.clone());
+
+    // Check API key before disabled status so callers cannot probe account status without a valid key.
+    // Note that API key logins bypass 2FA.
+    let client_secret = data.client_secret.as_ref().unwrap();
+    if !user.check_valid_api_key(client_secret) {
+        err!(
+            "Incorrect client_secret",
+            format!("IP: {}. Username: {}.", ip.ip, user.email.escape_debug()),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    // Check if the user is disabled
+    if !user.enabled {
+        err!(
+            "This user has been disabled (API key login)",
+            format!("IP: {}. Username: {}.", ip.ip, user.email.escape_debug()),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    let (mut device, device_persisted) = get_device(&data, conn, &user).await?;
+    let was_new = device.is_new();
+
+    if was_new {
+        send_new_device_email_if_needed(&user, &device, ip).await?;
+    }
+
+    let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
+    let access_token = access_claims.token().await;
+
+    // Persist device atomically while guarding `enabled`, `security_stamp`, and `api_key` so
+    // concurrent API key rotation aborts an in-flight login without clobbering concurrent tokens.
+    let touch_result = if device_persisted {
+        device.touch_for_api_key(&user.security_stamp, client_secret, conn).await?
+    } else {
+        let results = conn
+            .batch_results(vec![
+                device.insert_if_missing_query(&user.security_stamp, Some(client_secret), conn),
+                device.touch_for_api_key_query(&user.security_stamp, client_secret, conn),
+            ])
+            .await
+            .map_res("Error saving new device")?;
+        Device::persisted_remember_row(&results[1])?
+    };
+
+    if !matches!(touch_result, DeviceTouchResult::Updated { .. }) {
+        err!(
+            "Invalid client_id",
+            format!(
+                "IP: {}. Username: {}. User disabled or device removed during API key login.",
+                ip.ip,
+                user.email.escape_debug()
+            ),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    info!("User {} logged in successfully via API key. IP: {}", user.email.escape_debug(), ip.ip);
+
+    let (has_master_password, master_password_unlock, account_keys) = user_decryption_and_keys(&user);
+
+    // Note: No refresh_token is returned. The CLI just repeats the
+    // client_credentials login flow when the existing token expires.
+    let result = json!({
+        "access_token": access_token,
+        "expires_in": access_claims.expires_in(),
+        "token_type": "Bearer",
+        "Key": user.akey,
+        "PrivateKey": user.private_key,
+
+        "Kdf": user.client_kdf_type,
+        "KdfIterations": user.client_kdf_iter,
+        "KdfMemory": user.client_kdf_memory,
+        "KdfParallelism": user.client_kdf_parallelism,
+        "ForcePasswordReset": false,
+        "scope": AuthMethod::UserApiKey.scope(),
+        "AccountKeys": account_keys,
+        "UserDecryptionOptions": {
+            "HasMasterPassword": has_master_password,
+            "MasterPasswordUnlock": master_password_unlock,
+            "Object": "userDecryptionOptions"
+        },
+    });
+
+    Ok(Json(result))
+}
+
 async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<(Device, bool)> {
+    const MAX_DEVICE_ID_LEN: usize = 255;
     const MAX_DEVICE_NAME_LEN: usize = 255;
 
     // On iOS, device_type sends "iOS", on others it sends a number
@@ -518,6 +671,15 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
     let device_id = data.device_identifier.clone().expect("No device id provided");
     let device_name = data.device_name.clone().expect("No device name provided");
+    if device_id.as_ref().trim().is_empty() {
+        err!("device_identifier cannot be blank");
+    }
+    if device_id.as_ref().chars().count() > MAX_DEVICE_ID_LEN {
+        err!("Device identifier is too long");
+    }
+    if device_name.trim().is_empty() {
+        err!("device_name cannot be blank");
+    }
     if device_name.chars().count() > MAX_DEVICE_NAME_LEN {
         err!("Device name is too long");
     }
@@ -971,6 +1133,8 @@ struct ConnectData {
     // Needed for grant_type = "password" | "client_credentials"
     #[serde(alias = "clientid")]
     client_id: Option<String>, // web, cli, desktop, browser, mobile
+    #[serde(alias = "clientsecret")]
+    client_secret: Option<String>,
     password: Option<String>,
     scope: Option<String>,
     username: Option<String>,
@@ -1045,5 +1209,28 @@ mod tests {
         let bool_form = "grant_type=password&twofactorremember=true";
         let data: ConnectData = serde_urlencoded::from_str(bool_form).unwrap();
         assert_eq!(data.two_factor_remember, Some(1));
+    }
+
+    #[test]
+    fn connect_data_deserializes_client_credentials_fields() {
+        let snake = "grant_type=client_credentials&client_id=user.abc&client_secret=sec123&scope=api&device_identifier=dev-1&device_name=cli&device_type=10";
+        let data: ConnectData = serde_urlencoded::from_str(snake).unwrap();
+        assert_eq!(data.grant_type, "client_credentials");
+        assert_eq!(data.client_id.as_deref(), Some("user.abc"));
+        assert_eq!(data.client_secret.as_deref(), Some("sec123"));
+        assert_eq!(data.scope.as_deref(), Some("api"));
+        assert_eq!(data.device_identifier.as_ref().map(|d| d.as_ref().as_str()), Some("dev-1"));
+        assert_eq!(data.device_name.as_deref(), Some("cli"));
+        assert_eq!(data.device_type.as_deref(), Some("10"));
+
+        let alias = "granttype=client_credentials&clientid=user.xyz&clientsecret=sec456&scope=api&deviceidentifier=dev-2&devicename=cli2&devicetype=11";
+        let data: ConnectData = serde_urlencoded::from_str(alias).unwrap();
+        assert_eq!(data.grant_type, "client_credentials");
+        assert_eq!(data.client_id.as_deref(), Some("user.xyz"));
+        assert_eq!(data.client_secret.as_deref(), Some("sec456"));
+        assert_eq!(data.scope.as_deref(), Some("api"));
+        assert_eq!(data.device_identifier.as_ref().map(|d| d.as_ref().as_str()), Some("dev-2"));
+        assert_eq!(data.device_name.as_deref(), Some("cli2"));
+        assert_eq!(data.device_type.as_deref(), Some("11"));
     }
 }

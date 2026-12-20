@@ -50,7 +50,7 @@
     }
   ],
   "triggers": {
-    // Purge expired Sends, auth requests, and 2FA challenges/Duo contexts every hour
+    // Purge expired Sends, trashed ciphers, auth requests, and 2FA challenges/Duo contexts every hour
     "crons": ["0 * * * *"]
   },
   "ratelimits": [

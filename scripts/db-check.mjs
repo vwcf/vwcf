@@ -70,6 +70,7 @@ try {
       // Verify every hot query uses an index instead of a full-table SCAN.
       const hotQueries = [
         ['ciphers by user', "SELECT * FROM ciphers WHERE user_uuid = 'u1' AND organization_uuid IS NULL"],
+        ['ciphers trash purge', "SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < '2026-01-01' LIMIT 90"],
         ['attachments by user join', "SELECT a.* FROM attachments a JOIN ciphers c ON a.cipher_uuid = c.uuid WHERE c.user_uuid = 'u1'"],
         ['folders by user', "SELECT * FROM folders WHERE user_uuid = 'u1'"],
         ['folders_ciphers by folder', "DELETE FROM folders_ciphers WHERE folder_uuid = 'f1'"],

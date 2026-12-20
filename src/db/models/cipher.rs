@@ -1,6 +1,10 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Write};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use serde_json::Value;
 
@@ -889,6 +893,150 @@ impl Cipher {
         Ok(())
     }
 
+    /// Purge all ciphers that are old enough to be auto-deleted, in bounded batches so a large
+    /// backlog drains across hourly cron ticks instead of exhausting D1/R2/CPU quotas.
+    pub async fn purge_trash(conn: &DbConn) {
+        const PURGE_BATCH_SIZE: usize = MAX_IN_PARAMS;
+        const MAX_PURGE_BATCHES: usize = 5;
+
+        #[derive(Deserialize)]
+        struct CandidateRow {
+            uuid: CipherId,
+        }
+        #[derive(Deserialize)]
+        struct PurgedCipherRow {
+            #[allow(dead_code, reason = "Only user_uuid is needed to bump revisions")]
+            uuid: CipherId,
+            user_uuid: Option<UserId>,
+        }
+
+        let Some(auto_delete_days) = crate::config::trash_auto_delete_days_for_scheduled() else {
+            debug!("trash_auto_delete_days is not configured or set to 0, skipping");
+            return;
+        };
+
+        let now = Utc::now().naive_utc();
+        let Some(dt) = trash_purge_cutoff(now, auto_delete_days) else {
+            error!("Unable to calculate trash purge date!");
+            return;
+        };
+
+        let capture_r2 = storage::is_configured();
+        let mut user_ids: HashSet<UserId> = HashSet::new();
+        let mut r2_keys: Vec<String> = Vec::new();
+
+        for _ in 0..MAX_PURGE_BATCHES {
+            let candidates: Vec<CandidateRow> = match conn
+                .query("SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ?1 LIMIT ?2")
+                .bind(dt)
+                .bind(i32::try_from(PURGE_BATCH_SIZE).unwrap_or(90))
+                .all()
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    error!("Error finding trashed ciphers to purge: {e:?}");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
+            }
+
+            let candidate_ids: Vec<CipherId> = candidates.into_iter().map(|r| r.uuid).collect();
+            let ph = placeholders(candidate_ids.len());
+            let mut queries = Vec::with_capacity(usize::from(capture_r2) + 6);
+
+            let bind_dt_and_ids = |sql: String| {
+                let mut q = conn.query(sql).bind(dt);
+                for id in &candidate_ids {
+                    q = q.bind(id);
+                }
+                q
+            };
+
+            if capture_r2 {
+                queries.push(bind_dt_and_ids(format!(
+                    "SELECT attachments.cipher_uuid, attachments.id FROM attachments
+                     INNER JOIN ciphers ON ciphers.uuid = attachments.cipher_uuid
+                     WHERE ciphers.deleted_at IS NOT NULL AND ciphers.deleted_at < ?
+                       AND attachments.cipher_uuid IN ({ph})"
+                )));
+            }
+            for table in ["folders_ciphers", "ciphers_collections", "attachments", "favorites", "archives"] {
+                queries.push(bind_dt_and_ids(format!(
+                    "DELETE FROM {table} WHERE cipher_uuid IN (
+                        SELECT uuid FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? AND uuid IN ({ph})
+                    )"
+                )));
+            }
+            queries.push(bind_dt_and_ids(format!(
+                "DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? AND uuid IN ({ph})
+                 RETURNING uuid, user_uuid"
+            )));
+
+            let results = match conn.batch_results(queries).await {
+                Ok(results) => results,
+                Err(e) => {
+                    error!("Error purging trashed ciphers: {e:?}");
+                    break;
+                }
+            };
+
+            let purged: Vec<PurgedCipherRow> = match results.last().map(rows).transpose() {
+                Ok(Some(rows)) => rows,
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    error!("Error reading purged cipher rows: {e:?}");
+                    Vec::new()
+                }
+            };
+            user_ids.extend(purged.into_iter().filter_map(|r| r.user_uuid));
+
+            if capture_r2 {
+                match Attachment::keys_from_result(&results[0]) {
+                    Ok(keys) => r2_keys.extend(keys),
+                    Err(e) => warn!("Error reading R2 attachment keys after trash purge: {e:?}"),
+                }
+            }
+
+            if candidate_ids.len() < PURGE_BATCH_SIZE {
+                break;
+            }
+        }
+
+        if !user_ids.is_empty() {
+            let rev_now = Utc::now().naive_utc();
+            let user_list: Vec<UserId> = user_ids.into_iter().collect();
+            let mut rev_queries = Vec::new();
+            for chunk in user_list.chunks(MAX_IN_PARAMS) {
+                let mut q = conn
+                    .query(format!(
+                        "UPDATE users
+                         SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+                         WHERE uuid IN ({})",
+                        placeholders(chunk.len())
+                    ))
+                    .bind(rev_now)
+                    .bind(rev_now);
+                for uid in chunk {
+                    q = q.bind(uid);
+                }
+                rev_queries.push(q);
+            }
+            if let Err(e) = conn.batch(rev_queries).await {
+                warn!("Error updating user revisions after trash purge: {e:?}");
+            }
+        }
+
+        if capture_r2
+            && !r2_keys.is_empty()
+            && let Err(e) = storage::delete_keys(&r2_keys).await
+        {
+            warn!("Error deleting R2 attachments after trash purge: {e:?}");
+        }
+    }
+
     pub fn move_to_folder_queries<'a>(
         &self,
         folder_uuid: Option<&FolderId>,
@@ -1399,4 +1547,20 @@ mod tests {
         assert_eq!(json["passwordHistory"][0]["lastUsedDate"], "2023-11-14T22:13:20.000000Z");
         assert!(json["secureNote"].is_null());
     }
+
+    #[test]
+    fn trash_purge_cutoff_computes_expected_threshold() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap().naive_utc();
+        assert_eq!(trash_purge_cutoff(now, 0), None);
+        assert_eq!(trash_purge_cutoff(now, 1), Some(now - TimeDelta::days(1)));
+        assert_eq!(trash_purge_cutoff(now, 30), Some(now - TimeDelta::days(30)));
+        assert_eq!(trash_purge_cutoff(now, u16::MAX), Some(now - TimeDelta::days(i64::from(u16::MAX))));
+    }
+}
+
+fn trash_purge_cutoff(now: NaiveDateTime, auto_delete_days: u16) -> Option<NaiveDateTime> {
+    if auto_delete_days == 0 {
+        return None;
+    }
+    TimeDelta::try_days(i64::from(auto_delete_days)).and_then(|days| now.checked_sub_signed(days))
 }

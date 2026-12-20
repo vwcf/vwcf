@@ -178,6 +178,7 @@ jobs:
           WORKER_YUBICO_SECRET_KEY: ${{ secrets.WORKER_YUBICO_SECRET_KEY }}
           WORKER_DUO_SKEY: ${{ secrets.WORKER_DUO_SKEY }}
           WORKER_SMTP_PASSWORD: ${{ secrets.WORKER_SMTP_PASSWORD }}
+          WORKER_HIBP_API_KEY: ${{ secrets.WORKER_HIBP_API_KEY }}
           WORKER_NAME: ${{ vars.WORKER_NAME }}
           D1_DATABASE_NAME: ${{ vars.D1_DATABASE_NAME }}
           ENABLE_R2: ${{ vars.ENABLE_R2 }}

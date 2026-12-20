@@ -206,6 +206,10 @@ impl User {
         }
     }
 
+    pub fn check_valid_api_key(&self, key: &str) -> bool {
+        matches!(self.api_key, Some(ref api_key) if !api_key.is_empty() && crypto::ct_eq(api_key, key))
+    }
+
     pub async fn check_valid_password(&self, password: &str) -> bool {
         if self.password_iterations <= 0 || self.password_hash.is_empty() || self.salt.is_empty() {
             return false;
@@ -449,6 +453,34 @@ impl User {
             .await
             .map_res("Error saving user key id")?;
         Ok(row.is_some())
+    }
+
+    pub async fn ensure_api_key(&mut self, candidate: &str, conn: &DbConn) -> EmptyResult {
+        #[derive(Deserialize)]
+        struct ApiKeyRow {
+            api_key: Option<String>,
+            #[serde(deserialize_with = "sqlite::datetime")]
+            updated_at: NaiveDateTime,
+        }
+        let now = Utc::now().naive_utc();
+        let row: ApiKeyRow = conn
+            .query(
+                "UPDATE users
+                 SET api_key = COALESCE(NULLIF(api_key, ''), ?1),
+                     updated_at = CASE WHEN api_key IS NULL OR api_key = '' THEN ?2 ELSE updated_at END
+                 WHERE uuid = ?3
+                 RETURNING api_key, updated_at",
+            )
+            .bind(candidate)
+            .bind(now)
+            .bind(&self.uuid)
+            .first()
+            .await
+            .map_res("Error saving API key")?
+            .ok_or_else(|| crate::Error::new_msg("User not found"))?;
+        self.api_key = row.api_key;
+        self.updated_at = row.updated_at;
+        Ok(())
     }
 
     pub async fn update_api_key(&mut self, conn: &DbConn) -> EmptyResult {
@@ -1278,5 +1310,22 @@ mod tests {
         user.totp_recover = Some("ABCD1234".to_owned());
         assert!(user.check_valid_recovery_code("abcd1234"));
         assert!(user.check_valid_recovery_code("ABCD1234"));
+    }
+
+    #[test]
+    fn check_valid_api_key_matches_exact_non_empty_secret() {
+        let mut user = User::new_for_test("alice@example.com");
+        assert!(!user.check_valid_api_key(""));
+        assert!(!user.check_valid_api_key("secret"));
+
+        user.api_key = Some(String::new());
+        assert!(!user.check_valid_api_key(""));
+        assert!(!user.check_valid_api_key("secret"));
+
+        user.api_key = Some("AbCdEf123456".to_owned());
+        assert!(!user.check_valid_api_key("abcdef123456"));
+        assert!(!user.check_valid_api_key("AbCdEf12345"));
+        assert!(!user.check_valid_api_key(""));
+        assert!(user.check_valid_api_key("AbCdEf123456"));
     }
 }

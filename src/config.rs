@@ -146,10 +146,27 @@ pub fn incomplete_2fa_purge_ttl_secs_for_scheduled() -> Option<i64> {
     Some(active_window.saturating_add(3600).max(24 * 3600))
 }
 
+/// Reads `TRASH_AUTO_DELETE_DAYS` for scheduled trash purging even when `DOMAIN` is unset.
+/// Returns `None` if unset, `0`, or invalid so trashed ciphers are never purged unexpectedly.
+pub fn trash_auto_delete_days_for_scheduled() -> Option<u16> {
+    if let Some(items) = CONFIG.items.get() {
+        return items.trash_auto_delete_days.filter(|&d| d != 0);
+    }
+    match get_env::<Option<u16>>(crate::env(), "trash_auto_delete_days") {
+        Ok(Some(Some(d))) if d != 0 => Some(d),
+        Ok(Some(_) | None) => None,
+        Err(e) => {
+            error!("Invalid TRASH_AUTO_DELETE_DAYS for scheduled run: {e:?}");
+            None
+        }
+    }
+}
+
 fn finalize_and_store_config(mut items: ConfigItems) -> Result<(), Error> {
     items.domain.truncate(items.domain.trim_end_matches('/').len());
     items.signups_domains_whitelist = items.signups_domains_whitelist.trim().to_lowercase();
     trim_opt_in_place(&mut items.admin_token, false);
+    trim_opt_in_place(&mut items.hibp_api_key, false);
     trim_in_place(&mut items.invitation_org_name, false);
     trim_in_place(&mut items.push_relay_uri, true);
     trim_in_place(&mut items.push_identity_uri, true);
@@ -398,6 +415,8 @@ make_config! {
     /// The default for new users. If changed, it will be updated during login for existing users.
     /// Upstream defaults to 600000; vwcf defaults to 100000, the most the Workers runtime hashes natively.
     password_iterations:    i32 = 100_000;
+    /// HIBP API key |> HaveIBeenPwned API key, request at https://haveibeenpwned.com/API/Key
+    hibp_api_key:           Option<String> = None;
     /// Disable 2FA remember |> Disables the option to remember 2FA login for a device.
     disable_2fa_remember:   bool = false;
     /// 2FA remember duration (days) |> Number of days a remembered 2FA device stays valid (1..=90).
@@ -455,6 +474,8 @@ make_config! {
     experimental_client_feature_flags: String = String::new();
     /// Increase note size limit (Know the risks!) |> Sets the secure note size limit to 100_000 instead of the default 10_000.
     increase_note_size_limit: bool = false;
+    /// Trash auto-delete days |> Number of days to wait before permanently deleting trashed items (unset or 0 disables).
+    trash_auto_delete_days: Option<u16> = None;
     /// Allowed iframe ancestors |> Additional CSP `frame-ancestors` values, space-separated.
     allowed_iframe_ancestors: String = String::new();
     /// Allowed connect-src |> Additional CSP `connect-src` values, space-separated.
@@ -544,272 +565,282 @@ impl Config {
     /// On Cloudflare Workers settings are managed via Worker variables and secrets, so all items are
     /// read-only and secret values are masked (while preserving the `$argon2` prefix check in `admin.js`).
     pub fn prepare_json(&self) -> serde_json::Value {
-        let items = self.items();
-        let def = ConfigItems::default();
-
-        let mask_secret = |opt: &Option<String>| -> serde_json::Value {
-            match opt.as_deref() {
-                Some(v) if !v.is_empty() => json!("***"),
-                _ => serde_json::Value::Null,
-            }
-        };
-        let mask_secret_str = |val: &str| -> serde_json::Value {
-            if val.is_empty() {
-                json!("")
-            } else {
-                json!("***")
-            }
-        };
-        let masked_admin_token = match items.admin_token.as_deref() {
-            Some(v) if v.starts_with("$argon2") => json!("$argon2id$***"),
-            Some(v) if !v.is_empty() => json!("***"),
-            _ => serde_json::Value::Null,
-        };
-
-        let elem = |name: &'static str,
-                    label: &'static str,
-                    description: &'static str,
-                    ty: &'static str,
-                    value: serde_json::Value,
-                    default: serde_json::Value| {
-            let has_value = match &value {
-                serde_json::Value::Null => false,
-                serde_json::Value::String(s) => !s.is_empty(),
-                _ => true,
-            };
-            json!({
-                "editable": false,
-                "name": name,
-                "env_name": name.to_uppercase(),
-                "value": value,
-                "has_value": has_value,
-                "default": default,
-                "type": ty,
-                "doc": { "name": label, "description": description },
-                "overridden": false,
-            })
-        };
-
-        json!([
-            {
-                "group": "general",
-                "grouptoggle": "",
-                "groupdoc": "General & Signups",
-                "elements": [
-                    elem("domain", "Domain URL", "The URL used to access the server, including 'https://'.", "text", json!(items.domain), json!(def.domain)),
-                    elem("admin_token", "Admin token", "Token for accessing the admin panel (masked).", "password", masked_admin_token, serde_json::Value::Null),
-                    elem("disable_admin_token", "Disable admin token", "Allow access to /admin without a token.", "checkbox", json!(items.disable_admin_token), json!(def.disable_admin_token)),
-                    elem("admin_session_lifetime", "Admin session lifetime (minutes)", "Minutes before an admin session expires.", "number", json!(items.admin_session_lifetime), json!(def.admin_session_lifetime)),
-                    elem("signups_allowed", "Allow new signups", "Controls whether new users can register.", "checkbox", json!(items.signups_allowed), json!(def.signups_allowed)),
-                    elem("signups_domains_whitelist", "Email domain whitelist", "Comma-separated domains allowed to register.", "text", json!(items.signups_domains_whitelist), json!(def.signups_domains_whitelist)),
-                    elem("signups_verify", "Require email verification on signups", "Requires email verification before login.", "checkbox", json!(items.signups_verify), json!(def.signups_verify)),
-                    elem("invitations_allowed", "Allow invitations", "Controls whether invited users can register.", "checkbox", json!(items.invitations_allowed), json!(def.invitations_allowed)),
-                    elem("invitation_org_name", "Invitation organization name", "Name shown in admin invitation emails.", "text", json!(items.invitation_org_name), json!(def.invitation_org_name)),
-                    elem("invitation_expiration_hours", "Invitation expiration (hours)", "Hours before verification/invite links expire.", "number", json!(items.invitation_expiration_hours), json!(def.invitation_expiration_hours)),
-                    elem("email_change_allowed", "Allow email change", "Controls whether users can change their email.", "checkbox", json!(items.email_change_allowed), json!(def.email_change_allowed)),
-                    elem("password_hints_allowed", "Allow password hints", "Controls whether users can set password hints.", "checkbox", json!(items.password_hints_allowed), json!(def.password_hints_allowed)),
-                    elem("show_password_hint", "Show password hints without email", "Return hints directly in API response when email is disabled.", "checkbox", json!(items.show_password_hint), json!(def.show_password_hint)),
-                    elem("password_iterations", "Password iterations", "Server-side PBKDF2 password hash iterations.", "number", json!(items.password_iterations), json!(def.password_iterations)),
-                ]
-            },
-            {
-                "group": "two_factor",
-                "grouptoggle": "",
-                "groupdoc": "Two-Step Login (2FA)",
-                "elements": [
-                    elem("disable_2fa_remember", "Disable 2FA remember", "Disables remembering 2FA on devices.", "checkbox", json!(items.disable_2fa_remember), json!(def.disable_2fa_remember)),
-                    elem("two_factor_remember_days", "2FA remember duration (days)", "Days a remembered 2FA device stays valid.", "number", json!(items.two_factor_remember_days), json!(def.two_factor_remember_days)),
-                    elem("authenticator_disable_time_drift", "Disable TOTP time drift", "Only allow current 30-second TOTP step.", "checkbox", json!(items.authenticator_disable_time_drift), json!(def.authenticator_disable_time_drift)),
-                    elem("_enable_email_2fa", "Enable email 2FA", "Enable email two-step login.", "checkbox", json!(items.enable_email_2fa), json!(false)),
-                    elem("email_token_size", "Email token size", "Digits in email 2FA and protected-action codes.", "number", json!(items.email_token_size), json!(def.email_token_size)),
-                    elem("email_expiration_time", "Email token expiration (seconds)", "Lifetime of email OTP codes.", "number", json!(items.email_expiration_time), json!(def.email_expiration_time)),
-                    elem("email_attempts_limit", "Email token attempts limit", "Max failed attempts for email OTP codes.", "number", json!(items.email_attempts_limit), json!(def.email_attempts_limit)),
-                    elem("_enable_yubico", "Enable Yubico OTP", "Enable YubiKey OTP 2FA when credentials are set.", "checkbox", json!(items._enable_yubico), json!(def._enable_yubico)),
-                    elem("yubico_client_id", "Yubico Client ID", "Yubico Cloud API client ID.", "text", json!(items.yubico_client_id), serde_json::Value::Null),
-                    elem("yubico_secret_key", "Yubico Secret Key", "Yubico Cloud API secret key (masked).", "password", mask_secret(&items.yubico_secret_key), serde_json::Value::Null),
-                    elem("yubico_server", "Yubico Server", "Custom Yubico validation server URL.", "text", json!(items.yubico_server), serde_json::Value::Null),
-                    elem("_enable_duo", "Enable global Duo", "Enable global Duo Web SDK v4 credentials.", "checkbox", json!(items._enable_duo), json!(def._enable_duo)),
-                    elem("duo_host", "Duo API Hostname", "Global Duo API hostname.", "text", json!(items.duo_host), serde_json::Value::Null),
-                    elem("duo_ikey", "Duo Client ID (IKEY)", "Global Duo Client ID.", "text", json!(items.duo_ikey), serde_json::Value::Null),
-                    elem("duo_skey", "Duo Client Secret (SKEY)", "Global Duo Client Secret (masked).", "password", mask_secret(&items.duo_skey), serde_json::Value::Null),
-                ]
-            },
-            {
-                "group": "smtp",
-                "grouptoggle": "",
-                "groupdoc": "Email / SMTP",
-                "elements": [
-                    elem("_enable_smtp", "Enable mail", "Master toggle for outbound email.", "checkbox", json!(items._enable_smtp), json!(def._enable_smtp)),
-                    elem("smtp_host", "SMTP host", "SMTP server hostname (leave unset to use Cloudflare EMAIL binding).", "text", json!(items.smtp_host), serde_json::Value::Null),
-                    elem("smtp_security", "SMTP security", "TLS mode: starttls, force_tls, or off.", "text", json!(items.smtp_security), json!(def.smtp_security)),
-                    elem("smtp_port", "SMTP port", "SMTP server port.", "number", json!(items.smtp_port), json!(587)),
-                    elem("smtp_from", "From email address", "Sender email address for outgoing mail.", "text", json!(items.smtp_from), json!(def.smtp_from)),
-                    elem("smtp_from_name", "From display name", "Sender display name for outgoing mail.", "text", json!(items.smtp_from_name), json!(def.smtp_from_name)),
-                    elem("smtp_username", "SMTP username", "Username for SMTP authentication.", "text", json!(items.smtp_username), serde_json::Value::Null),
-                    elem("smtp_password", "SMTP password", "Password for SMTP authentication (masked).", "password", mask_secret(&items.smtp_password), serde_json::Value::Null),
-                    elem("smtp_auth_mechanism", "SMTP auth mechanisms", "Preferred SMTP AUTH mechanisms.", "text", json!(items.smtp_auth_mechanism), serde_json::Value::Null),
-                    elem("smtp_timeout", "SMTP timeout (seconds)", "SMTP socket timeout in seconds.", "number", json!(items.smtp_timeout), json!(def.smtp_timeout)),
-                    elem("helo_name", "EHLO domain name", "Domain sent in SMTP EHLO.", "text", json!(items.helo_name), serde_json::Value::Null),
-                    elem("smtp_embed_images", "Embed images in emails", "Embed header/footer logos as inline CID attachments.", "checkbox", json!(items.smtp_embed_images), json!(def.smtp_embed_images)),
-                    elem("require_device_email", "Require new device emails", "Fail logins from new devices if notification email fails.", "checkbox", json!(items.require_device_email), json!(def.require_device_email)),
-                    elem("incomplete_2fa_time_limit", "Incomplete 2FA delay (minutes)", "Minutes before abandoned 2FA login triggers an alert email.", "number", json!(items.incomplete_2fa_time_limit), json!(def.incomplete_2fa_time_limit)),
-                ]
-            },
-            {
-                "group": "sync_push",
-                "grouptoggle": "",
-                "groupdoc": "Live Sync & Mobile Push",
-                "elements": [
-                    elem("enable_websocket", "Enable WebSocket notifications", "Enable live sync over WebSockets.", "checkbox", json!(items.enable_websocket), json!(def.enable_websocket)),
-                    elem("push_enabled", "Enable push notifications", "Enable mobile push notifications via Bitwarden push relay.", "checkbox", json!(items.push_enabled), json!(def.push_enabled)),
-                    elem("push_relay_uri", "Push relay URI", "Bitwarden push relay base URL.", "text", json!(items.push_relay_uri), json!(def.push_relay_uri)),
-                    elem("push_identity_uri", "Push identity URI", "Bitwarden identity server URL for push relay.", "text", json!(items.push_identity_uri), json!(def.push_identity_uri)),
-                    elem("push_installation_id", "Push installation ID", "Bitwarden push relay installation ID.", "text", json!(items.push_installation_id), json!(def.push_installation_id)),
-                    elem("push_installation_key", "Push installation key", "Bitwarden push relay installation key (masked).", "password", mask_secret_str(&items.push_installation_key), json!("")),
-                ]
-            },
-            {
-                "group": "storage",
-                "grouptoggle": "",
-                "groupdoc": "Storage & Limits",
-                "elements": [
-                    elem("sends_allowed", "Allow Sends", "Controls whether users can create Bitwarden Sends.", "checkbox", json!(items.sends_allowed), json!(def.sends_allowed)),
-                    elem("user_attachment_limit", "Per-user attachment limit (KB)", "Max KB of attachments per user (0 disables).", "number", json!(items.user_attachment_limit), json!(def.user_attachment_limit)),
-                    elem("user_send_limit", "Per-user Send limit (KB)", "Max KB of file Sends per user (0 disables).", "number", json!(items.user_send_limit), json!(def.user_send_limit)),
-                    elem("increase_note_size_limit", "Increase note size limit", "Allow secure notes up to 100,000 characters.", "checkbox", json!(items.increase_note_size_limit), json!(def.increase_note_size_limit)),
-                ]
-            },
-            {
-                "group": "client",
-                "grouptoggle": "",
-                "groupdoc": "Clients & Website Icons",
-                "elements": [
-                    elem("icon_service", "Icon service", "Website icon redirect service.", "text", json!(items.icon_service), json!(def.icon_service)),
-                    elem("icon_redirect_code", "Icon redirect code", "HTTP status code for icon redirects.", "number", json!(items.icon_redirect_code), json!(def.icon_redirect_code)),
-                    elem("client_suppress_onboarding", "Suppress client onboarding", "Hide onboarding dialogs and upsells in clients.", "checkbox", json!(items.client_suppress_onboarding), json!(def.client_suppress_onboarding)),
-                    elem("fill_assist_rules_url", "Fill Assist Rules URL", "HTTPS URL for Fill Assist rules feed.", "text", json!(items.fill_assist_rules_url), json!(def.fill_assist_rules_url)),
-                    elem("experimental_client_feature_flags", "Experimental client feature flags", "Comma-separated feature flags enabled on clients.", "text", json!(items.experimental_client_feature_flags), json!(def.experimental_client_feature_flags)),
-                ]
-            }
-        ])
+        prepare_json_for(self.items())
     }
 
     /// Returns a privacy-masked JSON snapshot of the configuration for `/admin/diagnostics/config`.
     pub fn get_support_json(&self) -> serde_json::Value {
-        const PRIVACY_CONFIG: &[&str] = &[
-            "allowed_connect_src",
-            "allowed_iframe_ancestors",
-            "domain_origin",
-            "domain_path",
-            "domain",
-            "duo_ikey",
-            "duo_host",
-            "helo_name",
-            "push_installation_id",
-            "signups_domains_whitelist",
-            "_smtp_img_src",
-            "smtp_from_name",
-            "smtp_from",
-            "smtp_host",
-            "smtp_username",
-            "yubico_client_id",
-            "yubico_server",
-        ];
-
-        let items = self.items();
-        let mask_pass = |opt: &Option<String>| -> serde_json::Value {
-            match opt.as_deref() {
-                Some(v) if !v.is_empty() => json!("***"),
-                _ => serde_json::Value::Null,
-            }
-        };
-
-        let mut map = serde_json::Map::new();
-        map.insert("domain".into(), json!(items.domain));
-        map.insert("domain_origin".into(), json!(self.domain_origin()));
-        map.insert("domain_path".into(), json!(self.domain_path()));
-        map.insert("domain_set".into(), json!(items.domain_set));
-        map.insert("admin_token".into(), mask_pass(&items.admin_token));
-        map.insert("disable_admin_token".into(), json!(items.disable_admin_token));
-        map.insert("admin_session_lifetime".into(), json!(items.admin_session_lifetime));
-        map.insert("signups_allowed".into(), json!(items.signups_allowed));
-        map.insert("signups_domains_whitelist".into(), json!(items.signups_domains_whitelist));
-        map.insert("signups_verify".into(), json!(items.signups_verify));
-        map.insert("signups_verify_resend_time".into(), json!(items.signups_verify_resend_time));
-        map.insert("signups_verify_resend_limit".into(), json!(items.signups_verify_resend_limit));
-        map.insert("invitations_allowed".into(), json!(items.invitations_allowed));
-        map.insert("invitation_org_name".into(), json!(items.invitation_org_name));
-        map.insert("invitation_expiration_hours".into(), json!(items.invitation_expiration_hours));
-        map.insert("email_change_allowed".into(), json!(items.email_change_allowed));
-        map.insert("require_device_email".into(), json!(items.require_device_email));
-        map.insert("incomplete_2fa_time_limit".into(), json!(items.incomplete_2fa_time_limit));
-        map.insert("password_hints_allowed".into(), json!(items.password_hints_allowed));
-        map.insert("show_password_hint".into(), json!(items.show_password_hint));
-        map.insert("sends_allowed".into(), json!(items.sends_allowed));
-        map.insert("user_attachment_limit".into(), json!(items.user_attachment_limit));
-        map.insert("user_send_limit".into(), json!(items.user_send_limit));
-        map.insert("password_iterations".into(), json!(items.password_iterations));
-        map.insert("disable_2fa_remember".into(), json!(items.disable_2fa_remember));
-        map.insert("two_factor_remember_days".into(), json!(items.two_factor_remember_days));
-        map.insert("authenticator_disable_time_drift".into(), json!(items.authenticator_disable_time_drift));
-        map.insert("_enable_yubico".into(), json!(items._enable_yubico));
-        map.insert("yubico_client_id".into(), json!(items.yubico_client_id));
-        map.insert("yubico_secret_key".into(), mask_pass(&items.yubico_secret_key));
-        map.insert("yubico_server".into(), json!(sanitize_support_url(items.yubico_server.as_deref().unwrap_or(""))));
-        map.insert("_enable_duo".into(), json!(items._enable_duo));
-        map.insert("duo_host".into(), json!(items.duo_host));
-        map.insert("duo_ikey".into(), json!(items.duo_ikey));
-        map.insert("duo_skey".into(), mask_pass(&items.duo_skey));
-        map.insert("_enable_smtp".into(), json!(items._enable_smtp));
-        map.insert("email_binding_available".into(), json!(items.email_binding));
-        map.insert("smtp_host".into(), json!(items.smtp_host));
-        map.insert("smtp_security".into(), json!(items.smtp_security));
-        map.insert("smtp_port".into(), json!(items.smtp_port));
-        map.insert("smtp_from".into(), json!(items.smtp_from));
-        map.insert("smtp_from_name".into(), json!(items.smtp_from_name));
-        map.insert("smtp_username".into(), json!(items.smtp_username));
-        map.insert("smtp_password".into(), mask_pass(&items.smtp_password));
-        map.insert("smtp_auth_mechanism".into(), json!(items.smtp_auth_mechanism));
-        map.insert("smtp_timeout".into(), json!(items.smtp_timeout));
-        map.insert("helo_name".into(), json!(items.helo_name));
-        map.insert("smtp_embed_images".into(), json!(items.smtp_embed_images));
-        map.insert("_smtp_img_src".into(), json!(self._smtp_img_src()));
-        map.insert("_enable_email_2fa".into(), json!(items.enable_email_2fa));
-        map.insert("email_token_size".into(), json!(items.email_token_size));
-        map.insert("email_expiration_time".into(), json!(items.email_expiration_time));
-        map.insert("email_attempts_limit".into(), json!(items.email_attempts_limit));
-        map.insert("enable_websocket".into(), json!(items.enable_websocket));
-        map.insert("push_enabled".into(), json!(items.push_enabled));
-        map.insert("push_relay_uri".into(), json!(sanitize_support_url(&items.push_relay_uri)));
-        map.insert("push_identity_uri".into(), json!(sanitize_support_url(&items.push_identity_uri)));
-        map.insert("push_installation_id".into(), json!(items.push_installation_id));
-        map.insert(
-            "push_installation_key".into(),
-            if items.push_installation_key.is_empty() {
-                json!("")
-            } else {
-                json!("***")
-            },
-        );
-        map.insert("icon_service".into(), json!(sanitize_support_url(&items.icon_service)));
-        map.insert("icon_redirect_code".into(), json!(items.icon_redirect_code));
-        map.insert("client_suppress_onboarding".into(), json!(items.client_suppress_onboarding));
-        map.insert("fill_assist_rules_url".into(), json!(sanitize_support_url(&items.fill_assist_rules_url)));
-        map.insert("experimental_client_feature_flags".into(), json!(items.experimental_client_feature_flags));
-        map.insert("increase_note_size_limit".into(), json!(items.increase_note_size_limit));
-        map.insert("allowed_iframe_ancestors".into(), json!(items.allowed_iframe_ancestors));
-        map.insert("allowed_connect_src".into(), json!(items.allowed_connect_src));
-
-        for mask_key in PRIVACY_CONFIG {
-            if let Some(value) = map.get_mut(*mask_key)
-                && let Some(s) = value.as_str()
-            {
-                *value = privacy_mask(s).into();
-            }
-        }
-
-        serde_json::Value::Object(map)
+        get_support_json_for(self.items())
     }
+}
+
+fn prepare_json_for(items: &ConfigItems) -> serde_json::Value {
+    let def = ConfigItems::default();
+
+    let mask_secret = |opt: &Option<String>| -> serde_json::Value {
+        match opt.as_deref() {
+            Some(v) if !v.is_empty() => json!("***"),
+            _ => serde_json::Value::Null,
+        }
+    };
+    let mask_secret_str = |val: &str| -> serde_json::Value {
+        if val.is_empty() {
+            json!("")
+        } else {
+            json!("***")
+        }
+    };
+    let masked_admin_token = match items.admin_token.as_deref() {
+        Some(v) if v.starts_with("$argon2") => json!("$argon2id$***"),
+        Some(v) if !v.is_empty() => json!("***"),
+        _ => serde_json::Value::Null,
+    };
+
+    let elem = |name: &'static str,
+                label: &'static str,
+                description: &'static str,
+                ty: &'static str,
+                value: serde_json::Value,
+                default: serde_json::Value| {
+        let has_value = match &value {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) => !s.is_empty(),
+            _ => true,
+        };
+        json!({
+            "editable": false,
+            "name": name,
+            "env_name": name.to_uppercase(),
+            "value": value,
+            "has_value": has_value,
+            "default": default,
+            "type": ty,
+            "doc": { "name": label, "description": description },
+            "overridden": false,
+        })
+    };
+
+    json!([
+        {
+            "group": "general",
+            "grouptoggle": "",
+            "groupdoc": "General & Signups",
+            "elements": [
+                elem("domain", "Domain URL", "The URL used to access the server, including 'https://'.", "text", json!(items.domain), json!(def.domain)),
+                elem("admin_token", "Admin token", "Token for accessing the admin panel (masked).", "password", masked_admin_token, serde_json::Value::Null),
+                elem("disable_admin_token", "Disable admin token", "Allow access to /admin without a token.", "checkbox", json!(items.disable_admin_token), json!(def.disable_admin_token)),
+                elem("admin_session_lifetime", "Admin session lifetime (minutes)", "Minutes before an admin session expires.", "number", json!(items.admin_session_lifetime), json!(def.admin_session_lifetime)),
+                elem("signups_allowed", "Allow new signups", "Controls whether new users can register.", "checkbox", json!(items.signups_allowed), json!(def.signups_allowed)),
+                elem("signups_domains_whitelist", "Email domain whitelist", "Comma-separated domains allowed to register.", "text", json!(items.signups_domains_whitelist), json!(def.signups_domains_whitelist)),
+                elem("signups_verify", "Require email verification on signups", "Requires email verification before login.", "checkbox", json!(items.signups_verify), json!(def.signups_verify)),
+                elem("invitations_allowed", "Allow invitations", "Controls whether invited users can register.", "checkbox", json!(items.invitations_allowed), json!(def.invitations_allowed)),
+                elem("invitation_org_name", "Invitation organization name", "Name shown in admin invitation emails.", "text", json!(items.invitation_org_name), json!(def.invitation_org_name)),
+                elem("invitation_expiration_hours", "Invitation expiration (hours)", "Hours before verification/invite links expire.", "number", json!(items.invitation_expiration_hours), json!(def.invitation_expiration_hours)),
+                elem("email_change_allowed", "Allow email change", "Controls whether users can change their email.", "checkbox", json!(items.email_change_allowed), json!(def.email_change_allowed)),
+                elem("password_hints_allowed", "Allow password hints", "Controls whether users can set password hints.", "checkbox", json!(items.password_hints_allowed), json!(def.password_hints_allowed)),
+                elem("show_password_hint", "Show password hints without email", "Return hints directly in API response when email is disabled.", "checkbox", json!(items.show_password_hint), json!(def.show_password_hint)),
+                elem("password_iterations", "Password iterations", "Server-side PBKDF2 password hash iterations.", "number", json!(items.password_iterations), json!(def.password_iterations)),
+                elem("hibp_api_key", "HIBP API key", "HaveIBeenPwned API key for breach reports (masked).", "password", mask_secret(&items.hibp_api_key), serde_json::Value::Null),
+            ]
+        },
+        {
+            "group": "two_factor",
+            "grouptoggle": "",
+            "groupdoc": "Two-Step Login (2FA)",
+            "elements": [
+                elem("disable_2fa_remember", "Disable 2FA remember", "Disables remembering 2FA on devices.", "checkbox", json!(items.disable_2fa_remember), json!(def.disable_2fa_remember)),
+                elem("two_factor_remember_days", "2FA remember duration (days)", "Days a remembered 2FA device stays valid.", "number", json!(items.two_factor_remember_days), json!(def.two_factor_remember_days)),
+                elem("authenticator_disable_time_drift", "Disable TOTP time drift", "Only allow current 30-second TOTP step.", "checkbox", json!(items.authenticator_disable_time_drift), json!(def.authenticator_disable_time_drift)),
+                elem("_enable_email_2fa", "Enable email 2FA", "Enable email two-step login.", "checkbox", json!(items.enable_email_2fa), json!(false)),
+                elem("email_token_size", "Email token size", "Digits in email 2FA and protected-action codes.", "number", json!(items.email_token_size), json!(def.email_token_size)),
+                elem("email_expiration_time", "Email token expiration (seconds)", "Lifetime of email OTP codes.", "number", json!(items.email_expiration_time), json!(def.email_expiration_time)),
+                elem("email_attempts_limit", "Email token attempts limit", "Max failed attempts for email OTP codes.", "number", json!(items.email_attempts_limit), json!(def.email_attempts_limit)),
+                elem("_enable_yubico", "Enable Yubico OTP", "Enable YubiKey OTP 2FA when credentials are set.", "checkbox", json!(items._enable_yubico), json!(def._enable_yubico)),
+                elem("yubico_client_id", "Yubico Client ID", "Yubico Cloud API client ID.", "text", json!(items.yubico_client_id), serde_json::Value::Null),
+                elem("yubico_secret_key", "Yubico Secret Key", "Yubico Cloud API secret key (masked).", "password", mask_secret(&items.yubico_secret_key), serde_json::Value::Null),
+                elem("yubico_server", "Yubico Server", "Custom Yubico validation server URL.", "text", json!(items.yubico_server), serde_json::Value::Null),
+                elem("_enable_duo", "Enable global Duo", "Enable global Duo Web SDK v4 credentials.", "checkbox", json!(items._enable_duo), json!(def._enable_duo)),
+                elem("duo_host", "Duo API Hostname", "Global Duo API hostname.", "text", json!(items.duo_host), serde_json::Value::Null),
+                elem("duo_ikey", "Duo Client ID (IKEY)", "Global Duo Client ID.", "text", json!(items.duo_ikey), serde_json::Value::Null),
+                elem("duo_skey", "Duo Client Secret (SKEY)", "Global Duo Client Secret (masked).", "password", mask_secret(&items.duo_skey), serde_json::Value::Null),
+            ]
+        },
+        {
+            "group": "smtp",
+            "grouptoggle": "",
+            "groupdoc": "Email / SMTP",
+            "elements": [
+                elem("_enable_smtp", "Enable mail", "Master toggle for outbound email.", "checkbox", json!(items._enable_smtp), json!(def._enable_smtp)),
+                elem("smtp_host", "SMTP host", "SMTP server hostname (leave unset to use Cloudflare EMAIL binding).", "text", json!(items.smtp_host), serde_json::Value::Null),
+                elem("smtp_security", "SMTP security", "TLS mode: starttls, force_tls, or off.", "text", json!(items.smtp_security), json!(def.smtp_security)),
+                elem("smtp_port", "SMTP port", "SMTP server port.", "number", json!(items.smtp_port), json!(587)),
+                elem("smtp_from", "From email address", "Sender email address for outgoing mail.", "text", json!(items.smtp_from), json!(def.smtp_from)),
+                elem("smtp_from_name", "From display name", "Sender display name for outgoing mail.", "text", json!(items.smtp_from_name), json!(def.smtp_from_name)),
+                elem("smtp_username", "SMTP username", "Username for SMTP authentication.", "text", json!(items.smtp_username), serde_json::Value::Null),
+                elem("smtp_password", "SMTP password", "Password for SMTP authentication (masked).", "password", mask_secret(&items.smtp_password), serde_json::Value::Null),
+                elem("smtp_auth_mechanism", "SMTP auth mechanisms", "Preferred SMTP AUTH mechanisms.", "text", json!(items.smtp_auth_mechanism), serde_json::Value::Null),
+                elem("smtp_timeout", "SMTP timeout (seconds)", "SMTP socket timeout in seconds.", "number", json!(items.smtp_timeout), json!(def.smtp_timeout)),
+                elem("helo_name", "EHLO domain name", "Domain sent in SMTP EHLO.", "text", json!(items.helo_name), serde_json::Value::Null),
+                elem("smtp_embed_images", "Embed images in emails", "Embed header/footer logos as inline CID attachments.", "checkbox", json!(items.smtp_embed_images), json!(def.smtp_embed_images)),
+                elem("require_device_email", "Require new device emails", "Fail logins from new devices if notification email fails.", "checkbox", json!(items.require_device_email), json!(def.require_device_email)),
+                elem("incomplete_2fa_time_limit", "Incomplete 2FA delay (minutes)", "Minutes before abandoned 2FA login triggers an alert email.", "number", json!(items.incomplete_2fa_time_limit), json!(def.incomplete_2fa_time_limit)),
+            ]
+        },
+        {
+            "group": "sync_push",
+            "grouptoggle": "",
+            "groupdoc": "Live Sync & Mobile Push",
+            "elements": [
+                elem("enable_websocket", "Enable WebSocket notifications", "Enable live sync over WebSockets.", "checkbox", json!(items.enable_websocket), json!(def.enable_websocket)),
+                elem("push_enabled", "Enable push notifications", "Enable mobile push notifications via Bitwarden push relay.", "checkbox", json!(items.push_enabled), json!(def.push_enabled)),
+                elem("push_relay_uri", "Push relay URI", "Bitwarden push relay base URL.", "text", json!(items.push_relay_uri), json!(def.push_relay_uri)),
+                elem("push_identity_uri", "Push identity URI", "Bitwarden identity server URL for push relay.", "text", json!(items.push_identity_uri), json!(def.push_identity_uri)),
+                elem("push_installation_id", "Push installation ID", "Bitwarden push relay installation ID.", "text", json!(items.push_installation_id), json!(def.push_installation_id)),
+                elem("push_installation_key", "Push installation key", "Bitwarden push relay installation key (masked).", "password", mask_secret_str(&items.push_installation_key), json!("")),
+            ]
+        },
+        {
+            "group": "storage",
+            "grouptoggle": "",
+            "groupdoc": "Storage & Limits",
+            "elements": [
+                elem("sends_allowed", "Allow Sends", "Controls whether users can create Bitwarden Sends.", "checkbox", json!(items.sends_allowed), json!(def.sends_allowed)),
+                elem("user_attachment_limit", "Per-user attachment limit (KB)", "Max KB of attachments per user (0 disables).", "number", json!(items.user_attachment_limit), json!(def.user_attachment_limit)),
+                elem("user_send_limit", "Per-user Send limit (KB)", "Max KB of file Sends per user (0 disables).", "number", json!(items.user_send_limit), json!(def.user_send_limit)),
+                elem("increase_note_size_limit", "Increase note size limit", "Allow secure notes up to 100,000 characters.", "checkbox", json!(items.increase_note_size_limit), json!(def.increase_note_size_limit)),
+                elem("trash_auto_delete_days", "Trash auto-delete days", "Days before trashed items are permanently deleted (unset or 0 disables).", "number", json!(items.trash_auto_delete_days), json!(def.trash_auto_delete_days)),
+            ]
+        },
+        {
+            "group": "client",
+            "grouptoggle": "",
+            "groupdoc": "Clients & Website Icons",
+            "elements": [
+                elem("icon_service", "Icon service", "Website icon redirect service.", "text", json!(items.icon_service), json!(def.icon_service)),
+                elem("icon_redirect_code", "Icon redirect code", "HTTP status code for icon redirects.", "number", json!(items.icon_redirect_code), json!(def.icon_redirect_code)),
+                elem("client_suppress_onboarding", "Suppress client onboarding", "Hide onboarding dialogs and upsells in clients.", "checkbox", json!(items.client_suppress_onboarding), json!(def.client_suppress_onboarding)),
+                elem("fill_assist_rules_url", "Fill Assist Rules URL", "HTTPS URL for Fill Assist rules feed.", "text", json!(items.fill_assist_rules_url), json!(def.fill_assist_rules_url)),
+                elem("experimental_client_feature_flags", "Experimental client feature flags", "Comma-separated feature flags enabled on clients.", "text", json!(items.experimental_client_feature_flags), json!(def.experimental_client_feature_flags)),
+            ]
+        }
+    ])
+}
+
+fn get_support_json_for(items: &ConfigItems) -> serde_json::Value {
+    const PRIVACY_CONFIG: &[&str] = &[
+        "allowed_connect_src",
+        "allowed_iframe_ancestors",
+        "domain_origin",
+        "domain_path",
+        "domain",
+        "duo_ikey",
+        "duo_host",
+        "helo_name",
+        "push_installation_id",
+        "signups_domains_whitelist",
+        "_smtp_img_src",
+        "smtp_from_name",
+        "smtp_from",
+        "smtp_host",
+        "smtp_username",
+        "yubico_client_id",
+        "yubico_server",
+    ];
+
+    let mask_pass = |opt: &Option<String>| -> serde_json::Value {
+        match opt.as_deref() {
+            Some(v) if !v.is_empty() => json!("***"),
+            _ => serde_json::Value::Null,
+        }
+    };
+
+    let mut map = serde_json::Map::new();
+    map.insert("domain".into(), json!(items.domain));
+    map.insert("domain_origin".into(), json!(extract_url_origin(&items.domain)));
+    map.insert("domain_path".into(), json!(extract_url_path(&items.domain)));
+    map.insert("domain_set".into(), json!(items.domain_set));
+    map.insert("admin_token".into(), mask_pass(&items.admin_token));
+    map.insert("disable_admin_token".into(), json!(items.disable_admin_token));
+    map.insert("admin_session_lifetime".into(), json!(items.admin_session_lifetime));
+    map.insert("signups_allowed".into(), json!(items.signups_allowed));
+    map.insert("signups_domains_whitelist".into(), json!(items.signups_domains_whitelist));
+    map.insert("signups_verify".into(), json!(items.signups_verify));
+    map.insert("signups_verify_resend_time".into(), json!(items.signups_verify_resend_time));
+    map.insert("signups_verify_resend_limit".into(), json!(items.signups_verify_resend_limit));
+    map.insert("invitations_allowed".into(), json!(items.invitations_allowed));
+    map.insert("invitation_org_name".into(), json!(items.invitation_org_name));
+    map.insert("invitation_expiration_hours".into(), json!(items.invitation_expiration_hours));
+    map.insert("email_change_allowed".into(), json!(items.email_change_allowed));
+    map.insert("require_device_email".into(), json!(items.require_device_email));
+    map.insert("incomplete_2fa_time_limit".into(), json!(items.incomplete_2fa_time_limit));
+    map.insert("password_hints_allowed".into(), json!(items.password_hints_allowed));
+    map.insert("show_password_hint".into(), json!(items.show_password_hint));
+    map.insert("sends_allowed".into(), json!(items.sends_allowed));
+    map.insert("user_attachment_limit".into(), json!(items.user_attachment_limit));
+    map.insert("user_send_limit".into(), json!(items.user_send_limit));
+    map.insert("password_iterations".into(), json!(items.password_iterations));
+    map.insert("hibp_api_key".into(), mask_pass(&items.hibp_api_key));
+    map.insert("disable_2fa_remember".into(), json!(items.disable_2fa_remember));
+    map.insert("two_factor_remember_days".into(), json!(items.two_factor_remember_days));
+    map.insert("authenticator_disable_time_drift".into(), json!(items.authenticator_disable_time_drift));
+    map.insert("_enable_yubico".into(), json!(items._enable_yubico));
+    map.insert("yubico_client_id".into(), json!(items.yubico_client_id));
+    map.insert("yubico_secret_key".into(), mask_pass(&items.yubico_secret_key));
+    map.insert("yubico_server".into(), json!(sanitize_support_url(items.yubico_server.as_deref().unwrap_or(""))));
+    map.insert("_enable_duo".into(), json!(items._enable_duo));
+    map.insert("duo_host".into(), json!(items.duo_host));
+    map.insert("duo_ikey".into(), json!(items.duo_ikey));
+    map.insert("duo_skey".into(), mask_pass(&items.duo_skey));
+    map.insert("_enable_smtp".into(), json!(items._enable_smtp));
+    map.insert("email_binding_available".into(), json!(items.email_binding));
+    map.insert("smtp_host".into(), json!(items.smtp_host));
+    map.insert("smtp_security".into(), json!(items.smtp_security));
+    map.insert("smtp_port".into(), json!(items.smtp_port));
+    map.insert("smtp_from".into(), json!(items.smtp_from));
+    map.insert("smtp_from_name".into(), json!(items.smtp_from_name));
+    map.insert("smtp_username".into(), json!(items.smtp_username));
+    map.insert("smtp_password".into(), mask_pass(&items.smtp_password));
+    map.insert("smtp_auth_mechanism".into(), json!(items.smtp_auth_mechanism));
+    map.insert("smtp_timeout".into(), json!(items.smtp_timeout));
+    map.insert("helo_name".into(), json!(items.helo_name));
+    map.insert("smtp_embed_images".into(), json!(items.smtp_embed_images));
+    map.insert("_smtp_img_src".into(), json!(generate_smtp_img_src(items.smtp_embed_images, &items.domain)));
+    map.insert("_enable_email_2fa".into(), json!(items.enable_email_2fa));
+    map.insert("email_token_size".into(), json!(items.email_token_size));
+    map.insert("email_expiration_time".into(), json!(items.email_expiration_time));
+    map.insert("email_attempts_limit".into(), json!(items.email_attempts_limit));
+    map.insert("enable_websocket".into(), json!(items.enable_websocket));
+    map.insert("push_enabled".into(), json!(items.push_enabled));
+    map.insert("push_relay_uri".into(), json!(sanitize_support_url(&items.push_relay_uri)));
+    map.insert("push_identity_uri".into(), json!(sanitize_support_url(&items.push_identity_uri)));
+    map.insert("push_installation_id".into(), json!(items.push_installation_id));
+    map.insert(
+        "push_installation_key".into(),
+        if items.push_installation_key.is_empty() {
+            json!("")
+        } else {
+            json!("***")
+        },
+    );
+    map.insert("icon_service".into(), json!(sanitize_support_url(&items.icon_service)));
+    map.insert("icon_redirect_code".into(), json!(items.icon_redirect_code));
+    map.insert("client_suppress_onboarding".into(), json!(items.client_suppress_onboarding));
+    map.insert("fill_assist_rules_url".into(), json!(sanitize_support_url(&items.fill_assist_rules_url)));
+    map.insert("experimental_client_feature_flags".into(), json!(items.experimental_client_feature_flags));
+    map.insert("increase_note_size_limit".into(), json!(items.increase_note_size_limit));
+    map.insert("trash_auto_delete_days".into(), json!(items.trash_auto_delete_days));
+    map.insert("allowed_iframe_ancestors".into(), json!(items.allowed_iframe_ancestors));
+    map.insert("allowed_connect_src".into(), json!(items.allowed_connect_src));
+
+    for mask_key in PRIVACY_CONFIG {
+        if let Some(value) = map.get_mut(*mask_key)
+            && let Some(s) = value.as_str()
+        {
+            *value = privacy_mask(s).into();
+        }
+    }
+
+    serde_json::Value::Object(map)
 }
 
 /// Features that are not ported yet
@@ -917,6 +948,12 @@ fn validate_config(cfg: &ConfigItems) -> Result<(), Error> {
         && let Err(e) = validate_argon2_phc(token)
     {
         err!(e);
+    }
+
+    if let Some(api_key) = &cfg.hibp_api_key
+        && !api_key.bytes().all(|b| b.is_ascii_graphic())
+    {
+        err!("`HIBP_API_KEY` contains invalid characters");
     }
 
     if cfg._enable_smtp {
@@ -1874,5 +1911,53 @@ mod tests {
         let mut too_high = default_items();
         too_high.password_iterations = 2_000_001;
         assert!(validate_config(&too_high).is_err());
+    }
+
+    #[test]
+    fn validate_and_mask_hibp_api_key_and_trash_auto_delete_days() {
+        let mut cfg = default_items();
+        assert_eq!(cfg.trash_auto_delete_days, None);
+        assert_eq!(cfg.hibp_api_key, None);
+
+        cfg.hibp_api_key = Some("valid-hibp-key-123".to_owned());
+        cfg.trash_auto_delete_days = Some(0);
+        assert!(validate_config(&cfg).is_ok());
+
+        cfg.trash_auto_delete_days = Some(30);
+        assert!(validate_config(&cfg).is_ok());
+
+        for bad in [
+            "bad key",
+            "bad\nkey",
+            "bad\rkey",
+            "bad\tkey",
+            "bad\x00key",
+            "bad\u{200b}key",
+            "bad\u{00a0}key",
+            "bad\u{00e9}key",
+        ] {
+            let mut invalid = default_items();
+            invalid.hibp_api_key = Some(bad.to_owned());
+            assert!(validate_config(&invalid).is_err(), "expected rejection for {bad:?}");
+        }
+
+        // Ensure HIBP_API_KEY is masked deterministically in both prepare_json and get_support_json.
+        let mut secret_cfg = default_items();
+        secret_cfg.domain = "https://vault.example.com".to_owned();
+        secret_cfg.hibp_api_key = Some("super-secret-hibp-token".to_owned());
+        secret_cfg.trash_auto_delete_days = Some(30);
+        let support = get_support_json_for(&secret_cfg);
+        let prepare = prepare_json_for(&secret_cfg);
+        assert!(!support.to_string().contains("super-secret-hibp-token"));
+        assert!(!prepare.to_string().contains("super-secret-hibp-token"));
+        assert_eq!(support["hibp_api_key"], json!("***"));
+        assert_eq!(support["trash_auto_delete_days"], json!(30));
+        let general = prepare.as_array().unwrap().iter().find(|g| g["group"] == "general").unwrap();
+        let hibp_elem = general["elements"].as_array().unwrap().iter().find(|e| e["name"] == "hibp_api_key").unwrap();
+        assert_eq!(hibp_elem["value"], json!("***"));
+        let storage = prepare.as_array().unwrap().iter().find(|g| g["group"] == "storage").unwrap();
+        let trash_elem =
+            storage["elements"].as_array().unwrap().iter().find(|e| e["name"] == "trash_auto_delete_days").unwrap();
+        assert_eq!(trash_elem["value"], json!(30));
     }
 }

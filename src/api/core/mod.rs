@@ -31,6 +31,7 @@ use crate::{
 pub fn routes() -> Router {
     let eq_domains_routes = Router::new()
         .route("/settings/domains", get(get_settings_domains).post(post_settings_domains).put(put_settings_domains));
+    let hibp_routes = Router::new().route("/hibp/breach", get(hibp_breach));
     let meta_routes = Router::new()
         .route("/alive", get(alive))
         .route("/now", get(now))
@@ -49,6 +50,7 @@ pub fn routes() -> Router {
         .merge(sends::routes())
         .merge(two_factor::routes())
         .merge(eq_domains_routes)
+        .merge(hibp_routes)
         .merge(meta_routes)
 }
 
@@ -134,6 +136,130 @@ async fn post_settings_domains(data: Json<EquivDomainData>, headers: Headers, co
 #[worker::send]
 async fn put_settings_domains(data: Json<EquivDomainData>, headers: Headers, conn: DbConn, nt: Notify) -> JsonResult {
     post_settings_domains(data, headers, conn, nt).await
+}
+
+const MAX_HIBP_USERNAME_LEN: usize = 320;
+#[cfg(target_arch = "wasm32")]
+const HIBP_REQUEST_TIMEOUT_MS: u32 = 10_000;
+#[cfg(target_arch = "wasm32")]
+const MAX_HIBP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const HIBP_PATH_ENCODE_SET: &percent_encoding::AsciiSet =
+    &percent_encoding::NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
+
+fn encode_hibp_username(raw: &str) -> crate::api::ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_HIBP_USERNAME_LEN
+        || matches!(trimmed, "." | "..")
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        err!("Invalid username");
+    }
+    Ok(percent_encoding::utf8_percent_encode(trimmed, HIBP_PATH_ENCODE_SET).to_string())
+}
+
+fn hibp_manual_check_response(encoded_username: &str) -> Value {
+    json!([{
+        "name": "HaveIBeenPwned",
+        "title": "Manual HIBP Check",
+        "domain": "haveibeenpwned.com",
+        "breachDate": "2019-08-18T00:00:00Z",
+        "addedDate": "2019-08-18T00:00:00Z",
+        "description": format!("Go to: <a href=\"https://haveibeenpwned.com/account/{encoded_username}\" target=\"_blank\" rel=\"noreferrer\">https://haveibeenpwned.com/account/{encoded_username}</a> for a manual check.<br/><br/>HaveIBeenPwned API key not set!<br/>Go to <a href=\"https://haveibeenpwned.com/API/Key\" target=\"_blank\" rel=\"noreferrer\">https://haveibeenpwned.com/API/Key</a> to purchase an API key from HaveIBeenPwned.<br/><br/>"),
+        "logoPath": "vw_static/hibp.png",
+        "pwnCount": 0,
+        "dataClasses": [
+            "Error - No API key set!"
+        ]
+    }])
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_hibp_response(status: u16, body: &[u8]) -> JsonResult {
+    match status {
+        // Bitwarden Web Vault v2026.10.1 (`HibpApiService.getHibpBreach`) rejects non-2xx statuses
+        // as an error (upstream vaultwarden#7331); returning an empty array renders "No breaches found".
+        404 => Ok(Json(json!([]))),
+        429 => err_code!("HaveIBeenPwned API rate limit exceeded, try again later", 429),
+        401 => {
+            warn!("HaveIBeenPwned API rejected HIBP_API_KEY (HTTP 401)");
+            err!("Invalid HaveIBeenPwned API key")
+        }
+        200 => {
+            let Ok(value) = serde_json::from_slice::<Value>(body) else {
+                err!("Invalid response from HaveIBeenPwned API");
+            };
+            if !value.is_array() {
+                err!("Invalid response from HaveIBeenPwned API");
+            }
+            Ok(Json(value))
+        }
+        other => {
+            warn!("HaveIBeenPwned API returned unexpected HTTP {other}");
+            err!("Error querying HaveIBeenPwned API")
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn fetch_hibp_breaches(encoded_username: &str, api_key: &str) -> JsonResult {
+    use worker::{
+        AbortSignal, Fetch, Headers as WorkerHeaders, Method, RequestInit, RequestRedirect, send::SendFuture,
+    };
+
+    let url = format!(
+        "https://haveibeenpwned.com/api/v3/breachedaccount/{encoded_username}?truncateResponse=false&includeUnverified=false"
+    );
+    let api_key = api_key.to_owned();
+
+    let (status, bytes) = SendFuture::new(async move {
+        let headers = WorkerHeaders::new();
+        headers.set("hibp-api-key", &api_key)?;
+        headers.set("User-Agent", "vwcf")?;
+        headers.set("Accept", "application/json")?;
+
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers).with_redirect(RequestRedirect::Manual);
+        let req = worker::Request::new_with_init(&url, &init)?;
+        let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(HIBP_REQUEST_TIMEOUT_MS));
+        let mut resp = Fetch::Request(req).send_with_signal(&signal).await?;
+        let status = resp.status_code();
+        if status != 200 {
+            let (_, body) = resp.into_parts();
+            if let worker::ResponseBody::Stream(stream) = body {
+                drop(wasm_bindgen_futures::JsFuture::from(stream.cancel()).await);
+            }
+            return Ok::<_, worker::Error>((status, Vec::new()));
+        }
+        let bytes = crate::util::read_worker_response_bounded(&mut resp, MAX_HIBP_RESPONSE_BYTES).await?;
+        Ok((status, bytes))
+    })
+    .await
+    .map_err(|e| {
+        warn!("Error querying HaveIBeenPwned API: {e}");
+        crate::Error::new_msg("Error querying HaveIBeenPwned API")
+    })?;
+
+    parse_hibp_response(status, &bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_hibp_breaches(_encoded_username: &str, _api_key: &str) -> JsonResult {
+    err!("Error querying HaveIBeenPwned API")
+}
+
+#[worker::send]
+async fn hibp_breach(uri: axum::http::Uri, headers: Headers) -> JsonResult {
+    crate::ratelimit::check_limit_user_action("hibp", &headers.user.uuid).await?;
+    let Some(username) = crate::util::query_param_ci(&uri, "username") else {
+        err!("Invalid username");
+    };
+    let encoded = encode_hibp_username(&username)?;
+    if let Some(api_key) = CONFIG.hibp_api_key() {
+        fetch_hibp_breaches(&encoded, &api_key).await
+    } else {
+        Ok(Json(hibp_manual_check_response(&encoded)))
+    }
 }
 
 // We use DbConn here to let the alive healthcheck also verify the database connection.
@@ -302,4 +428,56 @@ async fn config() -> Json<Value> {
         "communication": null,
         "object": "config",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_hibp_username_validates_and_percent_encodes() {
+        assert_eq!(encode_hibp_username("alice+tag@example.com").unwrap(), "alice%2Btag%40example.com");
+        assert_eq!(encode_hibp_username("  user_name-1.test  ").unwrap(), "user_name-1.test");
+        assert!(encode_hibp_username("").is_err());
+        assert!(encode_hibp_username("   ").is_err());
+        assert!(encode_hibp_username(".").is_err());
+        assert!(encode_hibp_username("..").is_err());
+        assert!(encode_hibp_username("alice\n@example.com").is_err());
+        assert!(encode_hibp_username(&"a".repeat(MAX_HIBP_USERNAME_LEN + 1)).is_err());
+
+        let xss = encode_hibp_username("\"><script>alert(1)</script>").unwrap();
+        let manual = hibp_manual_check_response(&xss);
+        let desc = manual[0]["description"].as_str().unwrap();
+        assert!(!desc.contains("<script>"));
+        assert!(!desc.contains("\"><script>"));
+        assert!(desc.contains("%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E"));
+        assert_eq!(manual[0]["title"], "Manual HIBP Check");
+        assert_eq!(manual[0]["logoPath"], "vw_static/hibp.png");
+    }
+
+    #[test]
+    fn parse_hibp_response_handles_status_and_payload_cases() {
+        let ok = parse_hibp_response(200, br#"[{"name":"ExampleBreach"}]"#).unwrap();
+        assert_eq!(ok.0, json!([{ "name": "ExampleBreach" }]));
+
+        assert!(parse_hibp_response(200, br#"{"not":"an array"}"#).is_err());
+        assert!(parse_hibp_response(200, b"not json").is_err());
+
+        let Ok(ok_404) = parse_hibp_response(404, b"") else {
+            panic!("expected 200 [] for HIBP 404");
+        };
+        assert_eq!(ok_404.0, json!([]));
+
+        let Err(err_429) = parse_hibp_response(429, b"") else {
+            panic!("expected 429 error");
+        };
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err_429).status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+
+        assert!(parse_hibp_response(401, b"").is_err());
+        assert!(parse_hibp_response(302, b"").is_err());
+        assert!(parse_hibp_response(500, b"").is_err());
+    }
 }
