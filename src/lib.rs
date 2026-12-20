@@ -96,6 +96,7 @@ async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     match db::DbConn::get() {
         Ok(conn) => {
             db::models::Send::purge(&conn).await;
+            db::models::Cipher::purge_trash(&conn).await;
             db::models::AuthRequest::purge_expired_auth_requests(&conn).await;
             db::models::TwoFactorDuoContext::purge_expired_duo_contexts(&conn).await;
             let now = chrono::Utc::now().timestamp();

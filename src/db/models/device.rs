@@ -201,23 +201,39 @@ impl Device {
     /// still enabled with the expected `security_stamp`, never writing `twofactor_remember`
     /// directly (so [`Device::touch_with_remember_query`] remains the sole guarded writer) and
     /// never clobbering a concurrent login's `push_token`, `refresh_token`, or `twofactor_remember`.
-    pub fn insert_if_missing_query<'a>(&self, expected_security_stamp: &str, conn: &'a DbConn) -> Query<'a> {
-        conn.query(
+    pub fn insert_if_missing_query<'a>(
+        &self,
+        expected_security_stamp: &str,
+        expected_api_key: Option<&str>,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        let sql = if expected_api_key.is_some() {
             "INSERT OR IGNORE INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid,
                 push_token, refresh_token, twofactor_remember)
             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
-            WHERE EXISTS (SELECT 1 FROM users WHERE uuid = ?4 AND enabled = 1 AND security_stamp = ?10)",
-        )
-        .bind(&self.uuid)
-        .bind(self.created_at)
-        .bind(self.updated_at)
-        .bind(&self.user_uuid)
-        .bind(&self.name)
-        .bind(self.atype)
-        .bind(&self.push_uuid)
-        .bind(&self.push_token)
-        .bind(&self.refresh_token)
-        .bind(expected_security_stamp)
+            WHERE EXISTS (SELECT 1 FROM users WHERE uuid = ?4 AND enabled = 1 AND security_stamp = ?10 AND api_key = ?11)"
+        } else {
+            "INSERT OR IGNORE INTO devices (uuid, created_at, updated_at, user_uuid, name, atype, push_uuid,
+                push_token, refresh_token, twofactor_remember)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+            WHERE EXISTS (SELECT 1 FROM users WHERE uuid = ?4 AND enabled = 1 AND security_stamp = ?10)"
+        };
+        let mut q = conn
+            .query(sql)
+            .bind(&self.uuid)
+            .bind(self.created_at)
+            .bind(self.updated_at)
+            .bind(&self.user_uuid)
+            .bind(&self.name)
+            .bind(self.atype)
+            .bind(&self.push_uuid)
+            .bind(&self.push_token)
+            .bind(&self.refresh_token)
+            .bind(expected_security_stamp);
+        if let Some(api_key) = expected_api_key {
+            q = q.bind(api_key);
+        }
+        q
     }
 
     pub fn find_by_uuid_and_user_query<'a>(uuid: &DeviceId, user_uuid: &UserId, conn: &'a DbConn) -> Query<'a> {
@@ -440,6 +456,46 @@ impl Device {
             remember: remember
                 .filter(|guard| persisted.as_deref() == Some(guard.new_token.as_str()))
                 .map(|guard| guard.new_token.clone()),
+        })
+    }
+
+    pub fn touch_for_api_key_query<'a>(
+        &mut self,
+        expected_security_stamp: &str,
+        expected_api_key: &str,
+        conn: &'a DbConn,
+    ) -> Query<'a> {
+        self.updated_at = self.next_updated_at();
+        conn.query(
+            "UPDATE devices SET updated_at = ?1 WHERE uuid = ?2 AND user_uuid = ?3
+             AND EXISTS (SELECT 1 FROM users WHERE uuid = ?3 AND enabled = 1 AND security_stamp = ?4 AND api_key = ?5)
+             RETURNING twofactor_remember",
+        )
+        .bind(self.updated_at)
+        .bind(&self.uuid)
+        .bind(&self.user_uuid)
+        .bind(expected_security_stamp)
+        .bind(expected_api_key)
+    }
+
+    pub async fn touch_for_api_key(
+        &mut self,
+        expected_security_stamp: &str,
+        expected_api_key: &str,
+        conn: &DbConn,
+    ) -> ApiResult<DeviceTouchResult> {
+        let row: Option<RememberRow> = self
+            .touch_for_api_key_query(expected_security_stamp, expected_api_key, conn)
+            .first()
+            .await
+            .map_res("Error updating device timestamp")?;
+        let Some(row) = row else {
+            return Ok(DeviceTouchResult::Missing);
+        };
+        let persisted = row.twofactor_remember;
+        self.twofactor_remember.clone_from(&persisted);
+        Ok(DeviceTouchResult::Updated {
+            remember: persisted,
         })
     }
 

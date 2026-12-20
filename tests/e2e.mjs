@@ -23,9 +23,10 @@ import {
 } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -35,6 +36,7 @@ const YUBICO_MOCK_URL = process.env.VWCF_YUBICO_MOCK_URL?.replace(/\/$/, '');
 const SMTP_MOCK_URL = process.env.VWCF_SMTP_MOCK_URL?.replace(/\/$/, '');
 const HAS_R2 = process.env.VWCF_HAS_R2 === '1';
 const TEST_SCHEDULED = process.env.VWCF_TEST_SCHEDULED === '1';
+const PERSIST_TO = process.env.VWCF_PERSIST_TO;
 const TEST_LIMITS = process.env.VWCF_TEST_LIMITS === '1';
 const NO_R2_CHECK_ONLY = process.env.VWCF_NO_R2_CHECK === '1';
 const EMAIL_SMTP_CHECK = process.env.VWCF_EMAIL_SMTP_CHECK === '1';
@@ -143,7 +145,7 @@ function pacePasswordGrant(slots = 1) {
 }
 
 async function apiRaw(path, { method, form, json, token, headers = {}, skipPace = false } = {}) {
-  if (!skipPace && path === '/identity/connect/token' && form?.grant_type === 'password') {
+  if (!skipPace && path === '/identity/connect/token' && (form?.grant_type === 'password' || form?.grant_type === 'client_credentials')) {
     await pacePasswordGrant();
   }
   const init = {
@@ -855,6 +857,106 @@ async function attachmentsAndSends(token, profileId) {
     const sendsAfterPurge = await api('/api/sends', { token });
     assert.ok(!sendsAfterPurge.data.some((s) => s.id === expInit.sendResponse.id));
     assert.equal((await fetchBytes(expDl.url)).status, 404);
+
+    if (PERSIST_TO) {
+      step('Scheduled cron purge removes expired trashed ciphers and their R2 blobs');
+      const trashFolder = await api('/api/folders', { token, json: { name: '2.trash-folder' } });
+      const oldTrashed = await api('/api/ciphers', {
+        token,
+        json: {
+          type: 2,
+          name: '2.old-trashed',
+          folderId: trashFolder.id,
+          favorite: true,
+          encryptedFor: profileId,
+          secureNote: { type: 0 },
+        },
+      });
+      await api('/api/ciphers/archive', { method: 'PUT', token, json: { ids: [oldTrashed.id] } });
+      const recentTrashed = await api('/api/ciphers', {
+        token,
+        json: { type: 2, name: '2.recent-trashed', encryptedFor: profileId, secureNote: { type: 0 } },
+      });
+      const activeCipher = await api('/api/ciphers', {
+        token,
+        json: { type: 2, name: '2.active-cipher', encryptedFor: profileId, secureNote: { type: 0 } },
+      });
+
+      // Attach an R2 blob to oldTrashed so we verify attachment cleanup on auto-purge
+      const oldAttPayload = randomBytes(512);
+      const oldAttInit = await api(`/api/ciphers/${oldTrashed.id}/attachment/v2`, {
+        token,
+        json: { key: '2.old-att-key', fileName: '2.old-att', fileSize: oldAttPayload.length },
+      });
+      await apiMultipart(`/api${oldAttInit.url}`, {
+        token,
+        parts: [{ name: 'data', filename: '2.old-att', contentType: 'application/octet-stream', value: oldAttPayload }],
+      });
+      const oldAttMeta = await api(`/api/ciphers/${oldTrashed.id}/attachment/${oldAttInit.attachmentId}`, { token });
+      assert.equal((await fetchBytes(oldAttMeta.url)).status, 200);
+
+      await api(`/api/ciphers/${oldTrashed.id}/delete`, { method: 'PUT', token });
+      await api(`/api/ciphers/${recentTrashed.id}/delete`, { method: 'PUT', token });
+
+      const revBeforeTrashPurge = await api('/api/accounts/revision-date', { token });
+
+      // Backdate only oldTrashed.deleted_at past TRASH_AUTO_DELETE_DAYS=1 in local D1 SQLite
+      const d1Dir = join(PERSIST_TO, 'v3', 'd1', 'miniflare-D1DatabaseObject');
+      const sqliteFile = readdirSync(d1Dir).find((f) => f.endsWith('.sqlite'));
+      assert.ok(sqliteFile, `expected local D1 sqlite file in ${d1Dir}`);
+      const db = new DatabaseSync(join(d1Dir, sqliteFile));
+      try {
+        db.exec('PRAGMA busy_timeout = 5000');
+        const info = db
+          .prepare("UPDATE ciphers SET deleted_at = datetime('now', '-2 days') WHERE uuid = ?")
+          .run(oldTrashed.id);
+        assert.equal(info.changes, 1);
+      } finally {
+        db.close();
+      }
+
+      await new Promise((r) => setTimeout(r, 20));
+      const trashSched = await apiRaw('/__scheduled');
+      assert.equal(trashSched.status, 200);
+
+      const syncAfterTrashPurge = await api('/api/sync', { token });
+      assert.ok(!syncAfterTrashPurge.ciphers.some((c) => c.id === oldTrashed.id), 'old trashed cipher must be purged');
+      const keptTrashed = syncAfterTrashPurge.ciphers.find((c) => c.id === recentTrashed.id);
+      assert.ok(keptTrashed?.deletedDate, 'recently trashed cipher must be kept');
+      const keptActive = syncAfterTrashPurge.ciphers.find((c) => c.id === activeCipher.id);
+      assert.ok(keptActive && keptActive.deletedDate === null, 'active cipher must be kept');
+      assert.equal((await fetchBytes(oldAttMeta.url)).status, 404, 'R2 attachment blob must be deleted');
+
+      // Verify purge removed the cipher and all related rows in local D1 SQLite
+      const verifyDb = new DatabaseSync(join(d1Dir, sqliteFile));
+      try {
+        verifyDb.exec('PRAGMA busy_timeout = 5000');
+        for (const [table, col] of [
+          ['ciphers', 'uuid'],
+          ['folders_ciphers', 'cipher_uuid'],
+          ['ciphers_collections', 'cipher_uuid'],
+          ['attachments', 'cipher_uuid'],
+          ['favorites', 'cipher_uuid'],
+          ['archives', 'cipher_uuid'],
+        ]) {
+          const row = verifyDb.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${col} = ?`).get(oldTrashed.id);
+          assert.equal(row.cnt, 0, `expected 0 rows in ${table} for purged cipher ${oldTrashed.id}`);
+        }
+      } finally {
+        verifyDb.close();
+      }
+
+      const revAfterTrashPurge = await api('/api/accounts/revision-date', { token });
+      assert.ok(
+        revAfterTrashPurge > revBeforeTrashPurge,
+        `expected revision date to advance after trash purge (${revBeforeTrashPurge} -> ${revAfterTrashPurge})`,
+      );
+
+      // Cleanup remaining test ciphers and folder
+      await api(`/api/ciphers/${recentTrashed.id}`, { method: 'DELETE', token });
+      await api(`/api/ciphers/${activeCipher.id}`, { method: 'DELETE', token });
+      await api(`/api/folders/${trashFolder.id}`, { method: 'DELETE', token });
+    }
   }
 }
 
@@ -1874,8 +1976,12 @@ function bitwardenCli() {
   if (new URL(BASE_URL).hostname === 'localhost') {
     for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete env[name];
   }
-  const bw = (args) =>
-    execFileSync(process.execPath, [bwJs, ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'inherit'] }).trim();
+  const bw = (args, extraEnv = {}) =>
+    execFileSync(process.execPath, [bwJs, ...args], {
+      encoding: 'utf8',
+      env: { ...env, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    }).trim();
   return { bw, cleanup: () => rmSync(appData, { recursive: true, force: true }) };
 }
 
@@ -2418,6 +2524,43 @@ async function twoFactor(masterPasswordHash) {
       const cliSession = bw(['login', email, password, '--method', '0', '--code', cliCode, '--raw']);
       assert.ok(cliSession.length > 0);
       bw(['sync', '--force', '--session', cliSession]);
+    } finally {
+      cleanup();
+    }
+  }
+
+  // API key login bypasses TOTP 2FA and works with official Bitwarden CLI (`bw login --apikey`)
+  {
+    const tfProfile = await api('/api/accounts/profile', { token });
+    const tfApiKey = await api('/api/accounts/api-key', { token, json: { masterPasswordHash } });
+    const apiKey2faLogin = await api('/identity/connect/token', {
+      form: {
+        grant_type: 'client_credentials',
+        client_id: `user.${tfProfile.id}`,
+        client_secret: tfApiKey.apiKey,
+        scope: 'api',
+        deviceIdentifier: randomUUID(),
+        deviceName: 'e2e-apikey-2fa',
+        deviceType: '10',
+      },
+    });
+    assert.ok(apiKey2faLogin.access_token);
+    assert.equal(apiKey2faLogin.refresh_token, undefined);
+
+    const { bw, cleanup } = bitwardenCli();
+    try {
+      step('Bitwarden CLI: log in with API key while TOTP 2FA is enabled');
+      bw(['config', 'server', BASE_URL]);
+      await pacePasswordGrant();
+      bw(['login', '--apikey'], {
+        BW_CLIENTID: `user.${tfProfile.id}`,
+        BW_CLIENTSECRET: tfApiKey.apiKey,
+      });
+      const cliSession = bw(['unlock', '--passwordenv', 'BW_PASSWORD', '--raw'], { BW_PASSWORD: password });
+      assert.ok(cliSession.length > 0);
+      bw(['sync', '--force', '--session', cliSession]);
+      const cliItems = JSON.parse(bw(['list', 'items', '--session', cliSession]));
+      assert.ok(Array.isArray(cliItems));
     } finally {
       cleanup();
     }
@@ -3424,6 +3567,7 @@ async function testLocalWorker() {
         `YUBICO_SERVER=${yubicoMock.url}`,
         'USER_ATTACHMENT_LIMIT=11264',
         'USER_SEND_LIMIT=1024',
+        'TRASH_AUTO_DELETE_DAYS=1',
       ].join('\n') + '\n',
     );
     writeFileSync(
@@ -3451,6 +3595,8 @@ async function testLocalWorker() {
         `ADMIN_TOKEN=${ADMIN_TOKEN}`,
         'SIGNUPS_ALLOWED=false',
         'INVITATIONS_ALLOWED=true',
+        'HIBP_API_KEY=e2e-hibp-secret-key',
+        'TRASH_AUTO_DELETE_DAYS=30',
       ].join('\n') + '\n',
     );
     writeFileSync(
@@ -3545,6 +3691,7 @@ async function testLocalWorker() {
         VWCF_HAS_R2: '1',
         VWCF_TEST_SCHEDULED: '1',
         VWCF_TEST_LIMITS: '1',
+        VWCF_PERSIST_TO: state,
       },
     });
 
@@ -3737,6 +3884,151 @@ async function accountManagement(initialPasswordHash, publicKey) {
   const apiKey2 = await api('/api/accounts/rotate-api-key', { token, json: { masterPasswordHash: initialPasswordHash } });
   assert.equal(apiKey2.apiKey.length, 30);
   assert.notEqual(apiKey2.apiKey, apiKey1.apiKey);
+
+  step('API key login (grant_type=client_credentials)');
+  const apiKeyDeviceId = randomUUID();
+  const apiKeyLogin = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey2.apiKey,
+      scope: 'api',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.ok(apiKeyLogin.access_token);
+  assert.equal(apiKeyLogin.token_type, 'Bearer');
+  assert.equal(apiKeyLogin.scope, 'api');
+  assert.equal(apiKeyLogin.refresh_token, undefined);
+  assert.ok(apiKeyLogin.Key);
+  assert.ok(apiKeyLogin.PrivateKey);
+  assert.equal(apiKeyLogin.Kdf, 0);
+  assert.equal(apiKeyLogin.UserDecryptionOptions?.Object, 'userDecryptionOptions');
+
+  const apiKeyProfile = await api('/api/accounts/profile', { token: apiKeyLogin.access_token });
+  assert.equal(apiKeyProfile.id, profile.id);
+  const apiKeySync = await api('/api/sync', { token: apiKeyLogin.access_token });
+  assert.equal(apiKeySync.profile.id, profile.id);
+
+  // Verify the first API-key login persisted the device so the repeat login below exercises the existing-device branch
+  const persistedApiKeyDevices = await api('/api/devices', { token });
+  assert.ok(persistedApiKeyDevices.data.some((d) => d.identifier === apiKeyDeviceId));
+  const persistedApiKeyDevice = await api(`/api/devices/identifier/${apiKeyDeviceId}`, { token });
+  assert.equal(persistedApiKeyDevice.identifier, apiKeyDeviceId);
+
+  // Repeat login reusing the existing deviceIdentifier exercises the persisted-device branch
+  const apiKeyRepeat = await api('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey2.apiKey,
+      scope: 'api',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.ok(apiKeyRepeat.access_token);
+  assert.equal((await api('/api/accounts/profile', { token: apiKeyRepeat.access_token })).id, profile.id);
+
+  // Old rotated API key must fail
+  const oldApiKeyRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey1.apiKey,
+      scope: 'api',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(oldApiKeyRes.status, 400);
+  assert.ok(oldApiKeyRes.text.includes('Incorrect client_secret'));
+
+  // Wrong secret, malformed client_id, unsupported scope, and missing/blank deviceIdentifier are rejected
+  const badSecretRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: 'wrong-secret',
+      scope: 'api',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(badSecretRes.status, 400);
+  const badClientIdRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: profile.id,
+      client_secret: apiKey2.apiKey,
+      scope: 'api',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(badClientIdRes.status, 400);
+  const badScopeRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey2.apiKey,
+      scope: 'api.organization',
+      deviceIdentifier: apiKeyDeviceId,
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(badScopeRes.status, 400);
+  const missingDevRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey2.apiKey,
+      scope: 'api',
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(missingDevRes.status, 400);
+  const blankDevRes = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${profile.id}`,
+      client_secret: apiKey2.apiKey,
+      scope: 'api',
+      deviceIdentifier: '',
+      deviceName: 'e2e-apikey',
+      deviceType: '10',
+    },
+  });
+  assert.equal(blankDevRes.status, 400);
+
+  step('HIBP breach check (/api/hibp/breach)');
+  assert.equal((await apiRaw('/api/hibp/breach?username=test@example.com')).status, 401);
+  for (const bad of ['', 'username=', 'username=.', 'username=..']) {
+    const q = bad ? `?${bad}` : '';
+    assert.equal((await apiRaw(`/api/hibp/breach${q}`, { token })).status, 400);
+  }
+  if (LOCAL_E2E) {
+    const hibpManual = await api('/api/hibp/breach?username=alice%2Btag%40example.com', { token });
+    assert.ok(Array.isArray(hibpManual) && hibpManual.length === 1);
+    assert.equal(hibpManual[0].title, 'Manual HIBP Check');
+    assert.equal(hibpManual[0].logoPath, 'vw_static/hibp.png');
+    assert.ok(hibpManual[0].description.includes('alice%2Btag%40example.com'));
+
+    const hibpXss = await api('/api/hibp/breach?username=%22%3E%3Cscript%3Ealert(1)%3C/script%3E', { token });
+    assert.ok(!hibpXss[0].description.includes('<script>'));
+    assert.ok(!hibpXss[0].description.includes('"><script>'));
+    assert.ok(hibpXss[0].description.includes('%22%3E%3Cscript%3Ealert%281%29%3C%2Fscript%3E'));
+  }
+
+  assert.equal((await fetchBytes(`${BASE_URL}/vw_static/hibp.png`)).status, 200);
 
   const devicesList = await api('/api/devices', { token });
   assert.ok(devicesList.data.some((d) => d.identifier === deviceIdentifier));
@@ -4875,6 +5167,7 @@ async function verifyAdminPage() {
   assert.ok(settingsHtml.includes('input_disable_admin_token'));
   assert.ok(settingsHtml.includes('id="smtpTest"'));
   assert.ok(!settingsHtml.includes(ADMIN_TOKEN), 'raw ADMIN_TOKEN must never be rendered in HTML');
+  assert.ok(!settingsHtml.includes('e2e-hibp-secret-key'), 'raw HIBP_API_KEY must never be rendered in HTML');
 
   for (const asset of ['/vw_static/admin.js', '/vw_static/admin.css', '/vw_static/inter.woff2']) {
     const assetRes = await fetch(`${BASE_URL}${asset}`, { headers: { connection: 'close' } });
@@ -4989,10 +5282,38 @@ async function verifyAdminPage() {
   const afterRemove2fa = await (await adminFetch(`/admin/users/${invitedUser.id}`)).json();
   assert.equal(afterRemove2fa.twoFactorEnabled, false);
 
+  const invitedApiKey = await api('/api/accounts/api-key', { token: userToken, json: { masterPasswordHash } });
+
   assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/deauth`, { method: 'POST', json: {} })).status, 200);
   assert.equal((await apiRaw('/api/accounts/profile', { token: userToken })).status, 401);
 
   assert.equal((await adminFetch(`/admin/users/${invitedUser.id}/disable`, { method: 'POST', json: {} })).status, 200);
+  const disabledWrongSecret = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${invitedUser.id}`,
+      client_secret: 'wrong-secret',
+      scope: 'api',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'disabled-apikey-wrong-secret',
+    },
+  });
+  assert.equal(disabledWrongSecret.status, 400);
+  assert.ok(disabledWrongSecret.text.includes('Incorrect client_secret'));
+  const disabledApiKeyLogin = await apiRaw('/identity/connect/token', {
+    form: {
+      grant_type: 'client_credentials',
+      client_id: `user.${invitedUser.id}`,
+      client_secret: invitedApiKey.apiKey,
+      scope: 'api',
+      deviceType: '10',
+      deviceIdentifier: randomUUID(),
+      deviceName: 'disabled-apikey-test',
+    },
+  });
+  assert.equal(disabledApiKeyLogin.status, 400);
+  assert.ok(disabledApiKeyLogin.text.includes('disabled'));
   const disabledLogin = await apiRaw('/identity/connect/token', {
     form: {
       grant_type: 'password',
@@ -5048,6 +5369,9 @@ async function verifyAdminPage() {
   const diagConfig = await diagConfigRes.json();
   assert.equal(diagConfig.admin_token, '***');
   assert.ok(!JSON.stringify(diagConfig).includes(ADMIN_TOKEN));
+  assert.equal(diagConfig.hibp_api_key, '***');
+  assert.equal(diagConfig.trash_auto_delete_days, 30);
+  assert.ok(!JSON.stringify(diagConfig).includes('e2e-hibp-secret-key'));
 
   for (const code of [400, 401, 403, 404]) {
     const httpErrRes = await adminFetch(`/admin/diagnostics/http?code=${code}`);

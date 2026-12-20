@@ -12,6 +12,7 @@
 //   WORKER_YUBICO_SECRET_KEY      sets YUBICO_SECRET_KEY
 //   WORKER_DUO_SKEY               sets DUO_SKEY
 //   WORKER_SMTP_PASSWORD          sets SMTP_PASSWORD
+//   WORKER_HIBP_API_KEY           sets HIBP_API_KEY
 
 import { generateKeyPairSync } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -24,6 +25,7 @@ const WORKER_SECRET_NAMES = [
   'YUBICO_SECRET_KEY',
   'DUO_SKEY',
   'SMTP_PASSWORD',
+  'HIBP_API_KEY',
 ];
 
 function parseArgs(argv) {

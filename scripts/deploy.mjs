@@ -15,7 +15,8 @@
 //                         `WORKER_NAME`) is forwarded to the Worker as plain-text `<KEY>`
 //   WORKER_<SECRET>       Optional Worker secrets uploaded via setup.mjs (WORKER_RSA_KEY,
 //                         WORKER_ADMIN_TOKEN, WORKER_PUSH_INSTALLATION_KEY,
-//                         WORKER_YUBICO_SECRET_KEY, WORKER_DUO_SKEY, WORKER_SMTP_PASSWORD)
+//                         WORKER_YUBICO_SECRET_KEY, WORKER_DUO_SKEY, WORKER_SMTP_PASSWORD,
+//                         WORKER_HIBP_API_KEY)
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs';
@@ -31,6 +32,7 @@ const WORKER_SECRET_ENV_NAMES = [
   'WORKER_YUBICO_SECRET_KEY',
   'WORKER_DUO_SKEY',
   'WORKER_SMTP_PASSWORD',
+  'WORKER_HIBP_API_KEY',
 ];
 const RESERVED_WORKER_VARS = new Set(['WORKER_NAME', ...WORKER_SECRET_ENV_NAMES]);
 

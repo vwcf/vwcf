@@ -1623,9 +1623,11 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
 
     data.validate(&user, true, &conn).await?;
 
-    if rotate || user.api_key.is_none() {
+    if rotate {
         user.api_key = Some(crypto::generate_api_key());
         user.update_api_key(&conn).await?;
+    } else if user.api_key.as_deref().is_none_or(str::is_empty) {
+        user.ensure_api_key(&crypto::generate_api_key(), &conn).await?;
     }
 
     Ok(Json(json!({

@@ -12,6 +12,9 @@
 -- Ciphers, folders, favorites, archives, attachments (sync, CRUD, delete)
 CREATE INDEX IF NOT EXISTS idx_vwcf_ciphers_user_uuid
     ON ciphers (user_uuid, organization_uuid);
+CREATE INDEX IF NOT EXISTS idx_vwcf_ciphers_deleted_at
+    ON ciphers (deleted_at)
+    WHERE deleted_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_vwcf_attachments_cipher_uuid
     ON attachments (cipher_uuid);
 CREATE INDEX IF NOT EXISTS idx_vwcf_folders_user_uuid
