@@ -593,6 +593,16 @@ async fn user_api_key_login(
         )
     }
 
+    if user.verified_at.is_none() && CONFIG.mail_enabled() && CONFIG.signups_verify() {
+        err!(
+            "Please verify your email before trying again.",
+            format!("IP: {}. Username: {}.", ip.ip, user.email.escape_debug()),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
     let (mut device, device_persisted) = get_device(&data, conn, &user).await?;
     let was_new = device.is_new();
 

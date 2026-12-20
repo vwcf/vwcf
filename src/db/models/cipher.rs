@@ -1,8 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    fmt::Write,
-};
+use std::{borrow::Cow, collections::HashMap, fmt::Write};
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
@@ -903,12 +899,6 @@ impl Cipher {
         struct CandidateRow {
             uuid: CipherId,
         }
-        #[derive(Deserialize)]
-        struct PurgedCipherRow {
-            #[allow(dead_code, reason = "Only user_uuid is needed to bump revisions")]
-            uuid: CipherId,
-            user_uuid: Option<UserId>,
-        }
 
         let Some(auto_delete_days) = crate::config::trash_auto_delete_days_for_scheduled() else {
             debug!("trash_auto_delete_days is not configured or set to 0, skipping");
@@ -922,7 +912,6 @@ impl Cipher {
         };
 
         let capture_r2 = storage::is_configured();
-        let mut user_ids: HashSet<UserId> = HashSet::new();
         let mut r2_keys: Vec<String> = Vec::new();
 
         for _ in 0..MAX_PURGE_BATCHES {
@@ -945,7 +934,7 @@ impl Cipher {
 
             let candidate_ids: Vec<CipherId> = candidates.into_iter().map(|r| r.uuid).collect();
             let ph = placeholders(candidate_ids.len());
-            let mut queries = Vec::with_capacity(usize::from(capture_r2) + 6);
+            let mut queries = Vec::with_capacity(usize::from(capture_r2) + 7);
 
             let bind_dt_and_ids = |sql: String| {
                 let mut q = conn.query(sql).bind(dt);
@@ -970,9 +959,25 @@ impl Cipher {
                     )"
                 )));
             }
+            let rev_now = Utc::now().naive_utc();
+            let mut rev_q = conn
+                .query(format!(
+                    "UPDATE users
+                     SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
+                     WHERE uuid IN (
+                         SELECT DISTINCT user_uuid FROM ciphers
+                         WHERE deleted_at IS NOT NULL AND deleted_at < ? AND user_uuid IS NOT NULL AND uuid IN ({ph})
+                     )"
+                ))
+                .bind(rev_now)
+                .bind(rev_now)
+                .bind(dt);
+            for id in &candidate_ids {
+                rev_q = rev_q.bind(id);
+            }
+            queries.push(rev_q);
             queries.push(bind_dt_and_ids(format!(
-                "DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? AND uuid IN ({ph})
-                 RETURNING uuid, user_uuid"
+                "DELETE FROM ciphers WHERE deleted_at IS NOT NULL AND deleted_at < ? AND uuid IN ({ph})"
             )));
 
             let results = match conn.batch_results(queries).await {
@@ -983,16 +988,6 @@ impl Cipher {
                 }
             };
 
-            let purged: Vec<PurgedCipherRow> = match results.last().map(rows).transpose() {
-                Ok(Some(rows)) => rows,
-                Ok(None) => Vec::new(),
-                Err(e) => {
-                    error!("Error reading purged cipher rows: {e:?}");
-                    Vec::new()
-                }
-            };
-            user_ids.extend(purged.into_iter().filter_map(|r| r.user_uuid));
-
             if capture_r2 {
                 match Attachment::keys_from_result(&results[0]) {
                     Ok(keys) => r2_keys.extend(keys),
@@ -1002,30 +997,6 @@ impl Cipher {
 
             if candidate_ids.len() < PURGE_BATCH_SIZE {
                 break;
-            }
-        }
-
-        if !user_ids.is_empty() {
-            let rev_now = Utc::now().naive_utc();
-            let user_list: Vec<UserId> = user_ids.into_iter().collect();
-            let mut rev_queries = Vec::new();
-            for chunk in user_list.chunks(MAX_IN_PARAMS) {
-                let mut q = conn
-                    .query(format!(
-                        "UPDATE users
-                         SET updated_at = CASE WHEN updated_at < ? THEN ? ELSE updated_at END
-                         WHERE uuid IN ({})",
-                        placeholders(chunk.len())
-                    ))
-                    .bind(rev_now)
-                    .bind(rev_now);
-                for uid in chunk {
-                    q = q.bind(uid);
-                }
-                rev_queries.push(q);
-            }
-            if let Err(e) = conn.batch(rev_queries).await {
-                warn!("Error updating user revisions after trash purge: {e:?}");
             }
         }
 

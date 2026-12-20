@@ -927,6 +927,25 @@ async function attachmentsAndSends(token, profileId) {
       assert.ok(keptActive && keptActive.deletedDate === null, 'active cipher must be kept');
       assert.equal((await fetchBytes(oldAttMeta.url)).status, 404, 'R2 attachment blob must be deleted');
 
+      // Verify purge removed the cipher and all related rows in local D1 SQLite
+      const verifyDb = new DatabaseSync(join(d1Dir, sqliteFile));
+      try {
+        verifyDb.exec('PRAGMA busy_timeout = 5000');
+        for (const [table, col] of [
+          ['ciphers', 'uuid'],
+          ['folders_ciphers', 'cipher_uuid'],
+          ['ciphers_collections', 'cipher_uuid'],
+          ['attachments', 'cipher_uuid'],
+          ['favorites', 'cipher_uuid'],
+          ['archives', 'cipher_uuid'],
+        ]) {
+          const row = verifyDb.prepare(`SELECT COUNT(*) AS cnt FROM ${table} WHERE ${col} = ?`).get(oldTrashed.id);
+          assert.equal(row.cnt, 0, `expected 0 rows in ${table} for purged cipher ${oldTrashed.id}`);
+        }
+      } finally {
+        verifyDb.close();
+      }
+
       const revAfterTrashPurge = await api('/api/accounts/revision-date', { token });
       assert.ok(
         revAfterTrashPurge > revBeforeTrashPurge,
@@ -3892,6 +3911,12 @@ async function accountManagement(initialPasswordHash, publicKey) {
   assert.equal(apiKeyProfile.id, profile.id);
   const apiKeySync = await api('/api/sync', { token: apiKeyLogin.access_token });
   assert.equal(apiKeySync.profile.id, profile.id);
+
+  // Verify the first API-key login persisted the device so the repeat login below exercises the existing-device branch
+  const persistedApiKeyDevices = await api('/api/devices', { token });
+  assert.ok(persistedApiKeyDevices.data.some((d) => d.identifier === apiKeyDeviceId));
+  const persistedApiKeyDevice = await api(`/api/devices/identifier/${apiKeyDeviceId}`, { token });
+  assert.equal(persistedApiKeyDevice.identifier, apiKeyDeviceId);
 
   // Repeat login reusing the existing deviceIdentifier exercises the persisted-device branch
   const apiKeyRepeat = await api('/identity/connect/token', {
