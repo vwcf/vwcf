@@ -67,7 +67,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 uuid = "1.29.3"
 semver = "1.0.28"
 url = "2.5.9"
-email_address = "0.2.10"
+email_address = { version = "0.3.0", default-features = false }
 handlebars = { version = "6.4.4", default-features = false }
 percent-encoding = "2.3.2"
 
