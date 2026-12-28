@@ -1,10 +1,10 @@
 {
   "vaultwarden": {
-    "tag": "1.37.5",
-    "commit": "6ed6921cc2b0e03b4d74189574d2a5e71c512e97"
+    "tag": "1.38.0",
+    "commit": "d9c15a57f626348db121e48341e2a4c6b56b5547"
   },
   "webVault": {
-    "version": "v2026.10.1",
-    "sha256": "edb73eefabb9e5728401e7ad71384564234c51773cb49fcb4dbaafbdd6d4f2e0"
+    "version": "v2026.11.5",
+    "sha256": "db9540bbc70b0db38bd465e6b799b708a592ee1047f490e2d4ed3b6ea95d5dae"
   }
 }
